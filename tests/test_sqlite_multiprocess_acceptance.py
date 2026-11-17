@@ -66,6 +66,17 @@ def test_sqlite_hard_fault_acceptance_probe(tmp_path):
     )
     payload = json.loads(result.stdout.splitlines()[-1])
     assert all(payload["checks"].values())
+    killed = payload["hard_kill"]
+    assert killed["injected_boundary"] == "after-file-fsync-before-index"
+    assert killed["result_consistency"] == {
+        "file_exists": True,
+        "indexed_count": 1,
+        "file_count": 1,
+        "consistent": False,
+        "error": "结果文件存在未建立索引的尾部数据",
+    }
+    assert killed["unindexed_tail_preserved"] is True
+    assert killed["export_check"]["status_code"] == 409
     assert payload["file_faults"]["http_export_checks"]["truncated_export_409"]
     assert payload["file_faults"]["http_export_checks"]["missing_export_409"]
 

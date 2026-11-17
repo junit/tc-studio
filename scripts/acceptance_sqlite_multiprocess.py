@@ -146,6 +146,27 @@ def _child_main(arguments: argparse.Namespace) -> int:
         task = runner.get_task(arguments.task_id)
         if task is None:
             raise RuntimeError(f"找不到任务: {arguments.task_id}")
+        if arguments.result_write_barrier is not None:
+            append_item = SqliteTaskStore.append_batch_task_item
+
+            def append_with_barrier(store, task_id, **kwargs):
+                if task_id == arguments.task_id and kwargs.get("sequence") == 1:
+                    # append_task_result has fsynced the second JSONL row but
+                    # has not yet committed its SQLite index. Make SIGKILL hit
+                    # this real two-resource boundary deterministically.
+                    arguments.result_write_barrier.write_text("file-fsynced")
+                    deadline = time.monotonic() + arguments.timeout
+                    while time.monotonic() < deadline:
+                        store.heartbeat_batch_task(
+                            task_id,
+                            runner.worker_id,
+                            lease_seconds=task_runner_module.BATCH_TASK_LEASE_SECONDS,
+                        )
+                        time.sleep(0.05)
+                    raise RuntimeError("结果写入边界未收到预期 SIGKILL")
+                return append_item(store, task_id, **kwargs)
+
+            SqliteTaskStore.append_batch_task_item = append_with_barrier
         started = runner.start_task(arguments.task_id, recover_reserved=True)
         deadline = time.monotonic() + arguments.timeout
         record = runner.get_task_record(arguments.task_id)
@@ -461,6 +482,7 @@ def _run_hard_kill_probe(
     store: Any,
     timeout: float,
     lease_seconds: int,
+    http_export: bool,
 ) -> dict[str, Any]:
     task_id = _run_child(
         operation="create",
@@ -468,6 +490,7 @@ def _run_hard_kill_probe(
         timeout=timeout,
         extra=["--items", "80", "--delay", "0.1"],
     )["task_id"]
+    result_write_barrier = work_dir / f"{task_id}-result-fsync.ready"
     worker = _start_child(
         operation="worker",
         environment=environment,
@@ -478,19 +501,31 @@ def _run_hard_kill_probe(
             str(timeout),
             "--lease-seconds",
             str(lease_seconds),
+            "--result-write-barrier",
+            str(result_write_barrier),
         ],
     )
-    _wait_for_status(store, task_id, {"RUNNING"}, timeout=timeout)
-    _wait_for_event(store, task_id, "progress", timeout=timeout)
-    running = _run_child(
-        operation="observe",
-        environment=environment,
-        timeout=timeout,
-        extra=["--task-id", task_id],
-    )
-    _assert(running["status"] == "RUNNING", "强杀前任务没有处于 RUNNING")
-    worker.kill()
-    worker_returncode = worker.wait(timeout=10)
+    try:
+        _wait_for_status(store, task_id, {"RUNNING"}, timeout=timeout)
+        _wait_for_event(store, task_id, "progress", timeout=timeout)
+        deadline = time.monotonic() + timeout
+        while not result_write_barrier.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        _assert(result_write_barrier.is_file(), "Worker 没有到达结果 fsync/索引提交边界")
+        running = _run_child(
+            operation="observe",
+            environment=environment,
+            timeout=timeout,
+            extra=["--task-id", task_id],
+        )
+        _assert(running["status"] == "RUNNING", "强杀前任务没有处于 RUNNING")
+        worker.kill()
+        worker_returncode = worker.wait(timeout=10)
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+        worker.communicate(timeout=10)
+        result_write_barrier.unlink(missing_ok=True)
     _assert(
         worker_returncode < 0,
         f"Worker 没有被 SIGKILL 终止: returncode={worker_returncode}",
@@ -519,10 +554,28 @@ def _run_hard_kill_probe(
         timeout=timeout,
         extra=["--task-id", task_id],
     )
+    consistency = result_check["result_consistency"]
     _assert(
-        result_check["result_consistency"]["consistent"],
-        "真实 Worker 强杀后的结果文件和 SQLite 索引不一致",
+        consistency["consistent"] is False
+        and consistency.get("error") == "结果文件存在未建立索引的尾部数据"
+        and consistency["indexed_count"] == 1
+        and consistency["file_count"] == 1,
+        f"强杀后的未提交结果未被完整性检查隔离: {consistency}",
     )
+    from core.task_runner import task_results_path
+
+    result_file = Path(task_results_path(task_id))
+    original_body = result_file.read_bytes()
+    _assert(len(original_body.splitlines()) == 2, "故障注入未保留一条已索引和一条未提交结果")
+    export_check = None
+    if http_export:
+        export_check = _run_child(
+            operation="export-check",
+            environment=environment,
+            timeout=timeout,
+            extra=["--task-id", task_id],
+        )
+        _assert(export_check["status_code"] == 409, "未提交结果的导出没有返回 409")
     stale_finalize = _run_child(
         operation="stale-finalize",
         environment=environment,
@@ -540,11 +593,15 @@ def _run_hard_kill_probe(
         extra=["--task-id", task_id],
     )
     _assert(final["status"] == "UNKNOWN", "旧 Worker 写入后任务不再是 UNKNOWN")
+    _assert(result_file.read_bytes() == original_body, "故障结果被自动截断或改写")
     return {
         "task_id": task_id,
         "worker_id": running["worker_id"],
         "lease_seconds": lease_seconds,
-        "result_consistency": result_check["result_consistency"],
+        "injected_boundary": "after-file-fsync-before-index",
+        "result_consistency": consistency,
+        "unindexed_tail_preserved": True,
+        "export_check": export_check,
     }
 
 
@@ -888,9 +945,13 @@ def _run_probe(
             store=store,
             timeout=timeout,
             lease_seconds=hard_kill_lease_seconds,
+            http_export=http_export,
         )
         result["checks"]["real_worker_sigkill_unknown"] = True
         result["checks"]["sigkilled_worker_cannot_finalize"] = True
+        result["checks"]["sigkilled_unindexed_tail_quarantined"] = True
+        if http_export:
+            result["checks"]["sigkilled_unindexed_tail_export_409"] = True
     if file_faults:
         result["file_faults"] = _run_file_fault_probe(
             work_dir=work_dir,
@@ -920,6 +981,7 @@ def main() -> int:
     parser.add_argument("--expected-status")
     parser.add_argument("--worker-id")
     parser.add_argument("--lease-seconds", type=int, default=None)
+    parser.add_argument("--result-write-barrier", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--hard-kill", action="store_true")
     parser.add_argument("--file-faults", action="store_true")
     parser.add_argument(

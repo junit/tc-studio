@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   ShieldAlert,
   CheckCircle2,
@@ -22,21 +22,56 @@ export interface ApprovalData {
   target_summary?: string
   timeout_seconds?: number
   decision?: 'approve' | 'reject' | 'timeout'
+  kind?: 'mcp_oauth' | 'extension_script'
+  connection_id?: string
 }
 
 interface ConsentGateCardProps {
   approval: ApprovalData
   onDecide: (decision: 'approve' | 'reject') => void
   isResolving?: boolean
+  onOpenExtensions?: (connectionId: string) => void
 }
 
 export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
   approval,
   onDecide,
   isResolving = false,
+  onOpenExtensions,
 }) => {
   const [showPayload, setShowPayload] = useState<boolean>(false)
   const [copiedPayload, setCopiedPayload] = useState<boolean>(false)
+  const [copyError, setCopyError] = useState('')
+  const copyEpoch = useRef(0)
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  useEffect(() => {
+    copyEpoch.current++
+    setCopiedPayload(false); setCopyError('')
+    return () => { copyEpoch.current++; clearTimeout(copyTimer.current) }
+  }, [approval.approval_id, approval.payload])
+
+  if (approval.kind === 'extension_script') {
+    return <div className="my-3 space-y-3 rounded-lg border border-slate-300 p-4 text-sm dark:border-slate-700">
+      <p className="font-medium">{approval.decision ? approval.decision === 'approve' ? '已确认脚本执行' : '脚本执行已取消' : '确认运行技能脚本'}</p>
+      <p className="break-all">{approval.target_summary}</p>
+      {!approval.decision && <><p className="text-slate-500">{approval.warning}</p>
+        <details><summary className="cursor-pointer">脚本版本、入参与运行限制</summary><pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all text-xs">{JSON.stringify(approval.payload, null, 2)}</pre></details>
+        <div className="flex flex-wrap gap-2"><Button size="sm" disabled={isResolving} onClick={() => onDecide('approve')}>确认本次执行</Button><Button size="sm" variant="outline" disabled={isResolving} onClick={() => onDecide('reject')}>取消</Button></div>
+      </>}
+    </div>
+  }
+
+  if (approval.kind === 'mcp_oauth') {
+    return <div className="my-3 space-y-3 rounded-lg border border-slate-300 bg-white p-4 text-sm dark:border-slate-700 dark:bg-slate-900">
+      <p className="font-medium">{approval.decision ? approval.decision === 'approve' ? '已继续检查个人授权' : '个人授权已取消' : `${approval.target_summary || 'MCP 连接'}需要个人授权`}</p>
+      {!approval.decision && <><p className="text-slate-500">{approval.warning}</p><div className="flex flex-wrap gap-2">
+        <Button size="sm" variant="outline" disabled={isResolving} onClick={() => onOpenExtensions?.(approval.connection_id || '')}>打开我的扩展</Button>
+        <Button size="sm" disabled={isResolving} onClick={() => onDecide('approve')}>已授权，继续</Button>
+        <Button size="sm" variant="outline" disabled={isResolving} onClick={() => onDecide('reject')}>取消</Button>
+      </div></>}
+    </div>
+  }
 
   const payloadString = approval.payload
     ? typeof approval.payload === 'string'
@@ -44,10 +79,18 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
       : JSON.stringify(approval.payload, null, 2)
     : '{}'
 
-  const handleCopyPayload = () => {
-    navigator.clipboard.writeText(payloadString)
-    setCopiedPayload(true)
-    setTimeout(() => setCopiedPayload(false), 2000)
+  const handleCopyPayload = async () => {
+    const at = copyEpoch.current
+    clearTimeout(copyTimer.current)
+    setCopiedPayload(false); setCopyError('')
+    try {
+      await navigator.clipboard.writeText(payloadString)
+      if (at !== copyEpoch.current) return
+      setCopiedPayload(true)
+      copyTimer.current = setTimeout(() => setCopiedPayload(false), 2000)
+    } catch {
+      if (at === copyEpoch.current) setCopyError('复制失败，请检查剪贴板权限后重试')
+    }
   }
 
   // 1. 已授权决议状态
@@ -189,6 +232,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
               <pre className="max-h-48 overflow-auto text-slate-800 dark:text-slate-200 leading-relaxed">
                 {payloadString}
               </pre>
+              {copyError && <p role="status" className="mt-2 text-xs text-amber-700 dark:text-amber-300">{copyError}</p>}
             </div>
           )}
         </div>

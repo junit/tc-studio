@@ -558,7 +558,7 @@ export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
                     onClick={() => onSelectBot(selectedNode.id)}
                     className="h-7 text-xs bg-sky-600 hover:bg-sky-500 text-white cursor-pointer"
                   >
-                    切换至该 BOT
+                    切换至该智能体
                   </Button>
                 )}
               </div>

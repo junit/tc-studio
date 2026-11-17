@@ -62,6 +62,7 @@ export function App() {
     sidebarWidth,
     setSidebarWidth,
     toast,
+    showToast,
     dismissToast,
   } = useApiStore()
 
@@ -114,6 +115,37 @@ export function App() {
   useEffect(() => {
     fetchApis()
   }, [fetchApis])
+
+  // 处理 MCP OAuth 浏览器回调重定向状态
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    const status = params.get('extension_oauth')
+    if (!status) return
+    setActiveTab('agent')
+    if (status === 'success') {
+      showToast({
+        type: 'success',
+        message: 'MCP OAuth 授权已完成，请在智能体「我的扩展」中点击“已完成授权，读取工具”。',
+        actionLabel: '前往智能体',
+        onAction: () => setActiveTab('agent'),
+      }, 8000)
+    } else if (status === 'unavailable') {
+      showToast({
+        type: 'error',
+        message: '扩展主密钥尚未配置，无法完成 MCP OAuth 授权。',
+      }, 8000)
+    } else {
+      showToast({
+        type: 'error',
+        message: 'MCP OAuth 授权未完成或已过期，请在智能体「我的扩展」中重试。',
+      }, 8000)
+    }
+    params.delete('extension_oauth')
+    const query = params.toString()
+    const cleanUrl = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash || '#agent'}`
+    window.history.replaceState(null, '', cleanUrl)
+  }, [showToast])
 
   // 鼠标拖拽微调固定宽度（双击快速重置为 320px）
   const handleMouseDown = (e: React.MouseEvent) => {

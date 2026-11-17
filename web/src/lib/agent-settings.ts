@@ -1,6 +1,14 @@
 import type { LLMConfigData } from '../components/panels/agent/drawer/types.ts'
 
 export type SettingsPage = 'model' | 'capabilities' | 'web'
+export type WebsiteMode = 'disabled' | 'allowlist' | 'all_public'
+export type WebsiteRules = { mode: WebsiteMode; allowed_domains: string[]; denied_domains: string[] }
+export type DeploymentNetwork = {
+  version: number
+  values: { extension_private_origins: string[]; web_private_origins: string[] }
+  sources: Record<'extension_private_origins' | 'web_private_origins', 'environment' | 'file' | 'database' | 'default'>
+  proxy: string
+}
 export type Capability = {
   id: string
   title: string
@@ -11,7 +19,9 @@ export type Capability = {
   default_enabled?: boolean
 }
 export type WebReadPolicy = {
+  mode?: WebsiteMode
   allowed_domains: string[]
+  denied_domains?: string[]
   allowed_ports: number[]
   connect_timeout_seconds: number
   total_timeout_seconds: number
@@ -26,6 +36,8 @@ export type CapabilityCatalog = {
   disabled_ids: string[]
   enabled_ids?: string[]
   web_read?: WebReadPolicy
+  extension_network?: WebsiteRules
+  deployment_network?: DeploymentNetwork | null
   capabilities: Capability[]
 }
 export type CapabilityDraft = {
@@ -33,9 +45,17 @@ export type CapabilityDraft = {
   enabledIds: string[]
   webPolicy: WebReadPolicy
   domainText: string
+  deniedDomainText: string
+  extensionPolicy: WebsiteRules
+  extensionAllowedText: string
+  extensionDeniedText: string
+  deploymentPolicy: DeploymentNetwork | null
+  extensionOriginText: string
+  webOriginText: string
 }
 
 export const defaultWebPolicy: WebReadPolicy = {
+  mode: 'allowlist', denied_domains: [],
   allowed_domains: [], allowed_ports: [443], connect_timeout_seconds: 3, total_timeout_seconds: 10,
   max_response_bytes: 524288, max_text_chars: 40000, max_concurrent_requests: 2, requests_per_minute: 20,
 }
@@ -49,11 +69,17 @@ export const webLimits = [
 ] as const
 
 export function capabilityDraft(catalog: CapabilityCatalog): CapabilityDraft {
-  const policy = catalog.web_read || defaultWebPolicy
+  const policy = { ...defaultWebPolicy, ...catalog.web_read }
+  const extension = catalog.extension_network || { mode: 'all_public' as const, allowed_domains: [], denied_domains: [] }
   return {
     disabledIds: [...catalog.disabled_ids], enabledIds: [...(catalog.enabled_ids || [])],
     webPolicy: { ...policy, allowed_domains: [...policy.allowed_domains], allowed_ports: [...policy.allowed_ports] },
     domainText: policy.allowed_domains.join('\n'),
+    deniedDomainText: (policy.denied_domains || []).join('\n'),
+    extensionPolicy: { ...extension }, extensionAllowedText: extension.allowed_domains.join('\n'),
+    extensionDeniedText: extension.denied_domains.join('\n'), deploymentPolicy: catalog.deployment_network || null,
+    extensionOriginText: catalog.deployment_network?.values.extension_private_origins.join('\n') || '',
+    webOriginText: catalog.deployment_network?.values.web_private_origins.join('\n') || '',
   }
 }
 
@@ -78,7 +104,21 @@ export function toggleCapability(catalog: CapabilityCatalog, draft: CapabilityDr
 }
 
 export function draftWebPolicy(draft: CapabilityDraft): WebReadPolicy {
-  return { ...draft.webPolicy, allowed_domains: [...new Set(draft.domainText.split('\n').map((domain) => domain.trim()).filter(Boolean))] }
+  const allowed = lines(draft.domainText)
+  return { ...draft.webPolicy, mode: allowed.length === 1 && allowed[0] === '*' ? 'all_public' : draft.webPolicy.mode || 'allowlist',
+    allowed_domains: allowed.length === 1 && allowed[0] === '*' ? [] : allowed, denied_domains: lines(draft.deniedDomainText) }
+}
+
+export function lines(text: string): string[] { return [...new Set(text.split('\n').map((value) => value.trim()).filter(Boolean))] }
+export function draftExtensionPolicy(draft: CapabilityDraft): WebsiteRules {
+  const allowed = lines(draft.extensionAllowedText)
+  return { ...draft.extensionPolicy, mode: draft.extensionPolicy.mode !== 'disabled' && allowed.length === 1 && allowed[0] === '*' ? 'all_public' : draft.extensionPolicy.mode,
+    allowed_domains: allowed.length === 1 && allowed[0] === '*' ? [] : allowed, denied_domains: lines(draft.extensionDeniedText) }
+}
+export function deploymentChanged(catalog: CapabilityCatalog, draft: CapabilityDraft): boolean {
+  const saved = catalog.deployment_network
+  return !!saved && (JSON.stringify(lines(draft.extensionOriginText)) !== JSON.stringify(saved.values.extension_private_origins) ||
+    JSON.stringify(lines(draft.webOriginText)) !== JSON.stringify(saved.values.web_private_origins))
 }
 
 // Compare editable fields only: masked credentials and API response metadata are not drafts.
@@ -98,7 +138,8 @@ export function policyChanged(catalog: CapabilityCatalog, draft: CapabilityDraft
   const ids = (values: string[]) => JSON.stringify([...values].sort())
   return ids(draft.disabledIds) !== ids(catalog.disabled_ids) ||
     ids(draft.enabledIds) !== ids(catalog.enabled_ids || []) ||
-    JSON.stringify(draftWebPolicy(draft)) !== JSON.stringify(catalog.web_read || defaultWebPolicy)
+    JSON.stringify(draftWebPolicy(draft)) !== JSON.stringify({ ...defaultWebPolicy, ...catalog.web_read }) ||
+    JSON.stringify(draftExtensionPolicy(draft)) !== JSON.stringify(catalog.extension_network || { mode: 'all_public', allowed_domains: [], denied_domains: [] })
 }
 
 export class SettingsValidationError extends Error {
@@ -111,6 +152,25 @@ export class SettingsValidationError extends Error {
   }
 }
 
+// Match WebsiteRules and the stricter web canonical_domain without resolving DNS.
+function settingsDomain(value: string, web: boolean): string | null {
+  const wildcard = value.startsWith('*.')
+  const raw = wildcard ? value.slice(2) : value
+  if (!raw || value.length > 255 || web && raw.length > 253 || /[\s/:?#@%*\[\]\\]/.test(raw)) return null
+  try {
+    const host = new URL('https://' + raw).hostname.toLowerCase().replace(/\.+$/, '')
+    if (!host || host.length > 253 || host.split('.').some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+      || /^\d+\.\d+\.\d+\.\d+$/.test(host)
+      || web && (!host.includes('.') || /\.(?:localhost|local|internal)$/.test(host))) return null
+    return (wildcard ? '*.' : '') + host
+  } catch { return null }
+}
+
+export const modelLimits = [
+  ['max_steps', '执行轮数上限', 1, 200, 1], ['temperature', '模型温度', 0, 2, 0.1],
+  ['context_budget', '上下文字符预算', 1024, 2000000, 1], ['max_context_turns', '保留对话轮数', 1, 200, 1],
+] as const
+
 export function validateSettings(model: LLMConfigData, catalog: CapabilityCatalog, draft: CapabilityDraft, apiKey = '') {
   if (!model.model_name.trim()) throw new SettingsValidationError('请输入模型标识', 'model', 'model-name')
   for (const [value, limit, field, label] of [
@@ -119,21 +179,33 @@ export function validateSettings(model: LLMConfigData, catalog: CapabilityCatalo
   ] as const) {
     if (value.length > limit) throw new SettingsValidationError(`${label}不能超过 ${limit} 个字符`, 'model', field)
   }
-  const numericLimits = [
-    ['temperature', '模型温度', 0, 2, false], ['max_steps', '执行轮数上限', 5, 200, true],
-    ['context_budget', '上下文字符预算', 4000, 2000000, true], ['max_context_turns', '保留对话轮数', 5, 200, true],
-  ] as const
   const values = modelValues(model)
-  for (const [key, label, min, max, integer] of numericLimits) {
+  for (const [key, label, min, max] of modelLimits) {
+    const integer = key !== 'temperature'
     const value = values[key]
     if (!Number.isFinite(value) || (integer && !Number.isInteger(value)) || value < min || value > max) {
       throw new SettingsValidationError(`${label}必须为 ${min} 至 ${max} 的${integer ? '整数' : '数值'}`, 'model', `model-${key}`)
     }
   }
   const policy = draftWebPolicy(draft)
-  if (policy.allowed_domains.length > 64) {
-    throw new SettingsValidationError('最多允许 64 个精确域名', 'web', 'web-domains')
+  const extension = draftExtensionPolicy(draft)
+  for (const [mode, field] of [[policy.mode, 'web-mode'], [extension.mode, 'extension-mode']] as const) {
+    if (!['disabled', 'allowlist', 'all_public'].includes(mode || '')) throw new SettingsValidationError('请选择有效的网站访问方式', 'web', field)
   }
+  for (const [values, field] of [[policy.allowed_domains, 'web-domains'], [policy.denied_domains || [], 'web-denied'],
+    [extension.allowed_domains, 'extension-domains'], [extension.denied_domains, 'extension-denied']] as const) {
+    if (values.length > 64) throw new SettingsValidationError('每份网站列表最多 64 项', 'web', field)
+    const seen = new Set<string>()
+    for (const value of values) {
+      const host = settingsDomain(value, field.startsWith('web-'))
+      if (!host) {
+        throw new SettingsValidationError(field.startsWith('web-') ? '请输入完整域名或 *.example.com，不支持 IP、单标签主机及 .local/.internal/.localhost 域名' : '请输入有效域名或 *.example.com，不填写协议、路径、IP 或其它通配符', 'web', field)
+      }
+      if (seen.has(host)) throw new SettingsValidationError('域名不能重复（大小写、尾点和国际化域名按同一主机计算）', 'web', field)
+      seen.add(host)
+    }
+  }
+  if (policy.allowed_ports.length !== 1 || policy.allowed_ports[0] !== 443) throw new SettingsValidationError('网页读取仅支持 HTTPS 443 端口', 'web', 'web-domains')
   for (const [key, label, min, max] of webLimits) {
     if (!Number.isInteger(policy[key]) || policy[key] < min || policy[key] > max) {
       throw new SettingsValidationError(`${label}必须为 ${min} 至 ${max} 的整数`, 'web', `web-${key}`)
@@ -142,8 +214,36 @@ export function validateSettings(model: LLMConfigData, catalog: CapabilityCatalo
   if (policy.connect_timeout_seconds > policy.total_timeout_seconds) {
     throw new SettingsValidationError('连接超时不能大于整体超时', 'web', 'web-connect_timeout_seconds')
   }
-  if (selectedCapability(catalog, draft, 'web_read') && !policy.allowed_domains.length) {
+  if (selectedCapability(catalog, draft, 'web_read') && policy.mode === 'allowlist' && !policy.allowed_domains.length) {
     throw new SettingsValidationError('启用网页读取前必须批准至少一个完整域名', 'web', 'web-domains')
+  }
+  if (draft.deploymentPolicy) {
+    for (const [text, key, field] of [[draft.extensionOriginText, 'extension_private_origins', 'extension-origins'],
+      [draft.webOriginText, 'web_private_origins', 'web-origins']] as const) {
+      const values = lines(text)
+      if (values.length > 64) throw new SettingsValidationError('每类例外最多 64 项', 'web', field)
+      if (['environment', 'file'].includes(draft.deploymentPolicy.sources[key]) &&
+        JSON.stringify(values) !== JSON.stringify(draft.deploymentPolicy.values[key])) {
+        throw new SettingsValidationError('此字段由部署配置锁定，请修改对应环境变量或配置文件', 'web', field)
+      }
+      const seen = new Set<string>()
+      for (const value of values) {
+        let parsed: URL
+        try { parsed = new URL(value) } catch { throw new SettingsValidationError('请输入准确的 http(s)://主机[:端口] 来源', 'web', field) }
+        // Chromium can serialize a literal wildcard as %2A in hostname, unlike
+        // Node's URL parser. Validate raw input as well as the parsed authority.
+        if (value.length > 2048 || !/^https?:\/\/[^/?#]+\/?$/i.test(value) || /[*%@\\\s]/.test(value) || !['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash ||
+          !parsed.hostname || parsed.hostname.includes('*') || !['', '/'].includes(parsed.pathname) ||
+          parsed.port === '0' ||
+          (key === 'web_private_origins' && (parsed.protocol !== 'https:' || (parsed.port && parsed.port !== '443')))) {
+          throw new SettingsValidationError('来源不能包含路径、凭据、查询或通配符；网页仅允许 HTTPS / 443', 'web', field)
+        }
+        if (key === 'web_private_origins' && !settingsDomain(parsed.hostname, true)) throw new SettingsValidationError('网页例外必须使用完整域名，不支持 IP、单标签主机及 .local/.internal/.localhost 域名', 'web', field)
+        const canonical = `${parsed.protocol}//${parsed.hostname.toLowerCase().replace(/\.+$/, '')}${parsed.port ? ':' + parsed.port : ''}`
+        if (seen.has(canonical)) throw new SettingsValidationError('准确来源不能重复（默认端口和尾斜杠按同一来源计算）', 'web', field)
+        seen.add(canonical)
+      }
+    }
   }
 }
 
@@ -191,6 +291,7 @@ export type SaveSettingsOptions = {
   signal: AbortSignal
   onPolicySaved: (catalog: CapabilityCatalog) => void
   onModelSaved: (model: LLMConfigData) => void
+  onDeploymentSaved?: (network: DeploymentNetwork) => void
   fetcher?: typeof fetch
 }
 
@@ -198,9 +299,9 @@ export class SettingsSaveError extends Error {
   page: SettingsPage
   partial: boolean
   conflict: boolean
-  constructor(cause: unknown, page: SettingsPage, partial: boolean) {
+  constructor(cause: unknown, page: SettingsPage, partial: boolean, completed: string[] = []) {
     const detail = cause instanceof Error ? cause.message : '网络异常'
-    super(`${partial ? '能力与网页访问已保存；' : ''}${page === 'model' ? '模型配置' : '能力与网页访问'}保存失败：${detail}。未完成的更改已保留。`)
+    super(`${partial ? `${completed.length ? completed.join('、') : '能力与网络访问'}已保存；` : ''}${page === 'model' ? '模型配置' : page === 'web' ? '部署网络配置' : '能力与网络访问'}保存失败：${detail}。未完成的更改已保留。`)
     this.page = page
     this.partial = partial
     this.conflict = cause instanceof SettingsRequestError && cause.status === 409
@@ -211,20 +312,34 @@ export class SettingsSaveError extends Error {
 // Validate everything first, check policy CAS first, and acknowledge each confirmed write.
 // A later model failure must never erase the remaining draft or pretend to roll back SQLite.
 export async function saveSettings(options: SaveSettingsOptions) {
-  const { model, savedModel, apiKey, catalog, draft, signal, onPolicySaved, onModelSaved, fetcher } = options
+  const { model, savedModel, apiKey, catalog, draft, signal, onPolicySaved, onModelSaved, onDeploymentSaved, fetcher } = options
   validateSettings(model, catalog, draft, apiKey)
   let policySaved = false
+  const completed: string[] = []
   let page: SettingsPage = 'capabilities'
   try {
     if (policyChanged(catalog, draft)) {
       const next = await settingsRequest<CapabilityCatalog>('/api/agent/capabilities', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, signal,
         body: JSON.stringify({ expected_version: catalog.version, catalog_version: catalog.catalog_version,
-          disabled_ids: draft.disabledIds, enabled_ids: draft.enabledIds, web_read: draftWebPolicy(draft) }),
+          disabled_ids: draft.disabledIds, enabled_ids: draft.enabledIds, web_read: draftWebPolicy(draft), extension_network: draftExtensionPolicy(draft) }),
       }, fetcher)
       if (signal.aborted) return
       onPolicySaved(next)
       policySaved = true
+      completed.push('能力与网络访问')
+    }
+    page = 'web'
+    if (deploymentChanged(catalog, draft) && draft.deploymentPolicy) {
+      const next = await settingsRequest<DeploymentNetwork>('/api/agent/network/deployment', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, signal,
+        body: JSON.stringify({ expected_version: draft.deploymentPolicy.version,
+          extension_private_origins: lines(draft.extensionOriginText), web_private_origins: lines(draft.webOriginText) }),
+      }, fetcher)
+      if (signal.aborted) return
+      onDeploymentSaved?.(next)
+      policySaved = true
+      completed.push('部署网络例外')
     }
     page = 'model'
     if (modelChanged(model, savedModel, apiKey)) {
@@ -237,6 +352,6 @@ export async function saveSettings(options: SaveSettingsOptions) {
       onModelSaved(next.config)
     }
   } catch (cause) {
-    if (!signal.aborted) throw new SettingsSaveError(cause, page, policySaved)
+    if (!signal.aborted) throw new SettingsSaveError(cause, page, policySaved, completed)
   }
 }

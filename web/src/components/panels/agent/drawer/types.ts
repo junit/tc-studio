@@ -5,11 +5,15 @@ export interface LearnedGuideline {
   created_at: string
 }
 
-export interface SkillItem {
+export interface ScriptSkillItem {
   name: string
   description: string
   code: string
   input_schema?: Record<string, any>
+  schema_format: 'description-map' | 'json-schema-2020-12'
+  revision: number
+  integrity_status?: string
+  validation_status?: string
   created_at: string
 }
 
@@ -65,7 +69,7 @@ export interface BotSummary {
   description: string
   base_prompt: string
   learned_guidelines: LearnedGuideline[]
-  skills_count: number
+  script_skills_count: number
   memories_count: number
   guidelines_count: number
   files_count?: number
@@ -84,7 +88,7 @@ export interface BotSummary {
     content: string
     timestamp?: string
   }
-  skills?: SkillItem[]
+  script_skills?: ScriptSkillItem[]
   memories?: MemoryItem[]
   assembled_prompt?: string
   hierarchical_memory?: HierarchicalMemoryData

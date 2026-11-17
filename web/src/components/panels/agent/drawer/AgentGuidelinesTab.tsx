@@ -20,7 +20,7 @@ export const AgentGuidelinesTab: React.FC<AgentGuidelinesTabProps> = ({
       <div className="p-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-[11px] text-blue-800 dark:text-blue-300 leading-relaxed">
         {isPublicBot
           ? '这里是所有用户共用的助手准则，由对应范围的管理员显式管理。对话中自动学习的个人偏好保存在“记忆”中，仅自己可见。'
-          : '智能体可通过 enhance_self_prompt 沉淀专属行为准则，供该私有 BOT 后续任务使用。'}
+          : '智能体可通过 enhance_self_prompt 沉淀专属行为准则，供该私有智能体后续任务使用。'}
       </div>
 
       {(!guidelines || guidelines.length === 0) ? (
@@ -39,10 +39,12 @@ export const AgentGuidelinesTab: React.FC<AgentGuidelinesTabProps> = ({
                 准则 #{idx + 1}
               </span>
               <button
+                type="button"
                 disabled={!canEdit}
                 onClick={() => onDeleteGuideline(g.id)}
-                className="text-slate-400 hover:text-rose-500 p-0.5 rounded cursor-pointer opacity-0 group-hover:opacity-100 transition-opacity"
+                className="text-slate-400 hover:text-rose-500 p-0.5 rounded cursor-pointer"
                 title="删除该准则"
+                aria-label="删除该准则"
               >
                 <Trash2 className="h-3 w-3" />
               </button>

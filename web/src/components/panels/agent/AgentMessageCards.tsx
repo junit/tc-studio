@@ -211,18 +211,45 @@ export function analyzePythonScript(code: string) {
   }
   if (clean.includes('save_memory')) toolsUsed.push('save_memory')
   if (clean.includes('recall_memory')) toolsUsed.push('recall_memory')
-  if (clean.includes('save_skill')) toolsUsed.push('save_skill')
-  if (clean.includes('run_skill')) toolsUsed.push('run_skill')
+  if (clean.includes('save_script_skill')) toolsUsed.push('save_script_skill')
+  if (clean.includes('run_script_skill')) toolsUsed.push('run_script_skill')
+  if (clean.includes('list_mcp_connections')) toolsUsed.push('list_mcp_connections')
+  if (clean.includes('use_mcp_connection')) toolsUsed.push('use_mcp_connection')
+  if (clean.includes('list_skill_packages')) toolsUsed.push('list_skill_packages')
+  const extCallMatch = clean.match(/(?:use_skill_package|use_mcp_connection)\(([^)]*)\)/)
+  const extActionMatch = extCallMatch?.[1].match(/(?:action\s*=\s*|^[\s,]*)['"]([a-z-]+)['"]/)
+  const extResourceMatch = extCallMatch?.[1].match(/resource\s*=\s*['"]([^'"]+)['"]/)
+  if (clean.includes('use_skill_package')) toolsUsed.push('use_skill_package')
 
   let stepTitle = 'Python 数据推理与计算'
   if (uniqueApis.length > 0) {
     const apiBasenames = uniqueApis.map((a) => a.split('/').pop() || a)
     stepTitle = `调用 ${apiBasenames.join(', ')}`
+  } else if (extActionMatch) {
+    const extAction = extActionMatch[1]
+    const extTarget = extResourceMatch?.[1] || ''
+    const labels: Record<string, string> = {
+      'call-tool': extTarget ? `调用 MCP 工具 ${extTarget}` : '调用 MCP 工具',
+      'list-tools': '浏览 MCP 工具目录',
+      'list-resources': '浏览 MCP 资源列表',
+      'read-resource': extTarget ? `读取 MCP 资源 ${extTarget}` : '读取 MCP 资源',
+      'list-prompts': '浏览 MCP 提示模板',
+      'get-prompt': extTarget ? `读取 MCP 提示 ${extTarget}` : '读取 MCP 提示',
+      activate: '激活技能包说明',
+      read: extTarget ? `读取技能资源 ${extTarget}` : '读取技能资源',
+      'copy-asset': extTarget ? `复制技能资源 ${extTarget}` : '复制技能资源',
+      'run-script': extTarget ? `执行技能脚本 ${extTarget}` : '执行技能脚本',
+    }
+    stepTitle = labels[extAction] || '调用绑定扩展'
+  } else if (clean.includes('list_skill_packages')) {
+    stepTitle = '查看已关联技能包'
+  } else if (clean.includes('list_mcp_connections')) {
+    stepTitle = '查看已关联 MCP 连接'
   } else if (clean.includes('cloud_search_apis') || clean.includes('tim_search_apis') || clean.includes('search_apis')) {
     stepTitle = '检索腾讯云多业务接口'
   } else if (clean.includes('cloud_get_doc') || clean.includes('tim_get_doc') || clean.includes('get_doc')) {
     stepTitle = '查阅官方接口文档规范'
-  } else if (clean.includes('save_skill')) {
+  } else if (clean.includes('save_script_skill')) {
     stepTitle = '沉淀并保存自动化技能'
   } else if (clean.includes('save_memory')) {
     stepTitle = '固化业务偏好至长期记忆'

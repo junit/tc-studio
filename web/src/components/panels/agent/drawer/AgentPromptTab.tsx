@@ -219,7 +219,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
           <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-100 dark:border-slate-800/60">
             <span className="text-slate-400">自进化沉淀</span>
             <span className="font-semibold text-amber-600 dark:text-amber-400 font-mono">
-              {activeBot?.learned_guidelines?.length || 0} 准则 / {activeBot?.skills?.length || 0} 技能
+              {activeBot?.learned_guidelines?.length || 0} 准则 / {activeBot?.script_skills?.length || 0} 技能
             </span>
           </div>
         </div>
@@ -661,14 +661,14 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                         ⚡
                       </div>
                       <div className="font-bold text-slate-800 dark:text-slate-100 text-xs flex items-center gap-2">
-                        <span>模块 5：已挂载专属技能库</span>
+                  <span>模块 5：脚本技能库</span>
                         <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-amber-300 dark:border-amber-700 text-amber-600 font-normal">技能固化</Badge>
                       </div>
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
                       <span className="text-xs font-semibold text-amber-600 dark:text-amber-400 font-mono">
-                        {activeBot?.skills?.length || 0} 个
+                        {activeBot?.script_skills?.length || 0} 个
                       </span>
                       {expandedBlueprintCards.mod5 ? (
                         <ChevronDown className="h-4 w-4 text-slate-400" />
@@ -680,9 +680,9 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
 
                   {expandedBlueprintCards.mod5 && (
                     <div className="p-3.5 pt-0 space-y-2 border-t border-slate-100 dark:border-slate-800/60 mt-1">
-                      {activeBot?.skills?.length > 0 ? (
+                      {activeBot?.script_skills?.length > 0 ? (
                         <div className="space-y-2 pt-2">
-                          {activeBot.skills.map((s: any, idx: number) => (
+                          {activeBot.script_skills.map((s: any, idx: number) => (
                             <div
                               key={s.name || idx}
                               className="p-3 rounded-xl bg-slate-50/70 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 flex items-start justify-between gap-3"
@@ -712,7 +712,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                         </div>
                       ) : (
                         <div className="p-3 rounded-xl bg-slate-50/60 dark:bg-slate-950/60 border border-dashed border-slate-200 dark:border-slate-800 text-xs text-slate-400 text-center italic mt-2">
-                          暂未装配技能。多步复杂业务流执行成功后，可由智能体自主沉淀为专属技能。
+                    暂无脚本技能。多步业务流程执行成功后，可由智能体自主保存为当前智能体的脚本技能。
                         </div>
                       )}
                     </div>
@@ -977,7 +977,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                         <div className="flex items-start gap-2">
                           <span className="text-indigo-500 font-bold shrink-0">2.</span>
                           <div>
-                            <strong>自主沉淀技能 (<code>save_skill</code>)</strong>：编写并执行成功具备高复用价值的复杂流时，自主在后台沉淀固化。
+                            <strong>自主沉淀技能 (<code>save_script_skill</code>)</strong>：编写并执行成功具备高复用价值的复杂流时，自主在后台沉淀固化。
                           </div>
                         </div>
                         <div className="flex items-start gap-2">
@@ -1100,7 +1100,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                       <span>官方核心内置设定（系统保护 · 只读）</span>
                     </div>
                     <p className="text-[10px] text-slate-600 dark:text-slate-400 leading-normal">
-                      助手共享人设由平台或对应范围的管理员维护。公共 BOT 对话中的偏好、记忆和技能仅属于当前用户；也可以新建私有 BOT 定制人设。云接口调用仍受当前用户角色及高危操作确认约束。
+                      助手共享人设由平台或对应范围的管理员维护。公共智能体对话中的偏好、记忆和技能仅属于当前用户；也可以新建私有智能体定制人设。云接口调用仍受当前用户角色及高危操作确认约束。
                     </p>
                   </div>
                 </div>

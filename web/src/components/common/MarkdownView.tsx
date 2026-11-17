@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState, useRef } from 'react'
-import { marked } from 'marked'
+import { Marked, marked } from 'marked'
 import hljs from 'highlight.js'
 import 'highlight.js/styles/atom-one-dark.css'
 import { Copy, Check } from 'lucide-react'
@@ -13,6 +13,8 @@ interface MarkdownViewProps {
   copyMode?: 'header' | 'floating' | 'none'
   title?: string
   containerClassName?: string
+  /** Package documentation must never load remote images or run chart specs. */
+  passive?: boolean
 }
 
 const escapeHtml = (value: unknown): string =>
@@ -40,6 +42,21 @@ const sanitizeImageSrc = (value: unknown): string => {
   }
   return sanitizeHref(src)
 }
+
+const packageMarkdown = new Marked({
+  breaks: true, gfm: true,
+  renderer: {
+    html: ({ text }) => escapeHtml(text),
+    image: ({ text }) => `<span class="text-slate-500">[图片：${escapeHtml(text || '未加载')}，请在文件目录中查看]</span>`,
+    link: ({ href, text }) => {
+      const safe = sanitizeHref(href)
+      return /^(https?:|mailto:)/i.test(safe)
+        ? `<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer" class="text-blue-600 underline">${escapeHtml(text)}</a>`
+        : `<span>${escapeHtml(text)}</span>`
+    },
+    code: ({ text }) => `<pre><code>${escapeHtml(text)}</code></pre>`,
+  },
+})
 
 
 const markdownImageCache = new Map<string, { url?: string; promise?: Promise<string>; lastUsed: number; consumers: number }>()
@@ -239,13 +256,18 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
   copyMode = 'header',
   title = '',
   containerClassName = '',
+  passive = false,
 }) => {
   const [isCopied, setIsCopied] = useState<boolean>(false)
+  const [copyError, setCopyError] = useState('')
+  const copyEpoch = useRef(0)
+  const copyTimers = useRef(new Map<HTMLElement | string, ReturnType<typeof setTimeout>>())
   const containerRef = useRef<HTMLDivElement>(null)
 
   // 预处理内容：清洗模型内部协议残留，并将多行 <code>...</code> 规范化为 Markdown 代码块
   const preprocessedContent = useMemo(() => {
     if (!content) return ''
+    if (passive) return content
     let cleaned = content
 
     // 1. 过滤任何泄漏到正文中的 Calling tools: [...] 内部调试调用
@@ -265,11 +287,22 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
     })
 
     return cleaned
-  }, [content])
+  }, [content, passive])
+
+  useEffect(() => {
+    copyEpoch.current++
+    setIsCopied(false); setCopyError('')
+    return () => {
+      copyEpoch.current++
+      copyTimers.current.forEach(timer => clearTimeout(timer))
+      copyTimers.current.clear()
+    }
+  }, [preprocessedContent])
 
   // 检查是否包含 ```echarts 或 ```chart 语法块，支持代码块就地交互式图表渲染
   const segments = useMemo(() => {
     if (!preprocessedContent) return []
+    if (passive) return [{ type: 'markdown' as const, text: preprocessedContent }]
     const regex = /```(?:echarts|chart)\s*\n([\s\S]*?)\n```/gi
     let match
     let lastIndex = 0
@@ -299,47 +332,62 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
     }
 
     return list
-  }, [preprocessedContent])
+  }, [preprocessedContent, passive])
 
   const htmlContent = useMemo(() => {
     if (!preprocessedContent || segments.some((s) => s.type === 'echarts')) return ''
     try {
-      return marked.parse(preprocessedContent) as string
+      return (passive ? packageMarkdown : marked).parse(preprocessedContent) as string
     } catch (e) {
       console.error('Failed to parse markdown:', e)
-      return preprocessedContent
+      return passive ? escapeHtml(preprocessedContent) : preprocessedContent
     }
-  }, [preprocessedContent, segments])
+  }, [preprocessedContent, segments, passive])
 
-  const handleCopy = (e: React.MouseEvent) => {
+  const handleCopy = async (e: React.MouseEvent) => {
     e.stopPropagation()
     if (!preprocessedContent) return
-    navigator.clipboard.writeText(preprocessedContent)
-    setIsCopied(true)
-    setTimeout(() => setIsCopied(false), 2000)
+    const at = copyEpoch.current
+    clearTimeout(copyTimers.current.get('all'))
+    setIsCopied(false); setCopyError('')
+    try {
+      await navigator.clipboard.writeText(preprocessedContent)
+      if (at !== copyEpoch.current) return
+      setIsCopied(true)
+      copyTimers.current.set('all', setTimeout(() => { setIsCopied(false); copyTimers.current.delete('all') }, 2000))
+    } catch {
+      if (at === copyEpoch.current) setCopyError('复制失败，请检查剪贴板权限后重试')
+    }
   }
 
   // 捕获内部各个代码块自带的复制按钮点击事件
-  const handleContainerClick = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleContainerClick = async (e: React.MouseEvent<HTMLDivElement>) => {
     const target = (e.target as HTMLElement).closest('.markdown-code-copy-btn') as HTMLElement | null
     if (!target) return
     e.stopPropagation()
     const rawCode = target.getAttribute('data-code')
+    const at = copyEpoch.current
     if (rawCode) {
       try {
         const code = decodeURIComponent(rawCode)
-        navigator.clipboard.writeText(code)
+        setCopyError('')
+        clearTimeout(copyTimers.current.get(target))
         const label = target.querySelector('.copy-label')
+        if (label) label.textContent = '复制代码'
+        target.classList.remove('text-emerald-400')
+        await navigator.clipboard.writeText(code)
+        if (at !== copyEpoch.current) return
         if (label) {
           label.textContent = '已复制'
           target.classList.add('text-emerald-400')
-          setTimeout(() => {
+          copyTimers.current.set(target, setTimeout(() => {
             label.textContent = '复制代码'
             target.classList.remove('text-emerald-400')
-          }, 2000)
+            copyTimers.current.delete(target)
+          }, 2000))
         }
-      } catch (err) {
-        console.error('Failed to copy code snippet:', err)
+      } catch {
+        if (at === copyEpoch.current) setCopyError('复制失败，请检查剪贴板权限后重试')
       }
     }
   }
@@ -395,6 +443,8 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
           )}
         </button>
       )}
+
+      {copyError && <p role="status" className="px-3 py-1 text-xs text-amber-700 dark:text-amber-300">{copyError}</p>}
 
       {segments.some((s) => s.type === 'echarts') ? (
         <div className={`space-y-3 ${copyable && copyMode === 'floating' ? 'pr-16' : ''} ${className}`}>

@@ -59,7 +59,7 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
           search_knowledge
         </code>{' '}
         工具。
-        {isPublicBot && ' 公共 BOT 共享助手能力；这里的文档只用于当前用户的会话，其他用户无法查看、下载或检索。'}
+        {isPublicBot && ' 公共智能体共享助手能力；这里的文档只用于当前用户的会话，其他用户无法查看、下载或检索。'}
       </div>
 
       {/* 隐藏文件输入控件 */}

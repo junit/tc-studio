@@ -46,7 +46,6 @@ def verify_settings_dialog(browser, evaluate, click, wait_for):
     assert not evaluate('[...document.querySelectorAll("dialog button")].some(b => b.textContent === "重新载入")')
     assert evaluate('window.__auditRequests.filter(path => path === "/api/agent/models").length') == 0
     assert within_viewport('dialog footer')
-    browser('screenshot', '/tmp/tc-studio-settings-model-desktop.png')
 
     # Native modal focus cannot tab into the underlying conversation/sidebar.
     browser('focus', 'dialog button[type=submit]') if save_enabled() else browser('focus', '#model-provider')
@@ -58,7 +57,7 @@ def verify_settings_dialog(browser, evaluate, click, wait_for):
     wait_for('document.activeElement.id === "settings-tab-capabilities"')
     browser('press', 'End')
     wait_for('document.activeElement.id === "settings-tab-web"')
-    assert evaluate('document.querySelector("input[aria-label=网页读取]").checked') is False
+    assert evaluate('document.querySelector("#web-mode").value') == 'disabled'
     assert evaluate('document.querySelector("#settings-panel-web details").open') is False
     tab('模型连接')
     assert evaluate('document.querySelector("#settings-panel-model details").open') is False
@@ -128,7 +127,6 @@ def verify_settings_dialog(browser, evaluate, click, wait_for):
       const result = row.querySelector('[data-model-test-result]').getBoundingClientRect();
       return result.left >= button.right && Math.abs((result.top + result.bottom) / 2 - (button.top + button.bottom) / 2) < 2;
     })()''')
-    browser('screenshot', '/tmp/tc-studio-settings-model-test-desktop.png')
 
     browser('fill', '#model-name', 'synthetic-v2')
     unload = evaluate('''(() => {
@@ -147,10 +145,9 @@ def verify_settings_dialog(browser, evaluate, click, wait_for):
     tab('能力权限')
     checkbox('文件读写与发布')
     wait_for(visible('依赖未启用：文件读写与发布'))
-    browser('screenshot', '/tmp/tc-studio-settings-capabilities-desktop.png')
-    tab('网页访问')
+    tab('网络访问')
     assert evaluate('document.querySelector("#model-temperature").value') == '0'
-    browser('find', 'role', 'switch', 'click', '--name', '网页读取', '--exact')
+    browser('select', '#web-mode', 'allowlist')
     tab('模型连接')  # Validate a hidden invalid section before *any* write.
     click('保存更改')
     wait_for(visible('启用网页读取前必须批准至少一个完整域名'))
@@ -173,7 +170,6 @@ def verify_settings_dialog(browser, evaluate, click, wait_for):
     assert payload['enabled_ids'] == ['web_read']
     assert payload['web_read']['allowed_domains'] == ['pages.example.test', 'sub.pages.example.test']
     assert not save_enabled()
-    browser('screenshot', '/tmp/tc-studio-settings-web-desktop.png')
 
     # CAS conflicts stop before the global model write and require explicit reload.
     tab('模型连接')
@@ -210,7 +206,7 @@ def verify_settings_dialog(browser, evaluate, click, wait_for):
     tab('模型连接')
     browser('fill', '#model-name', 'partial-save-model')
     click('保存更改')
-    wait_for(visible('能力与网页访问已保存；模型配置保存失败'))
+    wait_for(visible('能力与网络访问已保存；模型配置保存失败'))
     before_retry = evaluate('window.__auditSettingsWrites.length')
     assert evaluate('document.querySelector("#model-name").value') == 'partial-save-model'
     assert save_enabled()
@@ -267,23 +263,26 @@ def verify_settings_dialog(browser, evaluate, click, wait_for):
       url.searchParams.set('audit-settings-mobile', '1');
       return url.href;
     })()''')
-    browser('set', 'viewport', '390', '844')
+    # Keep init scripts in the same launch as viewport emulation. Adding a new
+    # launch option after set viewport relaunches Chrome with its default size.
+    browser('close')
+    fixture = Path(__file__).resolve().parents[1] / 'tests/fixtures/public_bot_ui.js'
+    browser('--init-script', str(fixture), 'set', 'viewport', '390', '844')
     # Start a fresh mobile document: verify the settings surface without making
     # its acceptance depend on the unrelated BOT drawer's exit animation. CDP
     # viewport changes after long sessions also do not always emit native resize.
-    fixture = Path(__file__).resolve().parents[1] / 'tests/fixtures/public_bot_ui.js'
-    browser('--init-script', str(fixture), 'open', mobile_url)
+    browser('open', mobile_url)
+    wait_for('innerWidth === 390 && innerHeight === 844')
     wait_for('document.body.innerText.includes("A_CURRENT_HISTORY")')
     assert evaluate('window.__auditSettingsWrites') == []
     wait_for('!!document.querySelector("button[title=打开智能体列表]")')
     wait_for('document.querySelector("aside").getBoundingClientRect().right <= 1')
     browser('snapshot', '-i')
     browser('click', 'button[title="打开智能体列表"]')
-    browser('screenshot', '/tmp/tc-studio-settings-mobile-menu.png')
     wait_for('''(() => {
       const button = document.querySelector('aside button[aria-haspopup="dialog"]');
       const r = button.getBoundingClientRect();
-      return r.left >= 0 && r.right <= innerWidth && button.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+      return document.querySelector('aside').getBoundingClientRect().left === 0 && r.left >= 0 && r.right <= innerWidth && button.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
     })()''')
     click('配置')
     wait_for('!!document.querySelector("dialog[open] #model-name")')
@@ -292,7 +291,6 @@ def verify_settings_dialog(browser, evaluate, click, wait_for):
     click('获取模型列表')
     wait_for('document.querySelectorAll("#settings-models [role=option]").length === 2')
     assert within_viewport('#settings-models')
-    browser('screenshot', '/tmp/tc-studio-settings-model-options-mobile.png')
     browser('find', 'role', 'option', 'click', '--name', 'synthetic-v2', '--exact')
     assert evaluate('document.querySelector("#model-name").value') == 'synthetic-v2'
     # Empty lists and failures must leave manual entry and retries usable.
@@ -309,14 +307,13 @@ def verify_settings_dialog(browser, evaluate, click, wait_for):
     browser('fill', '#model-name', 'custom-mobile-model')
     browser('press', 'Escape')
     browser('click', '#model-url')
-    browser('screenshot', '/tmp/tc-studio-settings-model-mobile.png')
-    for name in ['能力权限', '网页访问']:
+    for name in ['能力权限', '网络访问']:
         tab(name)
         assert within_viewport('dialog footer')
         assert evaluate('document.querySelector("dialog").scrollWidth <= innerWidth')
+    browser('select', '#web-mode', 'allowlist')
+    browser('scrollintoview', '#web-domains')
     assert within_viewport('#web-domains')
-    browser('screenshot', '/tmp/tc-studio-settings-web-mobile.png')
-    browser('find', 'role', 'switch', 'click', '--name', '网页读取', '--exact')
     browser('fill', '#web-domains', 'pages.example.test\nmobile.example.test')
     click('保存更改')
     saved()
@@ -331,7 +328,6 @@ def verify_settings_dialog(browser, evaluate, click, wait_for):
     browser('set', 'viewport', '1280', '900')
     tab('模型连接')
     evaluate('document.documentElement.classList.add("dark"); true')
-    browser('screenshot', '/tmp/tc-studio-settings-model-desktop-dark.png')
     dark_audit = browser('a11y', '--selector', 'dialog', '--tags', 'wcag2a,wcag2aa')
     assert dark_audit.get('counts', {}).get('violations') == 0, dark_audit
     print(f'Dark settings accessibility: 0 violations; {dark_audit["counts"]["incomplete"]} incomplete rules require visual review')

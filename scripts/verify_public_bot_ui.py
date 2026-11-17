@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 
@@ -22,7 +23,8 @@ def main() -> None:
     options = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     session = f'tc-public-ui-{os.getpid()}'
-    command = ['rtk', 'proxy', 'agent-browser', '--session', session, '--json']
+    prefix = ['rtk', 'proxy'] if shutil.which('rtk') else []
+    command = [*prefix, 'agent-browser', '--session', session, '--json']
 
     def browser(*arguments: str):
         process = subprocess.run(command + list(arguments), capture_output=True, text=True, timeout=45, cwd=root)

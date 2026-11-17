@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Loader2, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { dialogStyles } from '@/components/common/dialogStyles'
 import { getAccessToken } from '@/lib/auth'
 import {
-  capabilityDraft, modelChanged, policyChanged, saveSettings, settingsRequest,
+  capabilityDraft, deploymentChanged, modelChanged, modelLimits, policyChanged, saveSettings, settingsRequest,
   SettingsSaveError, SettingsValidationError,
 } from '@/lib/agent-settings'
 import type { CapabilityCatalog, CapabilityDraft, SettingsPage } from '@/lib/agent-settings'
@@ -20,12 +21,8 @@ const providers = [
   { id: 'openai', label: 'OpenAI', model: 'gpt-4o', url: 'https://api.openai.com/v1' },
   { id: 'custom', label: '自定义 OpenAI 兼容接口', model: '', url: '' },
 ]
-const modelLimits = [
-  ['max_steps', '执行轮数上限', 5, 200, 1], ['temperature', '模型温度', 0, 2, 0.1],
-  ['context_budget', '上下文字符预算', 4000, 2000000, 1000], ['max_context_turns', '保留对话轮数', 5, 200, 1],
-] as const
 const pages: { id: SettingsPage; label: string }[] = [
-  { id: 'model', label: '模型连接' }, { id: 'capabilities', label: '能力权限' }, { id: 'web', label: '网页访问' },
+  { id: 'model', label: '模型连接' }, { id: 'capabilities', label: '能力权限' }, { id: 'web', label: '网络访问' },
 ]
 
 type Props = { onClose: () => void; onModelSaved: (model: LLMConfigData) => void; returnFocusTo: HTMLElement | null }
@@ -61,7 +58,8 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null)
   const modelDirty = !!model && !!savedModel && modelChanged(model, savedModel, apiKey)
   const policyDirty = !!catalog && !!draft && policyChanged(catalog, draft)
-  const dirty = modelDirty || policyDirty
+  const deploymentDirty = !!catalog && !!draft && deploymentChanged(catalog, draft)
+  const dirty = modelDirty || policyDirty || deploymentDirty
 
   useEffect(() => {
     const dialog = dialogRef.current!
@@ -166,10 +164,20 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
     requests.current.add(controller)
     try {
       await saveSettings({ model, savedModel, apiKey, catalog, draft, signal: controller.signal,
-        onPolicySaved(next) { setCatalog(next); setDraft(capabilityDraft(next)) },
+        onPolicySaved(next) {
+          setCatalog(next)
+          setDraft((current) => ({ ...capabilityDraft(next),
+            ...(current ? { deploymentPolicy: current.deploymentPolicy, extensionOriginText: current.extensionOriginText, webOriginText: current.webOriginText } : {}),
+          }))
+        },
+        onDeploymentSaved(next) {
+          setCatalog((current) => current ? { ...current, deployment_network: next } : current)
+          setDraft((current) => current ? { ...current, deploymentPolicy: next,
+            extensionOriginText: next.values.extension_private_origins.join('\n'), webOriginText: next.values.web_private_origins.join('\n') } : current)
+        },
         onModelSaved(next) { setModel(next); setSavedModel(next); setApiKey(''); onModelSaved(next) },
       })
-      if (!controller.signal.aborted) setNotice(policyDirty ? '配置已保存。能力与网页访问策略对新任务生效，运行中的任务继续使用原版本。' : '配置已保存。')
+      if (!controller.signal.aborted) setNotice(policyDirty || deploymentDirty ? '配置已保存。后续网络请求按最新规则检查，其它能力变更对新任务生效。' : '配置已保存。')
     } catch (cause) {
       if (controller.signal.aborted) return
       setError(cause instanceof Error ? cause.message : '保存失败，未完成的更改已保留')
@@ -236,7 +244,7 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
   return createPortal(
     <dialog ref={dialogRef} aria-labelledby={confirmAction ? 'settings-confirm-title' : 'agent-settings-title'}
       onCancel={(event) => { event.preventDefault(); if (confirmAction) setConfirmAction(null); else requestAction('close') }}
-      className="m-auto h-dvh max-h-dvh w-screen max-w-none overflow-hidden border border-slate-200 bg-white p-0 text-slate-900 backdrop:bg-slate-950/50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100 sm:h-[min(780px,92dvh)] sm:max-h-[92dvh] sm:w-[min(960px,calc(100vw-3rem))] sm:rounded-lg">
+      className={dialogStyles.shell}>
       {confirmAction && <div className="flex h-full items-center justify-center p-6">
         <div className="max-w-sm space-y-5">
           <h2 id="settings-confirm-title" className="text-lg font-semibold">{confirmAction === 'close' ? '放弃未保存的更改？' : '重新载入并放弃更改？'}</h2>
@@ -253,9 +261,9 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
         </div>
       </div>}
       <form hidden={!!confirmAction} noValidate onSubmit={(event) => { event.preventDefault(); void save() }} className={confirmAction ? 'hidden' : 'flex h-full flex-col'}>
-        <header className="flex shrink-0 items-start justify-between gap-4 border-b border-slate-200 px-5 py-4 dark:border-slate-800 sm:px-6">
-          <div><h2 ref={titleRef} tabIndex={-1} id="agent-settings-title" className="text-lg font-semibold outline-none">模型与能力配置</h2><p className="mt-1 text-sm text-slate-500 dark:text-slate-400">管理员设置 · 所有分区统一保存</p></div>
-          <button type="button" aria-label="关闭配置" disabled={saving} onClick={() => requestAction('close')} className="rounded-md p-2 text-slate-500 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-500 disabled:opacity-40 dark:hover:bg-slate-800"><X className="h-5 w-5" /></button>
+        <header className={dialogStyles.header}>
+          <div><h2 ref={titleRef} tabIndex={-1} id="agent-settings-title" className={dialogStyles.title}>模型与能力配置</h2><p className={dialogStyles.subtitle}>管理员设置 · 所有分区统一保存</p></div>
+          <button type="button" aria-label="关闭配置" disabled={saving} onClick={() => requestAction('close')} className={dialogStyles.close}><X className="h-5 w-5" /></button>
         </header>
         <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
           <nav aria-label="配置分类" className="shrink-0 border-b border-slate-200 px-3 dark:border-slate-800 sm:w-44 sm:border-b-0 sm:border-r sm:px-3 sm:py-5">
@@ -273,11 +281,11 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
                 className={`flex-1 whitespace-nowrap border-b-2 px-3 py-3 text-sm font-medium focus-visible:outline-2 focus-visible:outline-blue-500 sm:flex-none sm:rounded-md sm:border-b-0 sm:text-left ${page === item.id ? 'border-blue-600 text-blue-700 sm:bg-slate-100 dark:text-blue-400 dark:sm:bg-slate-800' : 'border-transparent text-slate-600 hover:bg-slate-50 dark:text-slate-400 dark:hover:bg-slate-800'}`}>{item.label}</button>)}
             </div>
           </nav>
-          <div ref={contentRef} data-settings-content aria-busy={loading} className="min-h-0 min-w-0 flex-1 overflow-y-auto p-5 sm:p-6">
+          <div ref={contentRef} data-settings-content aria-busy={loading} className={dialogStyles.content}>
             {loading ? <p role="status" className="flex items-center gap-2 py-6 text-sm text-slate-500 dark:text-slate-400"><Loader2 className="h-4 w-4 animate-spin" />正在加载配置……</p> : model && catalog && draft ? <>
               <section id="settings-panel-model" role="tabpanel" aria-labelledby="settings-tab-model" hidden={page !== 'model'}>
                 <h3 className="text-base font-semibold">模型连接</h3>
-                <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">服务级默认模型，供未设置专属模型的 BOT 使用。</p>
+                <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">服务级默认模型，供未设置专属模型的智能体使用。</p>
                 <fieldset disabled={saving || testing} className="mt-5 space-y-5">
                   <div><label htmlFor="model-provider" className="mb-2 block text-sm font-medium">模型提供商</label>
                       <select id="model-provider" className={inputClass} value={model.provider} onChange={(event) => {
@@ -320,7 +328,7 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
             </> : null}
           </div>
         </div>
-        <footer className="shrink-0 border-t border-slate-200 px-5 py-4 dark:border-slate-800 sm:px-6">
+        <footer className={dialogStyles.footer}>
           {error && <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
             <div role="alert" className="min-w-0 flex-1 basis-48 max-h-24 overflow-y-auto text-sm leading-6 text-red-600 dark:text-red-400">{error}{conflict && <span className="block">其他管理员或服务版本已更新配置，请重新载入后再编辑。</span>}</div>
             {!errorField && <Button type="button" variant="outline" disabled={loading || saving} onClick={() => requestAction('reload')}>重新载入</Button>}

@@ -40,6 +40,8 @@ import {
   Share2,
   Globe,
   Menu,
+  Blocks,
+  MessageCircleQuestion,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -55,14 +57,31 @@ import {
 import { AgentTopologyViewer } from '@/components/agent/AgentTopologyViewer'
 import type { OrchestrationEvent } from '@/components/agent/AgentTopologyViewer'
 import { ConsentGateCard, ApprovalData } from './agent/ConsentGateCard'
+import { AgentQuestionCard } from './agent/AgentQuestionCard'
+import {
+  applyQuestionResolution,
+  closePendingQuestions,
+  findPendingQuestion,
+  interactionsFromMetadata,
+  receiveQuestion,
+  resolveQuestionInList,
+  upsertQuestion,
+} from '@/lib/agent-questions'
+import type { AgentQuestionAnswer, AgentQuestionData } from '@/lib/agent-questions'
 import { AgentPromptTab } from './agent/drawer/AgentPromptTab'
 import { AgentSettingsDialog } from './agent/AgentSettingsDialog'
+import { ExtensionManagerDialog } from './agent/ExtensionManagerDialog'
+import { ScriptSkillEditor } from './agent/ScriptSkillEditor'
+import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
+import { ScriptSkillReview } from './agent/SkillReviewPanel'
+import { McpInputInbox } from './agent/McpInputInbox'
+import { McpActivityInbox } from './agent/McpActivityInbox'
 import { AgentGuidelinesTab } from './agent/drawer/AgentGuidelinesTab'
 import { AgentSkillsTab } from './agent/drawer/AgentSkillsTab'
 import { AgentMemoryTab } from './agent/drawer/AgentMemoryTab'
 import { AgentFilesTab as FilesTab } from './agent/drawer/AgentFilesTab'
 import { AgentKnowledgeTab } from './agent/drawer/AgentKnowledgeTab'
-import type { SkillItem } from './agent/drawer/types'
+import type { ScriptSkillItem } from './agent/drawer/types'
 import {
   BotSummary,
   BotFileItem,
@@ -111,11 +130,12 @@ interface ChatMessage {
   codeBlocks?: Array<{ step: number; code: string; status?: 'running' | 'success' | 'error' }>
   executionLogs?: Array<{ step: number; output: string; status?: 'running' | 'success' | 'error' }>
   pendingApproval?: ApprovalData
+  questionCards?: AgentQuestionData[]
   toolCalls?: Array<{ step: number; output: string }>
   orchestrations?: any[]
   metadata?: ChatMetadata
   isStreaming?: boolean
-  streamStatus?: 'thinking' | 'coding' | 'executing' | 'answering' | 'done' | 'error' | 'waiting_approval'
+  streamStatus?: 'thinking' | 'coding' | 'executing' | 'answering' | 'done' | 'error' | 'waiting_approval' | 'waiting_input'
   currentStep?: number
   startTime?: number
   elapsedSeconds?: number
@@ -126,12 +146,13 @@ interface ActiveRunSummary {
   run_id: string
   bot_id: string
   status: 'running' | 'done' | 'error' | 'stopped'
-  stream_status?: 'thinking' | 'coding' | 'executing' | 'answering' | 'done' | 'error' | 'waiting_approval'
+  stream_status?: 'thinking' | 'coding' | 'executing' | 'answering' | 'done' | 'error' | 'waiting_approval' | 'waiting_input'
   start_time?: number
   elapsed_seconds?: number
   current_step?: number
   user_message?: string
   pending_approval?: ApprovalData
+  pending_question?: AgentQuestionData
 }
 
 
@@ -202,9 +223,9 @@ export const AgentPanel: React.FC = () => {
   const showToast = useApiStore((state) => state.showToast)
   const apis = useApiStore((state) => state.apis)
   const activeServiceId = useApiStore((state) => state.activeServiceId)
-  const totalApisCount = apis.length || 427
+  const totalApisCount = apis.length
 
-  // BOT 列表与当前选中
+  // 智能体列表与当前选中
   const [bots, setBots] = useState<BotSummary[]>([])
   const [activeBotId, setActiveBotId] = useState<string>('default_assistant')
   const [activeBot, setActiveBot] = useState<any>(null)
@@ -251,6 +272,17 @@ export const AgentPanel: React.FC = () => {
   const [totalHistoryCount, setTotalHistoryCount] = useState<number>(0)
   const [inputMessage, setInputMessage] = useState<string>('')
   const [isGenerating, setIsGenerating] = useState<boolean>(false)
+  const pendingQuestion = useMemo(() => {
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const question = findPendingQuestion(messages[index].questionCards)
+      if (question) return question
+    }
+    return undefined
+  }, [messages])
+  const lastAssistantMessageId = useMemo(
+    () => [...messages].reverse().find((msg) => msg.role === 'assistant')?.id,
+    [messages],
+  )
   const abortControllerRef = useRef<AbortController | null>(null)
   const activeBotIdRef = useRef(activeBotId)
   const botRequestEpochRef = useRef(0)
@@ -291,10 +323,10 @@ export const AgentPanel: React.FC = () => {
   const [isDraggingOver, setIsDraggingOver] = useState<boolean>(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  // 全局所有 BOT 的后台运行状态（映射 bot_id -> ActiveRunSummary）
+  // 全局所有智能体的后台运行状态（映射 bot_id -> ActiveRunSummary）
   const [activeRunsMap, setActiveRunsMap] = useState<Record<string, ActiveRunSummary>>({})
 
-  // 查询全局正在运行的 BOT 任务列表
+  // 查询全局正在运行的智能体任务列表
   const fetchActiveRuns = useCallback(async () => {
     try {
       const res = await fetch('/api/agent/active-runs')
@@ -906,6 +938,64 @@ export const AgentPanel: React.FC = () => {
     }
   }
 
+  const [submittingQuestionId, setSubmittingQuestionId] = useState<string | null>(null)
+
+  const updateQuestionCard = (questionId: string, update: (question: AgentQuestionData) => AgentQuestionData) => {
+    setMessages((prev) =>
+      prev.map((msg) =>
+        msg.questionCards?.some((question) => question.question_id === questionId)
+          ? { ...msg, questionCards: msg.questionCards.map((question) => (question.question_id === questionId ? update(question) : question)) }
+          : msg
+      )
+    )
+  }
+
+  const handleQuestionResponse = async (
+    question: AgentQuestionData,
+    action: 'answer' | 'skip' | 'reply',
+    body: { answers?: AgentQuestionAnswer[]; text?: string } = {},
+  ): Promise<boolean> => {
+    const botId = activeBotId
+    const runId = question.run_id || activeRunsMap[botId]?.run_id
+    if (!botId || !runId) {
+      showToast({ type: 'error', message: '无法定位当前任务，请刷新页面后重试' })
+      return false
+    }
+    try {
+      setSubmittingQuestionId(question.question_id)
+      const res = await fetch(`/api/agent/bots/${botId}/questions/${encodeURIComponent(question.question_id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ run_id: runId, action, answers: body.answers || [], text: body.text }),
+      })
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}))
+        if (res.status === 404 || res.status === 409) {
+          updateQuestionCard(question.question_id, (current) => (current.status === 'pending' ? { ...current, status: 'closed' } : current))
+        }
+        throw new Error(typeof errData.detail === 'string' ? errData.detail : '提交回答失败，请检查后重试')
+      }
+      const status = action === 'answer' ? 'answered' : action === 'skip' ? 'skipped' : 'replied'
+      updateQuestionCard(question.question_id, (current) =>
+        applyQuestionResolution(current, {
+          question_id: current.question_id,
+          status,
+          answers: (body.answers || []).map((answer) => ({
+            ...answer,
+            question: current.questions.find((item) => item.id === answer.question_id)?.question,
+          })),
+          text: body.text,
+        })
+      )
+      return true
+    } catch (err: any) {
+      showToast({ type: 'error', message: err.message || '提交回答失败' })
+      return false
+    } finally {
+      setSubmittingQuestionId(null)
+    }
+  }
+
   const [isExporting, setIsExporting] = useState<boolean>(false)
 
   const handleExportChat = async (format: 'markdown' | 'html') => {
@@ -995,6 +1085,13 @@ export const AgentPanel: React.FC = () => {
 
   // 复制反馈
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null)
+  const copyEpoch = useRef(0)
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => {
+    copyEpoch.current++
+    setCopiedCodeId(null)
+    return () => { copyEpoch.current++; clearTimeout(copyTimer.current) }
+  }, [activeBotId])
 
   // 弹窗状态
   const [isCreateBotModalOpen, setIsCreateBotModalOpen] = useState<boolean>(false)
@@ -1005,11 +1102,15 @@ export const AgentPanel: React.FC = () => {
   const [isCreatingBot, setIsCreatingBot] = useState<boolean>(false)
   const [createProgressStage, setCreateProgressStage] = useState<number>(0)
   const [isSkillModalOpen, setIsSkillModalOpen] = useState<boolean>(false)
-  const [inspectingSkill, setInspectingSkill] = useState<SkillItem | null>(null)
+  const [inspectingSkill, setInspectingSkill] = useState<ScriptSkillItem | null>(null)
 
   // 沉淀技能弹窗
   const [isSaveSkillModalOpen, setIsSaveSkillModalOpen] = useState<boolean>(false)
-  const [skillToSave, setSkillToSave] = useState({ name: '', description: '', python_code: '' })
+  const [extensionDialog, setExtensionDialog] = useState<{ connectionId?: string; packageId?: string; tab?: 'skill_package' | 'mcp'; draft?: { markdown: string; files: Record<string, string> } } | null>(null)
+  const [editingScriptSkill, setEditingScriptSkill] = useState<ScriptSkillItem | null>(null)
+  const [deletingScriptSkill, setDeletingScriptSkill] = useState<string | null>(null)
+  const [deletingScriptBusy, setDeletingScriptBusy] = useState(false)
+  const [packagesRefresh, setPackagesRefresh] = useState(0)
 
   // 模型配置
   const [isModelModalOpen, setIsModelModalOpen] = useState<boolean>(false)
@@ -1028,7 +1129,7 @@ export const AgentPanel: React.FC = () => {
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || '转移失败')
-      showToast({ type: 'success', message: 'BOT 所有权已转移' })
+      showToast({ type: 'success', message: '智能体所有权已转移' })
       setOwnershipSubject('')
       await fetchBots()
       await loadBotDetails(activeBotId)
@@ -1043,7 +1144,7 @@ export const AgentPanel: React.FC = () => {
   const [deleteConfirmInput, setDeleteConfirmInput] = useState<string>('')
   const [isDeletingBot, setIsDeletingBot] = useState<boolean>(false)
 
-  // @智能体 协同指挥下拉
+  // @智能体协同指挥下拉
   const [isMentionDropdownOpen, setIsMentionDropdownOpen] = useState<boolean>(false)
   const [mentionFilter, setMentionFilter] = useState<string>('')
   const [selectedMentionIndex, setSelectedMentionIndex] = useState<number>(0)
@@ -1087,14 +1188,14 @@ export const AgentPanel: React.FC = () => {
     }
   }
 
-  // 初始化拉取 BOT 列表、LLM 配置与角色模板
+  // 初始化拉取智能体列表、LLM 配置与角色模板
   useEffect(() => {
     fetchBots()
     fetchLlmConfig()
     fetchBotTemplates()
   }, [])
 
-  // 切换 BOT 时拉取详情与历史
+  // 切换智能体时拉取详情与历史
   useLayoutEffect(() => {
     if (activeBotId) {
       activeBotIdRef.current = activeBotId
@@ -1127,6 +1228,8 @@ export const AgentPanel: React.FC = () => {
       setInspectingSkill(null)
       setIsSkillModalOpen(false)
       setIsSaveSkillModalOpen(false)
+      setDeletingScriptSkill(null)
+      setDeletingScriptBusy(false)
       setIsEditProfileModalOpen(false)
       setIsModelModalOpen(false)
       setPreviewImage(null)
@@ -1167,7 +1270,7 @@ export const AgentPanel: React.FC = () => {
     })
   }, [bots, mentionFilter])
 
-  // 点击外部关闭 @智能体 协同下拉框
+  // 点击外部关闭 @智能体协同下拉框
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (
@@ -1267,6 +1370,7 @@ export const AgentPanel: React.FC = () => {
                   start_time: payload.start_time,
                   current_step: payload.current_step || 1,
                   user_message: payload.user_message || prev[botId]?.user_message || '',
+                  pending_question: receiveQuestion(payload.pending_question) ?? undefined,
                 },
               }
             }
@@ -1280,6 +1384,12 @@ export const AgentPanel: React.FC = () => {
             }
             if (currentEvent === 'approval_resolved') {
               return { ...prev, [botId]: { ...run, stream_status: payload.decision === 'approve' ? 'executing' : run.stream_status, pending_approval: undefined } }
+            }
+            if (currentEvent === 'question_required') {
+              return { ...prev, [botId]: { ...run, stream_status: 'waiting_input', pending_question: receiveQuestion(payload) ?? undefined } }
+            }
+            if (currentEvent === 'question_resolved') {
+              return { ...prev, [botId]: { ...run, stream_status: 'executing', pending_question: undefined } }
             }
             if (currentEvent === 'answer_start') {
               return { ...prev, [botId]: { ...run, stream_status: 'answering' } }
@@ -1314,6 +1424,17 @@ export const AgentPanel: React.FC = () => {
                 if (r.stream_status) updated.streamStatus = r.stream_status
                 if (r.current_step) updated.currentStep = r.current_step
                 if (r.pending_approval !== undefined) updated.pendingApproval = r.pending_approval
+                const syncedQuestion = receiveQuestion(r.pending_question)
+                if (syncedQuestion) {
+                  updated.questionCards = upsertQuestion(
+                    closePendingQuestions(updated.questionCards, 'closed', syncedQuestion.question_id),
+                    syncedQuestion,
+                  )
+                } else if (r.pending_question === null) {
+                  // Resolved while this client was disconnected; the outcome
+                  // arrives with the persisted turn.
+                  updated.questionCards = closePendingQuestions(updated.questionCards)
+                }
                 if (r.status === 'done' || r.status === 'error' || r.status === 'stopped') {
                   updated.isStreaming = false
                   updated.streamStatus = r.status === 'error' ? 'error' : 'done'
@@ -1387,6 +1508,15 @@ export const AgentPanel: React.FC = () => {
                 if (payload.decision === 'approve') {
                   updated.streamStatus = 'executing'
                 }
+              } else if (currentEvent === 'question_required') {
+                const question = receiveQuestion(payload)
+                if (question) {
+                  updated.questionCards = upsertQuestion(updated.questionCards, question)
+                  updated.streamStatus = 'waiting_input'
+                }
+              } else if (currentEvent === 'question_resolved') {
+                updated.questionCards = resolveQuestionInList(updated.questionCards, payload)
+                updated.streamStatus = 'executing'
               } else if (currentEvent === 'orchestration') {
                 const existingOrchs = [...(updated.orchestrations || [])]
                 existingOrchs.push(payload)
@@ -1424,6 +1554,10 @@ export const AgentPanel: React.FC = () => {
               } else if (currentEvent === 'done' || currentEvent === 'stopped') {
                 updated.isStreaming = false
                 updated.streamStatus = 'done'
+                updated.questionCards = closePendingQuestions(
+                  updated.questionCards,
+                  currentEvent === 'stopped' || payload.status === 'stopped' ? 'cancelled' : 'closed',
+                )
                 if (payload.orchestrations) {
                   updated.orchestrations = payload.orchestrations
                 }
@@ -1444,6 +1578,7 @@ export const AgentPanel: React.FC = () => {
                 updated.isStreaming = false
                 updated.streamStatus = 'error'
                 updated.content = `❌ **执行遇到错误**: ${payload.error || '未知异常'}`
+                updated.questionCards = closePendingQuestions(updated.questionCards)
               }
 
               return updated
@@ -1462,14 +1597,9 @@ export const AgentPanel: React.FC = () => {
         setIsGenerating(false)
         abortControllerRef.current = null
       }
-      if (activeBotIdRef.current !== botId || isCurrentController) {
-        setActiveRunsMap((prev) => {
-          if (!prev[botId]) return prev
-          const next = { ...prev }
-          delete next[botId]
-          return next
-        })
-      }
+      // Losing an SSE reader does not stop its server-side run. Keep the
+      // input inbox mounted until a terminal event or authoritative poll.
+      void fetchActiveRuns()
 
       // 旧 Bot 的流只清理运行状态，不再更新当前视图中的消息或详情。
       if (activeBotIdRef.current !== botId) return
@@ -1513,14 +1643,14 @@ export const AgentPanel: React.FC = () => {
         })
       )
 
-      // 刷新当前 BOT 的资产（可能已经自增强了提示词、写入了记忆或沉淀了新技能）
+      // 刷新当前智能体的资产（可能已经自增强了提示词、写入了记忆或沉淀了新技能）
       fetchBotFiles(botId)
       loadBotDetails(botId, botRequestEpochRef.current)
       fetchBots()
     }
   }
 
-  // 页面刷新或切换 BOT 时无感重连后台执行中的流
+  // 页面刷新或切换智能体时无感重连后台执行中的流
   const attachToActiveRunStream = async (botId: string, assistantMsgId: string) => {
     if (activeBotIdRef.current !== botId) return
     const controller = new AbortController()
@@ -1592,7 +1722,7 @@ export const AgentPanel: React.FC = () => {
         }))
       }
 
-      // 检查当前 BOT 是否存在后台正在运行的会话（刷新/切换恢复）
+      // 检查当前智能体是否存在后台正在运行的会话（刷新/切换恢复）
       let activeRunData: any = null
       try {
         const activeRes = await fetch(`/api/agent/bots/${botId}/active-run`)
@@ -1638,6 +1768,10 @@ export const AgentPanel: React.FC = () => {
             status: l.status === 'error' ? ('error' as const) : ('success' as const),
           })),
           pendingApproval: activeRunData.pending_approval || undefined,
+          questionCards: (() => {
+            const question = receiveQuestion(activeRunData.pending_question)
+            return question ? [question] : undefined
+          })(),
           toolCalls: [],
           metadata: {},
           isStreaming: true,
@@ -1662,6 +1796,7 @@ export const AgentPanel: React.FC = () => {
             current_step: activeRunData.current_step || 1,
             user_message: activeRunData.user_message,
             pending_approval: activeRunData.pending_approval,
+            pending_question: receiveQuestion(activeRunData.pending_question) ?? undefined,
           },
         }))
 
@@ -1825,12 +1960,7 @@ export const AgentPanel: React.FC = () => {
 
       await consumeSSEStream(response, assistantMsgId, activeBotId, controller)
     } catch (err: any) {
-      setActiveRunsMap((prev) => {
-        if (!prev[activeBotId]) return prev
-        const next = { ...prev }
-        delete next[activeBotId]
-        return next
-      })
+      void fetchActiveRuns()
       if (err.name !== 'AbortError') {
         setMessages((prev) =>
           prev.map((msg) =>
@@ -2002,7 +2132,7 @@ export const AgentPanel: React.FC = () => {
 
     if (botNames.length === 0) return content
 
-    // 匹配 @智能体名称 或 直接出现的 智能体名称
+    // 匹配 @智能体名称 或 直接出现的智能体名称
     const escaped = botNames.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
     const regex = new RegExp(`(@?(?:${escaped}))`, 'g')
     const parts = content.split(regex)
@@ -2068,7 +2198,25 @@ export const AgentPanel: React.FC = () => {
 
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
+      void handleComposerSubmit()
+    }
+  }
+
+  // While the agent waits on a question, the composer answers it instead of
+  // starting a new turn (which would stop the waiting run).
+  const handleComposerSubmit = async () => {
+    if (!pendingQuestion) {
       handleSendMessage()
+      return
+    }
+    const text = inputMessage.trim()
+    if (!text || submittingQuestionId) return
+    if (attachedFiles.length > 0) {
+      showToast({ type: 'info', message: '回复提问时不能附带文件，请先移除附件' })
+      return
+    }
+    if (await handleQuestionResponse(pendingQuestion, 'reply', { text })) {
+      setInputMessage('')
     }
   }
 
@@ -2230,52 +2378,46 @@ export const AgentPanel: React.FC = () => {
       if (isCurrentBotRequest(botId, requestEpoch)) setIsSavingProfile(false)
     }
   }
-  const handleSaveSkillConfirm = async () => {
-    if (!skillToSave.name.trim() || !skillToSave.python_code.trim()) {
-      showToast({ type: 'warning', message: '技能名称与脚本代码不能为空' })
-      return
-    }
-    try {
-      const res = await fetch(`/api/agent/bots/${activeBotId}/skills`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(skillToSave),
-      })
-      const data = await res.json()
-      if (res.ok) {
-        showToast({ type: 'success', message: `⚡ 技能「${skillToSave.name}」已沉淀到当前智能体！` }, 3500)
-        setIsSaveSkillModalOpen(false)
-        loadBotDetails(activeBotId)
-        fetchBots()
-        setActiveTab('skills')
-        setIsDrawerOpen(true)
-      } else {
-        showToast({ type: 'warning', message: data.detail || '保存技能失败' })
-      }
-    } catch (e: any) {
-      showToast({ type: 'warning', message: e.message || '网络异常' })
-    }
-  }
-
   const handleDeleteSkill = async (skillName: string) => {
-    if (!confirm(`确定删除技能「${skillName}」吗？`)) return
+    if (deletingScriptBusy) return
+    const botId = activeBotId
+    const at = botRequestEpochRef.current
+    setDeletingScriptBusy(true)
     try {
-      const res = await fetch(`/api/agent/bots/${activeBotId}/skills/${encodeURIComponent(skillName)}`, {
+      const res = await fetch(`/api/agent/bots/${activeBotId}/script-skills/${encodeURIComponent(skillName)}`, {
         method: 'DELETE',
       })
       if (res.ok) {
         showToast({ type: 'success', message: `技能 [${skillName}] 已删除` })
-        loadBotDetails(activeBotId)
-      }
+        if (isCurrentBotRequest(botId, at)) { setDeletingScriptSkill(null); loadBotDetails(botId); fetchBots() }
+      } else throw new Error('删除失败')
     } catch {
-      showToast({ type: 'error', message: '删除失败' })
-    }
+      if (isCurrentBotRequest(botId, at)) showToast({ type: 'error', message: '删除失败' })
+    } finally { if (isCurrentBotRequest(botId, at)) setDeletingScriptBusy(false) }
+  }
+  const generatePackageDraft = async (skill: ScriptSkillItem) => {
+    const botId = activeBotId
+    const at = botRequestEpochRef.current
+    try {
+      const response = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}/script-skills/${encodeURIComponent(skill.name)}/package-draft?revision=${skill.revision}`)
+      const value = await response.json()
+      if (!response.ok) throw new Error(typeof value.detail === 'string' ? value.detail : '无法生成草稿')
+      if (isCurrentBotRequest(botId, at)) setExtensionDialog({ tab: 'skill_package', draft: value })
+    } catch (cause) { if (isCurrentBotRequest(botId, at)) showToast({ type: 'error', message: cause instanceof Error ? cause.message : '无法生成草稿' }) }
   }
 
-  const copyToClipboard = (text: string, id: string) => {
-    navigator.clipboard.writeText(text)
-    setCopiedCodeId(id)
-    setTimeout(() => setCopiedCodeId(null), 2000)
+  const copyToClipboard = async (text: string, id: string) => {
+    const at = copyEpoch.current
+    clearTimeout(copyTimer.current)
+    setCopiedCodeId(null)
+    try {
+      await navigator.clipboard.writeText(text)
+      if (at !== copyEpoch.current) return
+      setCopiedCodeId(id)
+      copyTimer.current = setTimeout(() => setCopiedCodeId(null), 2000)
+    } catch {
+      if (at === copyEpoch.current) showToast({ type: 'error', message: '复制失败，请检查剪贴板权限后重试' })
+    }
   }
   return (
     <div className="flex h-full w-full overflow-hidden bg-slate-50 dark:bg-slate-950 relative">
@@ -2370,6 +2512,8 @@ export const AgentPanel: React.FC = () => {
               const currentStep = activeRun?.current_step || 1
               const runningLabel = streamStatus === 'waiting_approval'
                 ? '待确认'
+                : streamStatus === 'waiting_input'
+                ? '待选择'
                 : streamStatus === 'executing'
                 ? `执行中${currentStep > 1 ? ` #${currentStep}` : ''}`
                 : streamStatus === 'coding'
@@ -2379,6 +2523,8 @@ export const AgentPanel: React.FC = () => {
                 : '思考中'
               const runningDescription = streamStatus === 'waiting_approval'
                 ? '等待确认操作……'
+                : streamStatus === 'waiting_input'
+                ? '等待你的选择……'
                 : streamStatus === 'executing'
                 ? '正在执行 Python / 工具代码……'
                 : streamStatus === 'coding'
@@ -2469,6 +2615,8 @@ export const AgentPanel: React.FC = () => {
                       <span className="inline-flex items-center gap-1 shrink-0 text-blue-600 dark:text-blue-400" role="status">
                         {streamStatus === 'waiting_approval'
                           ? <Shield className="w-2.5 h-2.5" />
+                          : streamStatus === 'waiting_input'
+                          ? <MessageCircleQuestion className="w-2.5 h-2.5" />
                           : <Loader2 className="w-2.5 h-2.5 animate-spin" />}
                         <span>[{runningLabel}]</span>
                       </span>
@@ -2492,9 +2640,9 @@ export const AgentPanel: React.FC = () => {
                   </p>
 
                   {/* 资产统计微徽章 */}
-                  {(bot.skills_count || bot.guidelines_count || bot.memories_count) ? (
+                  {(bot.script_skills_count || bot.guidelines_count || bot.memories_count) ? (
                     <div className="flex items-center gap-2 mt-1 text-[9px] text-slate-400">
-                      {bot.skills_count ? <span>⚡{bot.skills_count}</span> : null}
+                      {bot.script_skills_count ? <span>⚡{bot.script_skills_count}</span> : null}
                       {bot.guidelines_count ? <span>🛡️{bot.guidelines_count}</span> : null}
                       {bot.memories_count ? <span>🧠{bot.memories_count}</span> : null}
                     </div>
@@ -2665,11 +2813,16 @@ export const AgentPanel: React.FC = () => {
               )}
             </div>
 
+            <Button variant="outline" size="sm" className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300" title="我的扩展" onClick={() => setExtensionDialog({})}>
+              <Blocks className="h-3.5 w-3.5 sm:mr-1 text-slate-500" />
+              <span className="hidden sm:inline">我的扩展</span>
+            </Button>
             <Button
               variant="outline"
               size="sm"
               onClick={handleClearHistory}
-              className="h-8 px-2 sm:px-2.5 text-xs text-slate-600 dark:text-slate-300 hover:text-rose-600"
+              className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400"
+              aria-label="清空聊天记录"
               title="清空聊天记录"
             >
               <History className="h-3.5 w-3.5 sm:mr-1" />
@@ -2689,9 +2842,9 @@ export const AgentPanel: React.FC = () => {
             >
               <Settings className="h-3.5 w-3.5 sm:mr-1 text-slate-500" />
               <span className="hidden sm:inline">设置</span>
-              {(activeBot?.guidelines_count || activeBot?.skills_count || activeBot?.memories_count) ? (
+              {(activeBot?.guidelines_count || activeBot?.script_skills_count || activeBot?.memories_count) ? (
                 <span className="ml-1 px-1.5 py-0.2 rounded-full text-[9px] bg-blue-600 text-white font-mono">
-                  {(activeBot?.guidelines_count || 0) + (activeBot?.skills_count || 0) + (activeBot?.memories_count || 0)}
+                  {(activeBot?.guidelines_count || 0) + (activeBot?.script_skills_count || 0) + (activeBot?.memories_count || 0)}
                 </span>
               ) : null}
             </Button>
@@ -2912,14 +3065,31 @@ export const AgentPanel: React.FC = () => {
                           />
                         )}
 
+                        {msg.isStreaming && activeBotId && activeRunsMap[activeBotId]?.status === 'running' && (
+                          <McpActivityInbox key={activeRunsMap[activeBotId].run_id} botId={activeBotId} runId={activeRunsMap[activeBotId].run_id} />
+                        )}
+
                         {/* 人机协同高危操作安全门禁卡片 (Consent Gate) */}
                         {msg.pendingApproval && (
                           <ConsentGateCard
                             approval={msg.pendingApproval}
+                            onOpenExtensions={(connectionId) => setExtensionDialog({ connectionId })}
                             onDecide={(decision) => handleApprovalDecision(msg.pendingApproval!.approval_id, decision)}
                             isResolving={isResolvingApproval === msg.pendingApproval.approval_id}
                           />
                         )}
+
+                        {(msg.questionCards ?? interactionsFromMetadata(msg.metadata)).map((question) => (
+                          <AgentQuestionCard
+                            key={question.question_id}
+                            question={question}
+                            onSubmit={(answers) => void handleQuestionResponse(question, 'answer', { answers })}
+                            onSkip={() => void handleQuestionResponse(question, 'skip')}
+                            onAnswerLater={(text) => handleSendMessage(text)}
+                            canAnswerLater={!isGenerating && msg.id === lastAssistantMessageId}
+                            isSubmitting={submittingQuestionId === question.question_id}
+                          />
+                        ))}
 
                         {/* 最终业务回复正文 */}
                         {(msg.content || msg.streamStatus === 'answering') && (
@@ -3083,6 +3253,7 @@ export const AgentPanel: React.FC = () => {
             })}
             </>
           )}
+          {activeBotId && activeRunsMap[activeBotId]?.status === 'running' && <McpInputInbox key={activeBotId} botId={activeBotId} runId={activeRunsMap[activeBotId]?.run_id} />}
           <div ref={messagesEndRef} />
 
           {/* 浮动“直达最新”气泡：瞬时直达底部，移除迟缓的滚动动画 */}
@@ -3100,7 +3271,7 @@ export const AgentPanel: React.FC = () => {
         {/* 底部输入框：去除通栏白色底框与生硬顶边框，改用悬浮自适应现代聊天卡片 */}
         <div className="p-4 pt-1 shrink-0 bg-transparent relative z-10">
           <div className="max-w-4xl mx-auto px-2 sm:px-4 relative">
-            {/* @智能体 协同指挥浮动选择面板 */}
+            {/* @智能体协同指挥浮动选择面板 */}
             {isMentionDropdownOpen && filteredMentionBots.length > 0 && (
               <div
                 ref={mentionDropdownRef}
@@ -3210,9 +3381,11 @@ export const AgentPanel: React.FC = () => {
                 onKeyDown={handleInputKeyDown}
                 onPaste={handlePaste}
                 placeholder={
-                  attachedFiles.length > 0
+                  pendingQuestion
+                    ? '直接输入文字回复智能体的提问（Enter 发送），或在上方卡片中选择'
+                    : attachedFiles.length > 0
                     ? `已附加 ${attachedFiles.length} 个文件，可直接按 Enter 发送自动解析，或补充具体分析需求...`
-                    : `给 ${activeBot?.name || '智能体'} 发送指令，输入 @智能体 协同指挥、上传文件 (DOCX/XLSX/CSV/图片) 或调度 ${totalApisCount} 项云接口... (Enter 发送)`
+                    : `给 ${activeBot?.name || '智能体'} 发送指令，输入 @智能体协同指挥、上传文件 (DOCX/XLSX/CSV/图片) 或调度 ${totalApisCount} 项云接口... (Enter 发送)`
                 }
                 rows={2}
                 className="flex-1 bg-transparent resize-none border-0 focus:outline-hidden text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 p-1 leading-relaxed"
@@ -3262,6 +3435,18 @@ export const AgentPanel: React.FC = () => {
                 <span className="hidden sm:inline text-[11px] font-medium text-slate-600 dark:text-slate-300">协同</span>
               </button>
 
+              {pendingQuestion && (
+                <button
+                  type="button"
+                  onClick={() => void handleComposerSubmit()}
+                  disabled={!inputMessage.trim() || submittingQuestionId !== null}
+                  title="回复智能体的提问"
+                  aria-label="回复智能体的提问"
+                  className="h-8.5 w-8.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center justify-center shadow-xs cursor-pointer transition-transform active:scale-95 shrink-0"
+                >
+                  <Send className="h-4 w-4" />
+                </button>
+              )}
               {isGenerating ? (
                 <button
                   type="button"
@@ -3274,7 +3459,7 @@ export const AgentPanel: React.FC = () => {
               ) : (
                 <button
                   type="button"
-                  onClick={() => handleSendMessage()}
+                  onClick={() => void handleComposerSubmit()}
                   disabled={!inputMessage.trim() && attachedFiles.length === 0}
                   className="h-8.5 w-8.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center justify-center shadow-xs cursor-pointer transition-transform active:scale-95 shrink-0"
                 >
@@ -3350,7 +3535,7 @@ export const AgentPanel: React.FC = () => {
               {isAdminUser && activeBot && activeBot.visibility !== 'public' && (
                 <div className="mx-3 mt-3 rounded-lg border border-amber-200 bg-amber-50 p-2.5 dark:border-amber-800 dark:bg-amber-950/30">
                   <div className="mb-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                    {activeBot.owner_id ? 'BOT 所有权重新转移' : '历史 BOT 所有权迁移'}
+                    {activeBot.owner_id ? '智能体所有权重新转移' : '历史智能体所有权迁移'}
                   </div>
                   {activeBot.owner_id && (
                     <div className="mb-1.5 text-[11px] text-amber-700 dark:text-amber-400">
@@ -3424,7 +3609,7 @@ export const AgentPanel: React.FC = () => {
                 }`}
               >
                 <Zap className="h-3 w-3 shrink-0" />
-                <span>技能 ({activeBot?.skills?.length || 0})</span>
+                <span>技能 ({activeBot?.script_skills?.length || 0})</span>
               </button>
 
               <button
@@ -3507,14 +3692,23 @@ export const AgentPanel: React.FC = () => {
 
               {activeTab === 'skills' && (
                 <AgentSkillsTab
-                  skills={activeBot?.skills || []}
+                  scriptSkills={activeBot?.script_skills || []}
                   isPublicBot={activeBot?.visibility === 'public'}
-                  onInspectSkill={(s) => {
+                  onInspectScriptSkill={(s) => {
                     setInspectingSkill(s)
                     setIsSkillModalOpen(true)
                   }}
-                  onDeleteSkill={handleDeleteSkill}
-                  onRunSkill={(name) => handleSendMessage(`请运行技能 ${name}`)}
+                  onDeleteScriptSkill={setDeletingScriptSkill}
+                  botId={activeBotId}
+                  refreshKey={packagesRefresh}
+                  onOpenPackages={packageId => setExtensionDialog({ tab: 'skill_package', packageId })}
+                  onEditScriptSkill={skill => { setEditingScriptSkill(skill); setIsSaveSkillModalOpen(true) }}
+                  onPackageDraft={skill => void generatePackageDraft(skill)}
+                  onCreateScriptSkill={() => {
+                    setEditingScriptSkill(null)
+                    setIsSaveSkillModalOpen(true)
+                  }}
+                  onRunScriptSkill={(name) => handleSendMessage(`请运行脚本技能 ${name}`)}
                 />
               )}
 
@@ -3990,35 +4184,43 @@ export const AgentPanel: React.FC = () => {
               </button>
             </div>
 
-            <div className="rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 text-xs font-mono text-slate-800 dark:text-slate-200 max-h-96 overflow-y-auto">
-              <MarkdownView content={`\`\`\`python\n${inspectingSkill.code}\n\`\`\``} />
-            </div>
-
-            <div className="flex justify-between items-center pt-2">
-              <div className="flex items-center gap-3">
-                <span className="text-[11px] text-slate-400 font-mono">创建于: {inspectingSkill.created_at?.slice(0, 10)}</span>
-                <button
-                  onClick={() => {
-                    navigator.clipboard.writeText(inspectingSkill.code)
-                    showToast({ type: 'success', message: '已复制代码到剪贴板' }, 2000)
-                  }}
-                  className="text-[11px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
-                >
-                  <Copy className="h-3 w-3" />
-                  <span>复制代码</span>
-                </button>
-              </div>
-              <Button
-                size="sm"
-                onClick={() => {
-                  setIsSkillModalOpen(false)
-                  handleSendMessage(`运行技能 ${inspectingSkill.name}`)
-                }}
-                className="bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
-              >
-                在聊天中运行 ▶
-              </Button>
-            </div>
+            <ScriptSkillReview
+              key={`${activeBotId}:${inspectingSkill.name}`}
+              botId={activeBotId}
+              name={inspectingSkill.name}
+              onChanged={() => { setIsSkillModalOpen(false); loadBotDetails(activeBotId); fetchBots() }}
+              sourceRevision={(inspectingSkill as ScriptSkillItem & { revision?: number }).revision}
+              source={
+                <div className="rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 text-xs font-mono text-slate-800 dark:text-slate-200 max-h-96 overflow-y-auto">
+                  <MarkdownView content={`\`\`\`python\n${inspectingSkill.code}\n\`\`\``} />
+                </div>
+              }
+              actions={
+                <div className="flex justify-between items-center pt-2">
+                  <div className="flex items-center gap-3">
+                    <span className="text-[11px] text-slate-400 font-mono">创建于: {inspectingSkill.created_at?.slice(0, 10)}</span>
+                    <button
+                      type="button"
+                      onClick={() => void copyToClipboard(inspectingSkill.code, 'skill-source')}
+                      className="text-[11px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
+                    >
+                      <Copy className="h-3 w-3" />
+                      <span>{copiedCodeId === 'skill-source' ? '已复制代码' : '复制代码'}</span>
+                    </button>
+                  </div>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setIsSkillModalOpen(false)
+                      handleSendMessage(`运行脚本技能 ${inspectingSkill.name}`)
+                    }}
+                    className="bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
+                  >
+                    在聊天中运行 ▶
+                  </Button>
+                </div>
+              }
+            />
           </div>
         </div>
       )}
@@ -4126,69 +4328,15 @@ export const AgentPanel: React.FC = () => {
         </div>
       )}
 
-      {/* 7. 一键确认沉淀为技能弹窗 */}
-      {isSaveSkillModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
-          <div className="w-full max-w-xl bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                <Zap className="h-4 w-4 text-amber-500" />
-                <span>沉淀为当前智能体专属技能</span>
-              </h3>
-              <button onClick={() => setIsSaveSkillModalOpen(false)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
-                &times;
-              </button>
-            </div>
+      {extensionDialog && <ExtensionManagerDialog key={activeBotId} botId={activeBotId} initialConnection={extensionDialog.connectionId} initialPackage={extensionDialog.packageId} initialTab={extensionDialog.tab} initialDraft={extensionDialog.draft} onClose={() => { setExtensionDialog(null); setPackagesRefresh(value => value + 1) }} />}
 
-            <p className="text-xs text-slate-500 leading-relaxed">
-              沉淀为技能后，该操作将固化在当前智能体的专属技能树中。后续您只需吩咐技能名即可一键执行。（即便不沉淀，智能体的实时代码编写与任务执行能力也完全不受任何影响）
-            </p>
-
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 mb-1 font-medium">技能英文标识</label>
-                <input
-                  type="text"
-                  value={skillToSave.name}
-                  onChange={(e) => setSkillToSave({ ...skillToSave, name: e.target.value })}
-                  placeholder="如: batch_mute_spammers"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 mb-1 font-medium">技能功能描述</label>
-                <input
-                  type="text"
-                  value={skillToSave.description}
-                  onChange={(e) => setSkillToSave({ ...skillToSave, description: e.target.value })}
-                  placeholder="简述该技能解决的业务场景"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 mb-1 font-medium">技能执行代码 (Python)</label>
-                <textarea
-                  value={skillToSave.python_code}
-                  onChange={(e) => setSkillToSave({ ...skillToSave, python_code: e.target.value })}
-                  rows={8}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 font-mono text-[11px] border border-slate-200 dark:border-slate-800 leading-relaxed focus:outline-hidden"
-                />
-              </div>
-            </div>
-
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" size="sm" onClick={() => setIsSaveSkillModalOpen(false)}>
-                暂不沉淀
-              </Button>
-              <Button size="sm" onClick={handleSaveSkillConfirm} className="bg-amber-600 hover:bg-amber-500 text-white font-semibold">
-                确认沉淀为技能 ⚡
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      {isSaveSkillModalOpen && <ScriptSkillEditor key={`${activeBotId}:${editingScriptSkill?.name || 'new'}`} botId={activeBotId} skill={editingScriptSkill} onClose={() => setIsSaveSkillModalOpen(false)} onSaved={async () => {
+        const botId = activeBotId, at = botRequestEpochRef.current
+        await loadBotDetails(botId, at)
+        if (!isCurrentBotRequest(botId, at)) return
+        setIsSaveSkillModalOpen(false); fetchBots(); setActiveTab('skills'); setIsDrawerOpen(true)
+      }} />}
+      {deletingScriptSkill && <ConfirmationDialog title={`删除脚本技能“${deletingScriptSkill}”？`} description="删除当前用户在此智能体中的脚本技能及版本记录。" confirmLabel="删除脚本技能" destructive busy={deletingScriptBusy} onCancel={() => setDeletingScriptSkill(null)} onConfirm={() => void handleDeleteSkill(deletingScriptSkill)} />}
 
       {/* 图片点击放大全屏灯箱预览 (Image Lightbox) */}
       {previewImage && (

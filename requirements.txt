@@ -12,8 +12,17 @@ pypdf>=5.0.0
 reportlab>=4.4,<5
 Pillow>=10.0.0
 
+# 扩展协议、加密存储与标准技能包（可重复构建使用 requirements.lock）
+mcp==2.3.0
+httpx2>=2.16,<3
+anyio>=4,<5
+cryptography>=46,<51
+jsonschema>=4.20,<5
+strictyaml>=1.7,<2
+
 # 自动化测试依赖
 pytest>=8.0.0
+pytest-asyncio>=0.23,<1
 httpx>=0.27.0
 
 # 智能体引擎 (smolagents / CodeAgent)

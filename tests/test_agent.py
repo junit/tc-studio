@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from app import app
 from apis.agent import sanitize_svg
 from core.agent.bot_manager import BotManager, bot_manager
-from core.agent.tools import RunSkillTool, build_bot_tools
+from core.agent.tools import RunScriptSkillTool, build_bot_tools
 from core.tim_client import TimClient
 
 
@@ -132,7 +132,7 @@ def execute(client, **kwargs):
     return {"processed_user": user.upper(), "score": multiplier * 10}
 """
     # 保存技能
-    skill = temp_bot_manager.save_skill(
+    skill = temp_bot_manager.save_script_skill(
         bot_id=bot_id,
         name="calculate_user_score",
         description="测试计算用户积分",
@@ -141,22 +141,22 @@ def execute(client, **kwargs):
     )
     assert skill.name == "calculate_user_score"
 
-    skills = temp_bot_manager.list_skills(bot_id)
+    skills = temp_bot_manager.list_script_skills(bot_id)
     assert len(skills) == 1
     assert skills[0].name == "calculate_user_score"
 
     # 执行技能
     client = TimClient()
-    runner = RunSkillTool(bot_id, temp_bot_manager, client)
+    runner = RunScriptSkillTool(bot_id, temp_bot_manager, client)
     res = runner.forward("calculate_user_score", {"user": "alice", "multiplier": 3})
     assert res.get("success") is True
     assert res.get("result", {}).get("processed_user") == "ALICE"
     assert res.get("result", {}).get("score") == 30
 
     # 删除技能
-    del_ok = temp_bot_manager.delete_skill(bot_id, "calculate_user_score")
+    del_ok = temp_bot_manager.delete_script_skill(bot_id, "calculate_user_score")
     assert del_ok is True
-    assert len(temp_bot_manager.list_skills(bot_id)) == 0
+    assert len(temp_bot_manager.list_script_skills(bot_id)) == 0
 
 
 def test_agent_api_routes():
@@ -231,14 +231,14 @@ def test_agent_api_routes():
     assert del_guide.status_code == 200
 
     # 6. 用户/前端一键沉淀技能操作
-    skill_resp = client.post(f"/api/agent/bots/{test_id}/skills", json={
+    skill_resp = client.post(f"/api/agent/bots/{test_id}/script-skills", json={
         "name": "auto_test_skill",
         "description": "由前端/用户一键沉淀的技能",
         "python_code": "def execute(client, **kwargs): return {'ok': True}"
     })
     assert skill_resp.status_code == 200
-    skills_list = client.get(f"/api/agent/bots/{test_id}/skills")
-    assert len(skills_list.json().get("skills", [])) == 1
+    skills_list = client.get(f"/api/agent/bots/{test_id}/script-skills")
+    assert len(skills_list.json().get("script_skills", [])) == 1
 
     # 7. 删除临时 BOT
     del_resp = client.delete(f"/api/agent/bots/{test_id}")
@@ -586,20 +586,20 @@ def test_active_runs_api():
     assert "active_runs" in data
 
     # 2. 注入模拟的活跃任务
-    test_run = AgentRun("run_test_bot_1", "test_bot_1", "请检查当前所有群组", client_msg_id="ast-1")
+    test_run = AgentRun("run_test_bot_1", "default_assistant", "请检查当前所有群组", client_msg_id="ast-1")
     test_run.stream_status = "executing"
     test_run.current_step = 2
 
     with agent_run_manager._lock:
         agent_run_manager.runs["run_test_bot_1"] = test_run
-        agent_run_manager.active_bot_runs["test_bot_1"] = "run_test_bot_1"
+        agent_run_manager.active_bot_runs["default_assistant"] = "run_test_bot_1"
 
-    # 3. 再次查询接口，确认包含 test_bot_1
+    # 3. 再次查询接口，确认包含 default_assistant
     resp2 = client.get("/api/agent/active-runs")
     assert resp2.status_code == 200
     active_runs = resp2.json()["active_runs"]
-    assert "test_bot_1" in active_runs
-    bot_run = active_runs["test_bot_1"]
+    assert "default_assistant" in active_runs
+    bot_run = active_runs["default_assistant"]
     assert bot_run["status"] == "running"
     assert bot_run["stream_status"] == "executing"
     assert bot_run["current_step"] == 2
@@ -608,11 +608,11 @@ def test_active_runs_api():
     # 4. 任务结束或停止后，状态清理
     test_run.status = "done"
     with agent_run_manager._lock:
-        agent_run_manager.active_bot_runs.pop("test_bot_1", None)
+        agent_run_manager.active_bot_runs.pop("default_assistant", None)
 
     resp3 = client.get("/api/agent/active-runs")
     assert resp3.status_code == 200
-    assert "test_bot_1" not in resp3.json()["active_runs"]
+    assert "default_assistant" not in resp3.json()["active_runs"]
 
 
 def test_upload_file_and_read_tool(temp_bot_manager):
@@ -1194,21 +1194,21 @@ def test_orchestration_topology_api(temp_bot_manager):
 def test_agent_robustness_and_concurrency(temp_bot_manager):
     """测试强化修复：技能执行超时保护、RAG 并发安全锁、Regenerate 无重复历史消息"""
     from unittest.mock import MagicMock, patch
-    from core.agent.tools import RunSkillTool
+    from core.agent.tools import RunScriptSkillTool
     from core.agent.rag_manager import rag_manager
     from core.tim_client import TimClient
     import concurrent.futures
 
     bot_id = "default_assistant"
 
-    # 1. 验证 RunSkillTool 对死循环/超时的防护
-    temp_bot_manager.save_skill(
+    # 1. 验证 RunScriptSkillTool 对死循环/超时的防护
+    temp_bot_manager.save_script_skill(
         bot_id=bot_id,
         name="infinite_loop_skill",
         description="测试超时",
         code="import time\ntime.sleep(30)\n"
     )
-    runner = RunSkillTool(bot_id, temp_bot_manager, TimClient())
+    runner = RunScriptSkillTool(bot_id, temp_bot_manager, TimClient())
     with patch("concurrent.futures.ThreadPoolExecutor.submit") as mock_submit:
         # 模拟超时
         mock_future = MagicMock()
@@ -1706,11 +1706,23 @@ def test_bot_file_rescue_and_listing(temp_bot_manager):
             os.remove(test_excel)
 
 
-def test_api_file_download_endpoint():
+def test_api_file_download_endpoint(temp_bot_manager, monkeypatch):
     """测试通过 API 端点直接下载智能体产出物文件"""
+    import io
+    from contextlib import closing
+    from openpyxl import Workbook
+    from apis import agent as agent_api
+    from core.agent.generated_files import GeneratedFileSession
+    from core.agent.engine import _save_generated_file, _confined_open
+    monkeypatch.setattr(agent_api, "bot_manager", temp_bot_manager)
+    workbook = Workbook()
+    workbook.active.append(["synthetic report"])
+    content = io.BytesIO()
+    workbook.save(content)
+    with closing(GeneratedFileSession(temp_bot_manager, "default_assistant", _save_generated_file, _confined_open)) as session:
+        published = session.save_file("synthetic-report.xlsx", content.getvalue(), publish=True)
     client = TestClient(app)
-    # default_assistant 下已有刚才迁移过来的 IM最近消息记录导出.xlsx
-    resp = client.get("/api/agent/bots/default_assistant/files/IM最近消息记录导出.xlsx")
+    resp = client.get(published["download_url"])
     assert resp.status_code == 200
     assert "attachment" in resp.headers.get("content-disposition", "")
     assert len(resp.content) > 0

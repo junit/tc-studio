@@ -29,8 +29,9 @@ RUN uv sync --frozen --no-dev
 COPY app.py ./
 COPY apis/ ./apis/
 COPY core/ ./core/
-COPY scripts/ ./scripts/
-COPY static/ ./static/
+COPY LICENSE THIRD_PARTY_NOTICES.md ./
+COPY LICENSES/ ./LICENSES/
+COPY scripts/sync_live_catalog.py scripts/check_sqlite_deployment.py scripts/backup_sqlite.py scripts/restore_sqlite.py scripts/migrate_json_metadata_to_sqlite.py ./scripts/
 COPY --from=web-builder /static/ ./static/
 
 RUN groupadd --system --gid 10001 tcstudio \

@@ -25,6 +25,12 @@ runtime_is_operator: ContextVar[bool] = ContextVar("runtime_is_operator", defaul
 runtime_capability_cancelled: ContextVar[Callable[[], bool] | None] = ContextVar(
     "runtime_capability_cancelled", default=None,
 )
+runtime_agent_invocation: ContextVar[tuple[str, str] | None] = ContextVar(
+    "runtime_agent_invocation", default=None,
+)
+runtime_root_bot_id: ContextVar[str | None] = ContextVar(
+    "runtime_root_bot_id", default=None,
+)
 
 
 @contextmanager

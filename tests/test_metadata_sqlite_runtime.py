@@ -25,7 +25,7 @@ def test_bot_runtime_metadata_is_sqlite_first(tmp_path):
         [{"id": "m-1", "role": "user", "content": "summary input"}],
         manager=manager,
     )
-    skill = manager.save_skill(
+    skill = manager.save_script_skill(
         bot.id,
         "inspect",
         "inspect data",
@@ -58,7 +58,7 @@ def test_bot_runtime_metadata_is_sqlite_first(tmp_path):
             (bot.id,),
         ).fetchone()
         stored_hash = connection.execute(
-            "SELECT code_sha256 FROM bot_skills WHERE bot_id = ? AND name = ?",
+            "SELECT code_sha256 FROM bot_script_skills WHERE bot_id = ? AND name = ?",
             (bot.id, skill.name),
         ).fetchone()[0]
     finally:
@@ -296,27 +296,27 @@ def test_guideline_appends_from_independent_managers_are_not_lost(tmp_path):
 
 
 def test_skill_source_hash_mismatch_is_diagnostic_and_blocks_execution(tmp_path):
-    from core.agent.tools import RunSkillTool
+    from core.agent.tools import RunScriptSkillTool
     from core.tim_client import TimClient
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("skill-integrity", "Skill integrity")
-    skill = manager.save_skill(
+    skill = manager.save_script_skill(
         bot.id,
         "safe",
         "safe skill",
         "def execute(**kwargs):\n    return 'safe'\n",
     )
-    metadata = manager.metadata_store.get_skill(bot.id, "safe", **manager._metadata_scope(bot.id))
-    skill_path = manager._skill_source_path(bot.id, metadata)
+    metadata = manager.metadata_store.get_script_skill(bot.id, "safe", **manager._metadata_scope(bot.id))
+    skill_path = manager._script_skill_source_path(bot.id, metadata)
     with open(skill_path, "w", encoding="utf-8") as stream:
         stream.write("def execute(**kwargs):\n    return 'tampered'\n")
 
-    loaded = manager.get_skill(bot.id, "safe")
+    loaded = manager.get_script_skill(bot.id, "safe")
     assert loaded is not None
     assert loaded.integrity_status == "mismatch"
     assert loaded.integrity_error == "技能源码哈希不匹配"
 
-    result = RunSkillTool(bot.id, manager, TimClient()).forward("safe")
+    result = RunScriptSkillTool(bot.id, manager, TimClient()).forward("safe")
     assert result["success"] is False
     assert "完整性校验失败" in result["error"]

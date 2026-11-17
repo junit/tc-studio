@@ -1,0 +1,11 @@
+# Copy to network.toml, or set TC_STUDIO_NETWORK_CONFIG to a TOML file.
+# Explicit environment values override and lock individual fields, including [].
+# Fields omitted from this file remain editable in the administrator settings.
+[network]
+# Approve exact origins only when your deployment trusts their private/Fake-IP DNS.
+# extension_private_origins = ["https://skills.sh", "https://registry.modelcontextprotocol.io", "https://api.github.com"]
+# web_private_origins = []
+# extension_proxy_url = "http://127.0.0.1:7890"
+# extension_ca_file = "/etc/tc-studio/ca.pem"
+# extension_client_cert = "/etc/tc-studio/client.pem"
+# extension_client_key = "/etc/tc-studio/client.key"

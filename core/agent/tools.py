@@ -24,6 +24,7 @@ from smolagents import Tool
 
 from ..runtime_context import (
     runtime_auth_scope,
+    runtime_capability_cancelled,
     runtime_is_admin,
     runtime_is_operator,
     runtime_user_id,
@@ -220,6 +221,24 @@ class CloudCallTool(Tool):
                     ),
                 }
 
+            # The approval wait can last minutes. Authorization that was
+            # revoked, or a run cancelled, during the wait must win over the
+            # earlier decision, so re-check right before the side effect.
+            try:
+                post_approval_guard = _get_tool_dep(self, "execution_guard")
+                if post_approval_guard:
+                    post_approval_guard()
+                cancelled = runtime_capability_cancelled.get()
+                if cancelled and cancelled():
+                    raise PermissionError("任务已取消")
+            except Exception as exc:
+                return {
+                    "ActionStatus": "CANCELLED",
+                    "ErrorCode": -996,
+                    "RequiredApprovalPath": target_name,
+                    "ErrorInfo": f"审批等待期间执行授权已失效，已取消「{target_name}」调用：{exc}",
+                }
+
         try:
             from ..cloud_client import UniversalCloudClient
 
@@ -410,7 +429,7 @@ class TimGetDocTool(CloudGetDocTool):
 
 class EnhancePromptTool(Tool):
     name = "enhance_self_prompt"
-    description = "记录当前用户的长期业务要求与偏好。公共 BOT 中只保存为当前用户的个人记忆；私有 BOT 中增强专属行为准则。"
+    description = "记录当前用户的长期业务要求与偏好。公共智能体中只保存为当前用户的个人记忆；私有智能体中增强专属行为准则。"
     inputs = {
         "instruction": {
             "type": "string",
@@ -420,7 +439,7 @@ class EnhancePromptTool(Tool):
             "type": "string",
             "description": "为何增强该准则的原因说明，例如：'用户要求统一默认禁言1小时'",
             "nullable": True
-        }
+        },
     }
     output_type = "string"
 
@@ -439,7 +458,7 @@ class EnhancePromptTool(Tool):
         bot_id = _get_tool_dep(self, "bot_id")
         bot = bot_manager.get_bot(bot_id)
         if not bot or not bot_manager.can_access_bot(bot):
-            return "❌ 无权访问指定 BOT"
+            return "❌ 无权访问指定智能体"
         if bot.visibility == "public":
             # Automatic learning from a conversation must never publish that
             # user's preferences to all users, even when the caller is admin.
@@ -450,16 +469,16 @@ class EnhancePromptTool(Tool):
             item = bot_manager.save_memory(bot_id, key, instruction)
             return f"✅ 已保存为当前用户的个人行为偏好：{item.content}"
         if not self._can_edit_definition():
-            return "❌ 无权修改该 BOT 的行为准则"
+            return "❌ 无权修改该智能体的行为准则"
         guideline = bot_manager.add_learned_guideline(bot_id, instruction, reason)
         if guideline:
             return f"✅ 提示词已成功自我增强！新准则 ID: {guideline.id}，内容: {guideline.instruction}"
-        return "❌ 增强提示词失败：未找到指定 BOT"
+        return "❌ 增强提示词失败：未找到指定智能体"
 
 
 class SaveMemoryTool(Tool):
     name = "save_memory"
-    description = "为当前 BOT 沉淀长期事实记忆，记录群 ID、管理员账号、特定业务配置或习惯。"
+    description = "为当前智能体沉淀长期事实记忆，记录群 ID、管理员账号、特定业务配置或习惯。"
     inputs = {
         "key": {
             "type": "string",
@@ -485,7 +504,7 @@ class SaveMemoryTool(Tool):
 
 class RecallMemoryTool(Tool):
     name = "recall_memory"
-    description = "检索当前 BOT 记住的长期事实清单。"
+    description = "检索当前智能体记住的长期事实清单。"
     inputs = {
         "query": {
             "type": "string",
@@ -540,7 +559,7 @@ class RecallMemoryTool(Tool):
 
 class DeleteMemoryTool(Tool):
     name = "delete_memory"
-    description = "删除当前 BOT 中过时或不再适用的记忆项。"
+    description = "删除当前智能体中过时或不再适用的记忆项。"
     inputs = {
         "key": {
             "type": "string",
@@ -560,9 +579,9 @@ class DeleteMemoryTool(Tool):
         return f"记忆 [{key}] 删除成功" if ok else f"未找到记忆 [{key}]"
 
 
-class SaveSkillTool(Tool):
-    name = "save_skill"
-    description = "BOT 将编写并验证成功的 Python 脚本沉淀为专属技能（Skill），供未来直接调度复用。"
+class SaveScriptSkillTool(Tool):
+    name = "save_script_skill"
+    description = "将当前用户的 Python 脚本保存为脚本技能。保存会做静态检查，不代表业务验证通过；编辑时必须提供 expected_revision。"
     inputs = {
         "name": {
             "type": "string",
@@ -578,9 +597,15 @@ class SaveSkillTool(Tool):
         },
         "input_schema": {
             "type": "object",
-            "description": "技能入参规范说明，如 {'group_id': '目标群ID'}",
+            "description": "技能入参对象；description-map 为说明字典，json-schema-2020-12 为强校验 JSON Schema。",
             "nullable": True
-        }
+        },
+        "schema_format": {
+            "type": "string", "description": "description-map 或 json-schema-2020-12", "nullable": True,
+        },
+        "expected_revision": {
+            "type": "integer", "description": "创建为 0；编辑为读取到的当前版本", "nullable": True,
+        },
     }
     output_type = "string"
 
@@ -594,9 +619,9 @@ class SaveSkillTool(Tool):
         bot = bot_manager.get_bot(bot_id)
         return bool(bot and bot_manager.can_access_bot(bot))
 
-    def forward(self, name: str, description: str, python_code: str, input_schema: dict | None = None) -> str:
+    def forward(self, name: str, description: str, python_code: str, input_schema: dict | None = None, schema_format: str | None = None, expected_revision: int | None = None) -> str:
         if not self._can_edit_definition():
-            return "❌ 无权修改该 BOT 中的个人技能"
+            return "❌ 无权修改该智能体中的个人技能"
         if len(python_code.encode("utf-8")) > MAX_SKILL_CODE_BYTES:
             return "❌ 技能代码超过 64 KiB 限制"
         try:
@@ -606,15 +631,15 @@ class SaveSkillTool(Tool):
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         try:
-            skill = bot_manager.save_skill(bot_id, name, description, python_code, input_schema)
+            skill = bot_manager.save_script_skill(bot_id, name, description, python_code, input_schema, schema_format=schema_format or "description-map", expected_revision=0 if expected_revision is None else expected_revision)
         except ValueError as exc:
             return f"❌ 技能保存失败: {exc}"
-        return f"⚡ 技能 [{skill.name}] 已成功保存到当前 BOT 的专属技能库！后续可通过 run_skill('{skill.name}') 直接调用。"
+        return f"⚡ 技能 [{skill.name}] 已成功保存到当前智能体的专属技能库！后续可通过 run_script_skill('{skill.name}') 直接调用。"
 
 
-class ListSkillsTool(Tool):
-    name = "list_skills"
-    description = "查看当前 BOT 已沉淀的所有技能列表及入参规范。"
+class ListScriptSkillsTool(Tool):
+    name = "list_script_skills"
+    description = "查看当前智能体已沉淀的所有技能列表及入参规范。"
     inputs = {}
     output_type = "array"
 
@@ -625,12 +650,15 @@ class ListSkillsTool(Tool):
     def forward(self) -> list:
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
-        skills = bot_manager.list_skills(bot_id)
+        skills = bot_manager.list_script_skills(bot_id)
         return [
             {
                 "name": s.name,
                 "description": s.description,
                 "input_schema": s.input_schema,
+                "schema_format": s.schema_format,
+                "revision": s.revision,
+                "validation_status": s.validation_status,
                 "created_at": s.created_at
             }
             for s in skills
@@ -974,21 +1002,8 @@ def _skill_worker_entry(conn, code: str, args: dict, function_names: list, const
         conn.close()
 
 
-class RunSkillTool(Tool):
-    name = "run_skill"
-    description = "运行当前 BOT 已沉淀的某个专属技能。"
-    inputs = {
-        "name": {
-            "type": "string",
-            "description": "技能名称"
-        },
-        "kwargs": {
-            "type": "object",
-            "description": "传递给该技能的入参字典",
-            "nullable": True
-        }
-    }
-    output_type = "object"
+class PythonScriptRunner:
+    """Shared killable worker and host RPC; no domain target lookup."""
 
     def __init__(
         self,
@@ -999,7 +1014,6 @@ class RunSkillTool(Tool):
         approval_requester: Any | None = None,
         capability_snapshot: Any | None = None,
     ):
-        super().__init__()
         from ..cloud_client import UniversalCloudClient
 
         _register_tool_deps(
@@ -1011,6 +1025,7 @@ class RunSkillTool(Tool):
             approval_requester=approval_requester,
             capability_snapshot=capability_snapshot,
         )
+
 
     def _dispatch_skill_rpc(self, caller_tool: CloudCallTool, request: dict, *, scope=None, broker=None):
         name = request.get("name", "")
@@ -1031,7 +1046,7 @@ class RunSkillTool(Tool):
             from .capabilities import load_capability_snapshot
             snapshot = _get_tool_dep(self, "capability_snapshot") or load_capability_snapshot(_get_tool_dep(self, "bot_manager"))
             snapshot.validate_scope(_get_tool_dep(self, "bot_manager"))
-            if not snapshot.enabled("cloud", "skill"):
+            if not snapshot.enabled("cloud", _get_tool_dep(self, "execution_context", "script_skill")):
                 raise RuntimeError("云 API 能力已禁用")
         if name == "cloud_call":
             return caller_tool.forward(*args, **kwargs)
@@ -1053,13 +1068,14 @@ class RunSkillTool(Tool):
             return caller_tool.forward(action_or_path, payload or {}, service=service)
         raise RuntimeError(f"技能不允许调用未注册能力: {name}")
 
+
     def _run_isolated(self, skill_code: str, args: dict, caller_tool: CloudCallTool, capability_snapshot=None) -> dict:
         from .capabilities import CapabilityContext, CapabilitySession
         context = CapabilityContext(
             _get_tool_dep(self, "bot_id"), _get_tool_dep(self, "bot_manager"),
             _get_tool_dep(self, "tim_client"), cloud_client=_get_tool_dep(self, "cloud_client"),
             approval_requester=_get_tool_dep(self, "approval_requester"),
-            kind="skill", snapshot=capability_snapshot or _get_tool_dep(self, "capability_snapshot"),
+            kind=_get_tool_dep(self, "execution_context", "script_skill"), snapshot=capability_snapshot or _get_tool_dep(self, "capability_snapshot"),
         )
         def bind_skill_tools(*_args, **_kwargs):
             from .capabilities import build_capability_tools
@@ -1069,16 +1085,18 @@ class RunSkillTool(Tool):
         with CapabilitySession(context, tools_builder=bind_skill_tools,
                                shared_files=_get_tool_dep(self, "generated_files")) as session:
             broker = FileCapabilityBroker()
+            session.scope.update(_get_tool_dep(self, "extra_scope", {}))
             first_file = len(session.files)
             try:
-                result = self._run_skill_process(skill_code, args, caller_tool, session, broker)
+                result = self._run_script_skill_process(skill_code, args, caller_tool, session, broker)
                 if result.get("success") and len(session.files) > first_file:
                     result["files"] = list(session.files[first_file:])
                 return result
             finally:
                 broker.close_all()
 
-    def _run_skill_process(self, skill_code, args, caller_tool, session, broker):
+
+    def _run_script_skill_process(self, skill_code, args, caller_tool, session, broker):
         functions = [name for name, value in session.scope.items() if callable(value)]
         constants = {name: value for name, value in session.scope.items() if not callable(value)}
 
@@ -1089,16 +1107,19 @@ class RunSkillTool(Tool):
             args=(child_conn, skill_code, args, functions, constants, "cloud_call" in session.scope),
             daemon=True,
         )
-        approval_elapsed = 0.0
         approval_started_at = None
+        deadline = 0.0
         previous_approval_callback = _get_tool_dep(caller_tool, "approval_wait_callback")
 
         def mark_approval_waiting(waiting: bool):
-            nonlocal approval_elapsed, approval_started_at
+            nonlocal approval_started_at, deadline
             if waiting:
                 approval_started_at = time.monotonic()
             elif approval_started_at is not None:
-                approval_elapsed += time.monotonic() - approval_started_at
+                # Human approval time must not consume the skill deadline. Extend
+                # it before the approved call re-checks cancellation, which
+                # includes this deadline.
+                deadline += time.monotonic() - approval_started_at
                 approval_started_at = None
 
         _register_tool_deps(caller_tool, approval_wait_callback=mark_approval_waiting)
@@ -1119,6 +1140,9 @@ class RunSkillTool(Tool):
         timed_out = False
         try:
             while time.monotonic() < deadline:
+                guard = _get_tool_dep(self, "execution_guard")
+                if guard:
+                    guard()
                 if parent_conn.poll(0.05):
                     message = _rpc_recv(parent_conn)
                     if message.get("kind") == "call":
@@ -1129,11 +1153,6 @@ class RunSkillTool(Tool):
                             _rpc_send(parent_conn, {"kind": "response", "ok": True, "value": value})
                         except Exception as exc:
                             _rpc_send(parent_conn, {"kind": "response", "ok": False, "error": str(exc)})
-                        finally:
-                            # Human approval time must not consume the skill deadline.
-                            if approval_elapsed:
-                                deadline += approval_elapsed
-                                approval_elapsed = 0.0
                     elif message.get("kind") == "result":
                         result_message = message
                         break
@@ -1171,7 +1190,12 @@ class RunSkillTool(Tool):
             return {"success": True, "result": _safe_rpc_value(result_message.get("value"))}
         return {"success": False, "error": f"执行技能失败: {result_message.get('error', '未知错误')}"}
 
-    def forward(self, name: str, kwargs: Any | None = None) -> dict:
+
+
+class ScriptSkillRunner(PythonScriptRunner):
+    """Resolve and validate one scoped immutable script skill before execution."""
+
+    def run(self, name: str, kwargs: Any | None = None, *, expected_revision: int | None = None) -> dict:
         if not runtime_is_operator.get():
             return {"success": False, "error": "当前用户缺少 operator 权限，禁止通过 Agent 运行技能"}
         bot_manager = _get_tool_dep(self, "bot_manager")
@@ -1180,13 +1204,15 @@ class RunSkillTool(Tool):
         try:
             snapshot = _get_tool_dep(self, "capability_snapshot") or load_capability_snapshot(bot_manager)
             snapshot.validate_scope(bot_manager)
-            if not snapshot.enabled("skills"):
+            if not snapshot.enabled("script_skills"):
                 return {"success": False, "error": "技能库能力已禁用"}
         except CapabilityPolicyError as exc:
             return {"success": False, "error": str(exc)}
-        skill = bot_manager.get_skill(bot_id, name)
+        skill = bot_manager.get_script_skill(bot_id, name)
         if not skill:
             return {"error": f"未找到技能: {name}"}
+        if expected_revision is not None and expected_revision != skill.revision:
+            return {"success": False, "error": "脚本技能已更新，请重新载入后调试", "error_code": "revision_conflict"}
         if skill.integrity_status != "verified":
             return {
                 "success": False,
@@ -1209,6 +1235,12 @@ class RunSkillTool(Tool):
         if not isinstance(args, dict):
             return {"success": False, "error": "技能参数必须是 JSON 对象"}
 
+        from core.extensions.contracts import validate_arguments
+        try:
+            validate_arguments(skill.input_schema, skill.schema_format, args)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_code": "invalid_arguments"}
+
         try:
             _validate_skill_ast(skill.code)
         except (SyntaxError, ValueError) as exc:
@@ -1222,16 +1254,54 @@ class RunSkillTool(Tool):
             tim_client=_get_tool_dep(self, "tim_client"),
             cloud_client=_get_tool_dep(self, "cloud_client"),
         )
+
+        def approved_call_guard():
+            current = load_capability_snapshot(bot_manager)
+            current.validate_scope(bot_manager)
+            if not current.enabled("script_skills") or not current.enabled("cloud", "script_skill"):
+                raise PermissionError("技能库或云 API 能力已停用")
+            if not bot_manager.get_script_skill(bot_id, name):
+                raise PermissionError("脚本技能已删除")
+
+        _register_tool_deps(caller_tool, execution_guard=approved_call_guard)
         try:
             return self._run_isolated(skill.code, args, caller_tool, snapshot)
         except (ValueError, RuntimeError) as exc:
             return {"success": False, "error": f"技能能力初始化失败: {exc}"}
 
 
+
+class RunScriptSkillTool(ScriptSkillRunner, Tool):
+    name = "run_script_skill"
+    description = "运行当前智能体已沉淀的某个专属技能。"
+    inputs = {
+        "name": {
+            "type": "string",
+            "description": "技能名称"
+        },
+        "kwargs": {
+            "type": "object",
+            "description": "传递给该技能的入参字典",
+            "nullable": True
+        }
+    }
+    output_type = "object"
+
+    def __init__(self, bot_id: str, bot_manager: BotManager, tim_client: TimClient,
+                 cloud_client: Any | None = None, approval_requester: Any | None = None,
+                 capability_snapshot: Any | None = None):
+        Tool.__init__(self)
+        ScriptSkillRunner.__init__(self, bot_id, bot_manager, tim_client, cloud_client,
+                                   approval_requester, capability_snapshot)
+
+    def forward(self, name: str, kwargs: Any | None = None) -> dict:
+        return self.run(name, kwargs)
+
+
 class CreateBotTool(Tool):
     name = "create_bot"
     description = (
-        "【仅内建全能助手独享特权】创建并孵化新的专属业务智能体 (Bot)。"
+        "【仅内建全能助手独享特权】创建并孵化新的专属业务智能体。"
         "当用户要求创建、新增或孵化新的智能体时（如'帮我建一个社群风控官'、'创建一个IM巡检机器人'）调用此工具。"
         "可指定名称、业务目标/定位、头像Emoji、系统设定提示词及推荐指令。"
     )
@@ -1345,7 +1415,7 @@ class ListAgentsTool(Tool):
                 "name": b.get("name", ""),
                 "avatar": b.get("avatar", "🤖"),
                 "description": b.get("description", ""),
-                "skills_count": b.get("skills_count", 0),
+                "script_skills_count": b.get("script_skills_count", 0),
                 "mention_handle": f"@{b.get('name', '')}"
             }
             for b in bots
@@ -1545,11 +1615,11 @@ class CallAgentTool(Tool):
 
 class ReadFileTool(Tool):
     name = "read_file"
-    description = "读取当前 BOT 产出物目录中的文本、代码、文档（DOCX/PDF/TXT/CSV/JSON/LOG）或已上传附件。只接受该目录内的文件名或绝对路径。"
+    description = "读取当前智能体产出物目录中的文本、代码、文档（DOCX/PDF/TXT/CSV/JSON/LOG）或已上传附件。只接受该目录内的文件名或绝对路径。"
     inputs = {
         "file_path": {
             "type": "string",
-            "description": "当前 BOT 产出物目录内的文件名或绝对路径"
+            "description": "当前智能体产出物目录内的文件名或绝对路径"
         },
         "max_chars": {
             "type": "integer",
@@ -1571,7 +1641,7 @@ class ReadFileTool(Tool):
             return False
 
     def _resolve_readable_path(self, file_path: str) -> str | None:
-        """只解析当前 BOT uploads 目录内的普通文件，拒绝宿主机路径与目录遍历。"""
+        """只解析当前智能体 uploads 目录内的普通文件，拒绝宿主机路径与目录遍历。"""
         bot_id = _get_tool_dep(self, "bot_id")
         bot_manager = _get_tool_dep(self, "bot_manager")
         if not bot_id or not bot_manager:
@@ -1699,7 +1769,7 @@ class SearchKnowledgeTool(Tool):
 
     def forward(self, query: str) -> str:
         if not _get_tool_dep(self, "allow_private_knowledge", True):
-            return "当前公共 BOT 不提供企业私有知识库检索。"
+            return "当前公共智能体不提供企业私有知识库检索。"
         bot_id = _get_tool_dep(self, "bot_id")
         rag_mgr = _get_tool_dep(self, "rag_mgr")
         results = rag_mgr.search(bot_id, query, top_k=4)
@@ -1711,6 +1781,86 @@ class SearchKnowledgeTool(Tool):
             lines.append(f"【{idx}】《{r.get('doc_name')}》- {r.get('title')} (匹配度: {r.get('score')}):")
             lines.append(f"{r.get('content')}\n")
         return "\n".join(lines)
+
+
+class AskUserTool(Tool):
+    name = "ask_user"
+    description = (
+        "向发起本轮对话的用户提出 1-4 个选择题，并暂停执行直到用户作答（最长等待 5 分钟，每轮最多 3 次）。"
+        "只在以下情况使用：缺少无法自行查询或合理假设的关键信息；存在多个合理方案且选错代价高；需要用户偏好。"
+        "能通过工具、文档或稳妥默认值解决的问题不要问；不要用它确认高危操作（高危操作有独立审批）；"
+        "绝不能用它收集密码、令牌、密钥等凭据。"
+        "每题提供 2-4 个互斥且具体的选项，推荐项放在第一位并设 recommended=true；"
+        "界面会自动提供“其他”自由输入，不要自行添加“其他”选项。"
+        "返回 dict：status 为 answered、skipped、replied、timeout、cancelled 或 unavailable；"
+        "answers 为 [{question_id, question, selected: [选项文字], other}]；text 为用户直接回复的文字；message 为后续处理建议。"
+        "收到 skipped、timeout 或 unavailable 时不要重复提问，按最稳妥的默认方案继续，并在最终回复里说明假设。"
+    )
+    inputs = {
+        "questions": {
+            "type": "array",
+            "description": (
+                "问题列表，每项为 {'question': 完整问题, 'header': 可选的不超过 12 字短标签, "
+                "'options': [{'label': 选项文字, 'description': 可选的取舍说明, 'recommended': 可选布尔}], "
+                "'multi_select': 可选布尔，默认单选}"
+            ),
+        }
+    }
+    output_type = "object"
+
+    def __init__(self, question_requester: Any | None = None, interaction_recorder: Any | None = None):
+        super().__init__()
+        _register_tool_deps(
+            self,
+            question_requester=question_requester,
+            interaction_recorder=interaction_recorder,
+        )
+
+    def forward(self, questions: Any) -> dict:
+        from .questions import (
+            DEFAULT_QUESTION_TIMEOUT_SECONDS,
+            build_tool_result,
+            new_question_set_id,
+            normalize_questions,
+        )
+
+        if isinstance(questions, str):
+            with suppress(ValueError):
+                questions = json.loads(questions)
+        # Malformed questions raise so the model sees the reason and can fix
+        # the call; nothing is shown to the user in that case.
+        normalized = normalize_questions(questions)
+        requester = _get_tool_dep(self, "question_requester")
+        if not requester:
+            return build_tool_result("unavailable")
+        question_id = new_question_set_id()
+        response = requester({
+            "question_id": question_id,
+            "questions": normalized,
+            "timeout_seconds": DEFAULT_QUESTION_TIMEOUT_SECONDS,
+        }) or {}
+        status = response.get("status") if isinstance(response, dict) else None
+        if status not in {"answered", "skipped", "replied", "timeout", "cancelled", "unavailable"}:
+            status = "unavailable"
+        result = build_tool_result(
+            status,
+            answers=response.get("answers"),
+            text=response.get("text"),
+            message=response.get("message"),
+        )
+        recorder = _get_tool_dep(self, "interaction_recorder")
+        if recorder and status != "unavailable":
+            with suppress(Exception):
+                recorder({
+                    "kind": "question",
+                    "question_id": question_id,
+                    "questions": normalized,
+                    "status": status,
+                    "answers": result["answers"],
+                    "text": result["text"],
+                    "resolved_at": time.time(),
+                })
+        return result
 
 
 def build_bot_tools(
@@ -1726,6 +1876,8 @@ def build_bot_tools(
     *,
     capability_snapshot=None,
     capability_context: str = "agent",
+    question_requester: Any | None = None,
+    interaction_recorder: Any | None = None,
 ) -> list[Tool]:
     """Compatibility entry point; registration and policy belong to the catalog."""
     from .capabilities import CapabilityContext, build_capability_tools
@@ -1736,4 +1888,5 @@ def build_bot_tools(
         orchestration_recorder=orchestration_recorder,
         include_knowledge_tool=include_knowledge_tool,
         kind=capability_context, snapshot=capability_snapshot,
+        question_requester=question_requester, interaction_recorder=interaction_recorder,
     ))

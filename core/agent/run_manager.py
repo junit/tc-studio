@@ -13,13 +13,23 @@ import json
 import threading
 import time
 import uuid
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from typing import Any, Dict, List, Optional
 
 from .constants import MAX_CACHED_RUNS, RUN_TTL_SECONDS
+from .questions import (
+    DEFAULT_QUESTION_TIMEOUT_SECONDS,
+    MAX_QUESTIONS_PER_RUN,
+    QUESTION_ACTIONS,
+    QuestionValidationError,
+    validate_answers,
+    validate_reply_text,
+)
 from ..runtime_context import (
     AuthScope,
     runtime_auth_scope,
+    runtime_agent_invocation,
+    runtime_root_bot_id,
     runtime_is_admin,
     runtime_is_operator,
     runtime_user_id,
@@ -73,6 +83,9 @@ class AgentRun:
         self.user_id = user_id
         self.issuer = str(issuer or "")
         self.tenant_id = str(tenant_id or "")
+        # Keep a stable key on the run itself. Older callers may still
+        # populate ``active_bot_runs`` with the historical bare bot id.
+        self.conversation_key = f"{bot_id}:{user_id}"
         self.is_admin = is_admin
         self.is_operator = is_operator
         now_ts = int(time.time() * 1000)
@@ -98,6 +111,11 @@ class AgentRun:
         self._approval_event: Optional[threading.Event] = None
         self._approval_decision: Optional[str] = None
         self._approval_consumed = False
+        self.pending_question: Optional[Dict[str, Any]] = None
+        self._question_event: Optional[threading.Event] = None
+        self._question_response: Optional[Dict[str, Any]] = None
+        self._question_consumed = False
+        self.question_count = 0
         self._lock = threading.Lock()
 
     def request_stop(self):
@@ -114,9 +132,15 @@ class AgentRun:
             self._approval_decision = "rejected"
             self._approval_consumed = True
             self.pending_approval = None
+            question_event = self._question_event
+            self._question_response = None
+            self._question_consumed = True
+            self.pending_question = None
             terminator = self._execution_terminator
         if approval_event:
             approval_event.set()
+        if question_event:
+            question_event.set()
         if terminator:
             with suppress(Exception):
                 terminator()
@@ -186,6 +210,118 @@ class AgentRun:
             if self._approval_event:
                 self._approval_event.set()
             return True
+
+    def request_question(self, question_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Block the agent thread until the run initiator answers, skips or replies.
+
+        Returns ``{"status": answered|skipped|replied|timeout|cancelled|unavailable, ...}``.
+        """
+        timeout_sec = float(question_data.get("timeout_seconds") or DEFAULT_QUESTION_TIMEOUT_SECONDS)
+        with self._lock:
+            if self._stop_requested or self.status != "running":
+                return {"status": "cancelled"}
+            if self.pending_question is not None or self.pending_approval is not None:
+                return {"status": "unavailable", "message": "已有待处理的提问或审批，请采用最稳妥的默认方案继续。"}
+            if self.question_count >= MAX_QUESTIONS_PER_RUN:
+                return {
+                    "status": "unavailable",
+                    "message": (
+                        f"本轮提问次数已达上限（{MAX_QUESTIONS_PER_RUN} 次）。"
+                        "请采用最稳妥的默认方案继续，并在最终回复里说明假设。"
+                    ),
+                }
+            self.question_count += 1
+            event = threading.Event()
+            now = time.time()
+            pending = {
+                "question_id": question_data["question_id"],
+                "questions": question_data["questions"],
+                "timeout_seconds": timeout_sec,
+                "asked_at": now,
+                "expires_at": now + timeout_sec,
+            }
+            self.pending_question = pending
+            self._question_event = event
+            self._question_response = None
+            self._question_consumed = False
+            self.stream_status = "waiting_input"
+            event_payload = self._question_view_unlocked(pending)
+
+        self.dispatch_event("question_required", event_payload)
+        event.wait(timeout=timeout_sec)
+
+        with self._lock:
+            response = self._question_response
+            if self._question_event is event:
+                self.pending_question = None
+                self._question_consumed = True
+                self._question_event = None
+            if self._stop_requested:
+                response = {"status": "cancelled"}
+            elif response is None:
+                # An answer accepted just as the wait expired still wins: the
+                # browser has already been told the submission succeeded.
+                response = {"status": "timeout"}
+            if self.status == "running":
+                self.stream_status = "executing"
+
+        self.dispatch_event("question_resolved", {
+            "question_id": question_data["question_id"],
+            "status": response["status"],
+            "answers": response.get("answers") or [],
+            "text": response.get("text"),
+        })
+        return response
+
+    def resolve_question(
+        self,
+        question_id: str,
+        action: str,
+        *,
+        answers: Any = None,
+        text: Any = None,
+    ) -> bool:
+        """Record the first valid answer for the pending question and wake the agent.
+
+        Invalid answers raise ``QuestionValidationError`` without consuming the
+        question, so the user can correct them before the deadline.
+        """
+        normalized_action = str(action or "").strip().lower()
+        if normalized_action not in QUESTION_ACTIONS:
+            raise QuestionValidationError("action 必须是 answer、skip 或 reply")
+        with self._lock:
+            pending = self.pending_question
+            if self._question_consumed or not pending or pending.get("question_id") != question_id:
+                return False
+            if normalized_action == "answer":
+                response = {"status": "answered", "answers": validate_answers(pending["questions"], answers)}
+            elif normalized_action == "reply":
+                response = {"status": "replied", "text": validate_reply_text(text)}
+            else:
+                response = {"status": "skipped"}
+            # Consume before waking the worker so a concurrent or replayed
+            # submission cannot replace the first accepted answer.
+            self._question_response = response
+            self._question_consumed = True
+            self.pending_question = None
+            event = self._question_event
+        if event:
+            event.set()
+        return True
+
+    def _question_view_unlocked(self, pending: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not pending:
+            return None
+        # Browser clocks may differ from the server; send the remaining budget
+        # so a reconnecting client renders the same deadline.
+        remaining = max(0.0, float(pending["expires_at"]) - time.time())
+        return {
+            "run_id": self.run_id,
+            "question_id": pending["question_id"],
+            "questions": pending["questions"],
+            "timeout_seconds": pending["timeout_seconds"],
+            "remaining_seconds": round(remaining, 1),
+        }
 
     @property
     def is_stopped(self) -> bool:
@@ -302,6 +438,7 @@ class AgentRun:
             "content": self.content,
             "current_step": self.current_step,
             "pending_approval": self.pending_approval,
+            "pending_question": self._question_view_unlocked(self.pending_question),
             "error": self.error
         }
 
@@ -320,6 +457,12 @@ class AgentRunManager:
         self.run_ttl_seconds = run_ttl_seconds
         self._lock = threading.Lock()
 
+    def _manager(self):
+        manager = getattr(self, "_bot_manager", None)
+        if manager is None:
+            from .bot_manager import bot_manager as manager
+        return manager
+
     def _run_key(
         self,
         bot_id: str,
@@ -331,6 +474,11 @@ class AgentRunManager:
         effective_user = user_id or active_scope.subject or runtime_user_id.get()
         effective_issuer = active_scope.issuer if issuer is None else str(issuer or "")
         effective_tenant = active_scope.tenant_id if tenant_id is None else str(tenant_id or "")
+        manager = self._manager()
+        bot = manager.get_bot(bot_id) if hasattr(manager, "get_bot") else None
+        if (bot and bot.visibility == "private"
+                and (bot.issuer, bot.tenant_id) == (effective_issuer, effective_tenant)):
+            effective_user = str(bot.owner_id or "")
         if not effective_issuer and not effective_tenant:
             # Preserve the old key for local mode and existing integrations.
             return f"{bot_id}:{effective_user}"
@@ -391,21 +539,42 @@ class AgentRunManager:
         user_id: str | None = None,
         issuer: str | None = None,
         tenant_id: str | None = None,
+        is_admin: bool | None = None,
     ) -> Dict[str, Dict[str, Any]]:
         """获取所有当前正在运行中的智能体任务快照简述"""
         result = {}
         active_scope = runtime_auth_scope.get()
         effective_issuer = active_scope.issuer if issuer is None else str(issuer or "")
         effective_tenant = active_scope.tenant_id if tenant_id is None else str(tenant_id or "")
+        manager = self._manager()
+
+        def can_view(bot_id: str) -> bool:
+            # The run key folds every same-tenant caller of a private BOT into
+            # its owner, so a matching key alone does not prove access.
+            bot = manager.get_bot(bot_id) if hasattr(manager, "get_bot") else None
+            return bool(bot) and manager.can_access_bot(
+                bot, user_id=user_id, is_admin=is_admin, issuer=effective_issuer, tenant_id=effective_tenant,
+            )
+
         with self._lock:
             for _run_key, run_id in list(self.active_bot_runs.items()):
                 run = self.runs.get(run_id)
+                requested_key = self._run_key(run.bot_id, user_id, effective_issuer, effective_tenant) if run else None
+                key_matches = (
+                    requested_key == _run_key
+                    or (
+                        run is not None
+                        and not hasattr(run, "_scoped_conversation_key")
+                        and _run_key == run.bot_id
+                    )
+                )
                 if (
                     run
                     and run.status == "running"
-                    and (user_id is None or run.user_id == user_id)
+                    and (user_id is None or key_matches)
                     and run.issuer == effective_issuer
                     and run.tenant_id == effective_tenant
+                    and (user_id is None or can_view(run.bot_id))
                 ):
                     elapsed = (run.end_time or time.time()) - run.start_time
                     result[run.bot_id] = {
@@ -434,6 +603,33 @@ class AgentRunManager:
         if run:
             return run.resolve_approval(approval_id, decision)
         return False
+
+    def resolve_question(
+        self,
+        bot_id: str,
+        run_id: str,
+        question_id: str,
+        action: str,
+        *,
+        answers: Any = None,
+        text: Any = None,
+        user_id: str | None = None,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> str:
+        """Submit the initiator's answer: resolved, not_found, forbidden or conflict."""
+        run = self.get_active_run(bot_id, user_id, issuer, tenant_id)
+        if run is None or run.run_id != run_id:
+            return "not_found"
+        # Private BOT runs are keyed by owner, so a shared key does not prove
+        # this caller started the run.  Only the initiator may answer.
+        if (run.user_id, run.issuer, run.tenant_id) != (
+            str(user_id or ""), str(issuer or ""), str(tenant_id or ""),
+        ):
+            return "forbidden"
+        if run.resolve_question(question_id, action, answers=answers, text=text):
+            return "resolved"
+        return "conflict"
 
     def stop_run(
         self,
@@ -488,7 +684,9 @@ class AgentRunManager:
         tenant_id: str = "",
     ) -> AgentRun:
         """启动新的后台执行任务（若已有运行中的任务先中止旧任务）"""
-        with self._lock:
+        self._bot_manager = bot_manager
+        guard = bot_manager._history_storage_lock(bot_id, user_id) if hasattr(bot_manager, "_history_storage_lock") else nullcontext()
+        with guard, self._lock:
             self._evict_stale_runs_unlocked()
             old_run_id = self.active_bot_runs.get(
                 self._run_key(bot_id, user_id, issuer, tenant_id)
@@ -513,9 +711,9 @@ class AgentRunManager:
                 tenant_id=tenant_id,
             )
             self.runs[run_id] = run
-            self.active_bot_runs[
-                self._run_key(bot_id, user_id, issuer, tenant_id)
-            ] = run_id
+            run.conversation_key = self._run_key(bot_id, user_id, issuer, tenant_id)
+            run._scoped_conversation_key = True
+            self.active_bot_runs[run.conversation_key] = run_id
 
         worker = threading.Thread(
             target=self._execute_run_worker,
@@ -538,12 +736,15 @@ class AgentRunManager:
         )
         admin_token = runtime_is_admin.set(run.is_admin)
         operator_token = runtime_is_operator.set(run.is_operator)
+        invocation_token = runtime_agent_invocation.set((run.run_id, run.bot_id))
+        root_bot_token = runtime_root_bot_id.set(run.bot_id)
         try:
             stream_gen = engine.run_agent_stream(
                 run.bot_id, run.user_message, attachments=run.attachments,
                 skip_user_append=run.skip_user_append,
                 stop_checker=lambda: run.is_stopped,
                 approval_requester=run.request_approval,
+                question_requester=run.request_question,
                 execution_controller=run.set_execution_terminator,
             )
             for event_obj in stream_gen:
@@ -558,6 +759,8 @@ class AgentRunManager:
                 run.dispatch_event("error", {"error": str(e)})
                 run.dispatch_event("done", {"status": "error"})
         finally:
+            runtime_root_bot_id.reset(root_bot_token)
+            runtime_agent_invocation.reset(invocation_token)
             runtime_is_admin.reset(admin_token)
             runtime_is_operator.reset(operator_token)
             runtime_user_id.reset(token)
@@ -567,12 +770,7 @@ class AgentRunManager:
                 run.stream_status = "done"
                 run.dispatch_event("done", {"status": "done"})
             with self._lock:
-                run_key = self._run_key(
-                    run.bot_id,
-                    run.user_id,
-                    run.issuer,
-                    run.tenant_id,
-                )
+                run_key = run.conversation_key
                 if self.active_bot_runs.get(run_key) == run.run_id:
                     self.active_bot_runs.pop(run_key, None)
                 self._evict_stale_runs_unlocked()

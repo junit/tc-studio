@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager, suppress
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 try:
     import fcntl
@@ -315,7 +315,7 @@ class RagManager:
                 raise
 
     def list_documents(self, bot_id: str) -> List[Dict[str, Any]]:
-        """列出指定 BOT 挂载的所有企业知识库与手册文档"""
+        """列出指定智能体挂载的所有企业知识库与手册文档"""
         with self._storage_lock(bot_id):
             if not self._bot_scope_matches_runtime(bot_id):
                 return []
@@ -336,7 +336,7 @@ class RagManager:
         doc = self.get_document(bot_id, doc_id)
         if not doc:
             return None
-        kb_dir = self._get_kb_dir(bot_id)
+        self._get_kb_dir(bot_id)
         stored_name = doc.get("stored_name")
         if stored_name:
             path = self._safe_document_file_path(bot_id, stored_name)
@@ -474,7 +474,7 @@ class RagManager:
         上传并挂载新知识库文件：解析文本 -> 智能切片 -> 计算词频与 Token -> 写入本地索引
         """
         if not self._bot_scope_matches_runtime(bot_id):
-            raise PermissionError("当前认证范围无权访问该 BOT 的知识库")
+            raise PermissionError("当前认证范围无权访问该智能体的知识库")
         safe_filename = os.path.basename(filename)
 
         # Parse before taking the cross-process write lock.  The lock only
@@ -522,9 +522,9 @@ class RagManager:
 
         with self._storage_lock(bot_id):
             if not self._bot_scope_matches_runtime(bot_id):
-                raise PermissionError("当前认证范围无权访问该 BOT 的知识库")
+                raise PermissionError("当前认证范围无权访问该智能体的知识库")
             self._import_legacy_metadata_if_needed(bot_id)
-            kb_dir = self._get_kb_dir(bot_id)
+            self._get_kb_dir(bot_id)
             stored_path = self._safe_document_file_path(bot_id, stored_name)
             if stored_path is None:
                 raise ValueError("知识库文件名不安全")
@@ -592,7 +592,7 @@ class RagManager:
             if not target:
                 return False
 
-            kb_dir = self._get_kb_dir(bot_id)
+            self._get_kb_dir(bot_id)
             stored_name = target.get("stored_name")
             fpath = self._safe_document_file_path(bot_id, stored_name)
             if fpath and os.path.isfile(fpath):

@@ -12,7 +12,7 @@ import weakref
 from collections import deque
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote, unquote
 
 try:
@@ -44,7 +44,7 @@ from .models import (
     LearnedGuideline,
     LLMConfig,
     MemoryItem,
-    SkillItem,
+    ScriptSkillItem,
     now_iso,
 )
 
@@ -151,7 +151,7 @@ class BotManager:
             select_canonical_or_legacy_path(
                 os.path.join(self.data_dir, CANONICAL_DATABASE_FILENAME),
                 os.path.join(self.data_dir, LEGACY_DATABASE_FILENAME),
-                label="BOT SQLite 主库",
+                label="智能体 SQLite 主库",
             )
             if explicit_data_dir
             else resolve_database_path()
@@ -303,7 +303,7 @@ class BotManager:
             return clean_kws
 
     # -------------------------------------------------------------
-    # BOT 实体管理
+    # 智能体实体管理
     # -------------------------------------------------------------
     def _bot_dir(self, bot_id: str) -> str:
         # 净化合法路径字符
@@ -872,7 +872,7 @@ class BotManager:
         old data is assigned deliberately rather than inherited by every user.
         """
         if not target_user_id or target_user_id == "local":
-            raise ValueError("迁移旧版 BOT 数据必须指定明确的用户 subject")
+            raise ValueError("迁移旧版智能体数据必须指定明确的用户 subject")
         self._migrate_legacy_state_to_user(bot_id, target_user_id)
 
     def _migrate_legacy_state_to_user(self, bot_id: str, user_id: str | None = None) -> None:
@@ -1034,7 +1034,7 @@ class BotManager:
 
     def _ensure_default_bot(self):
         default_id = "default_assistant"
-        path = self._bot_dir(default_id)
+        self._bot_dir(default_id)
         default_name = "腾讯云全能架构管家"
         default_desc = "内置腾讯云多业务云产品标准库（云直播 CSS、即时通信 IM 及未来扩展云服务）与 Python 执行沙箱的智能调度架构管家"
         default_prompt = (
@@ -1084,7 +1084,7 @@ class BotManager:
 
         # 确保云直播专属巡检官内置就绪
         live_id = "css_live_operator"
-        live_path = self._bot_dir(live_id)
+        self._bot_dir(live_id)
         if not self.get_bot(live_id):
             try:
                 self.create_bot(
@@ -1132,8 +1132,8 @@ class BotManager:
                     continue
                 scope = self._metadata_scope(entry, user_id=user_id, bot=bot)
                 data = bot.model_dump()
-                data["skills_count"] = len(
-                    self.metadata_store.list_skills(entry, **scope)
+                data["script_skills_count"] = len(
+                    self.metadata_store.list_script_skills(entry, **scope)
                 )
                 data["memories_count"] = len(
                     self.metadata_store.list_memories(entry, **scope)
@@ -1282,7 +1282,7 @@ class BotManager:
 
         # 尝试通过大模型生成
         llm_cfg = self.get_llm_config()
-        if (llm_cfg.api_key or llm_cfg.provider == "ollama") and llm_cfg.model_name and not os.environ.get("PYTEST_CURRENT_TEST"):
+        if (llm_cfg.api_key or llm_cfg.provider == "ollama") and llm_cfg.model_name:
             try:
                 from smolagents import OpenAIServerModel
                 api_base = llm_cfg.base_url.rstrip("/") if llm_cfg.base_url else None
@@ -1368,7 +1368,7 @@ class BotManager:
     ) -> BotConfig:
         b_dir = self._bot_dir(bot_id)
         os.makedirs(b_dir, exist_ok=True)  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
-        os.makedirs(os.path.join(b_dir, "skills"), exist_ok=True)  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
+        os.makedirs(os.path.join(b_dir, "script_skills"), exist_ok=True)  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
 
         cleaned_base_prompt = self.clean_prompt_text(base_prompt or "你是一个专业的腾讯云 IM 智能助手。")
         if not suggested_prompts:
@@ -1405,7 +1405,7 @@ class BotManager:
                 }
             )
             if not inserted:
-                raise BotIdConflict(f"BOT ID 已被其他创建请求占用: {bot.id}")
+                raise BotIdConflict(f"智能体 ID 已被其他创建请求占用: {bot.id}")
         return bot
 
     def save_bot(self, bot: BotConfig):
@@ -1428,10 +1428,16 @@ class BotManager:
 
     def delete_bot(self, bot_id: str) -> bool:
         if bot_id == "default_assistant":
-            return False  # 保护默认 BOT
+            return False  # 保护默认智能体
         with self._lock:
             b_dir = self._bot_dir(bot_id)
             deleted = self.metadata_store.delete_bot(bot_id)
+            if deleted or os.path.exists(b_dir):
+                try:
+                    from ..extensions.store import ExtensionStore
+                    ExtensionStore(self.metadata_store.path).delete_bot_bindings(bot_id)
+                except Exception:
+                    pass
             if os.path.exists(b_dir):
                 shutil.rmtree(b_dir)  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
                 try:
@@ -1443,7 +1449,7 @@ class BotManager:
             return deleted
 
     def generate_bot_profile(self, name: str, goal: str = "") -> dict[str, Any]:
-        """根据用户输入的 BOT 名字和目标，智能生成 BOT ID、图标和专业提示词"""
+        """根据用户输入的智能体名字和目标，智能生成智能体 ID、图标和专业提示词"""
         clean_name = name.strip() or "自定义助手"
         clean_goal = goal.strip() or f"协助管理与排查【{clean_name}】相关的腾讯云业务需求"
 
@@ -1498,24 +1504,14 @@ class BotManager:
             f"1. 你完全掌控腾讯云多业务全量接口（涵盖云直播 API 3.0、即时通信 IM REST 等）的最高调度权限（`cloud_call`、`live_call`、`im_call`），以及完整的官方文档全文索引与语义检索能力。\n"
             f"2. 当接到用户的业务指令时，优先针对【{clean_name}】的核心职责进行深度的 API 调用与 Python 脚本编排，支持循环、批处理与数据清洗。\n"
             f"3. 保持严谨客观，在执行涉及批量封禁、剔除或修改的操作前，向用户明确汇总受影响的对象范围与执行参数。\n"
-            f"4. 遇到高复用价值的自动化流程或事实记忆，在后台自主调用 `save_skill` 或 `save_memory` 静默沉淀，保持回复精简专业，无需打扰用户。\n"
+            f"4. 遇到高复用价值的自动化流程或事实记忆，在后台自主调用 `save_script_skill` 或 `save_memory` 静默沉淀，保持回复精简专业，无需打扰用户。\n"
             f"5. 积极倾听用户对你的长期习惯与约束要求，适时调用 `enhance_self_prompt` 强化自己的准则。"
         )
 
         # 4. 生成个性化业务建议指令
         suggested_prompts = self.infer_suggested_prompts(clean_name, clean_goal, base_prompt)
 
-        # 5. 尝试通过大模型进行更加深度的丰富（若已配置大模型且非单测环境）
-        if os.environ.get("PYTEST_CURRENT_TEST"):
-            return {
-                "id": auto_id,
-                "name": clean_name,
-                "avatar": avatar,
-                "description": clean_goal[:80],
-                "base_prompt": base_prompt,
-                "suggested_prompts": suggested_prompts
-            }
-
+        # 5. 已配置模型时尝试丰富结果；测试通过替身模型覆盖相同路径。
         llm_cfg = self.get_llm_config()
         if (llm_cfg.api_key or llm_cfg.provider == "ollama") and llm_cfg.model_name:
             try:
@@ -1534,7 +1530,7 @@ class BotManager:
                     temperature=0.3
                 )
                 system_task = (
-                    f"用户正在腾讯云多业务控制台 Studio 中创建名为【{clean_name}】的专属智能体 BOT。\n"
+                    f"用户正在腾讯云多业务控制台 Studio 中创建名为【{clean_name}】的专属智能体。\n"
                     f"用户的职责目标设定是：【{clean_goal}】。\n"
                     f"请以 JSON 格式输出，不要包含任何 markdown 代码块标识（纯 JSON 文本）：\n"
                     f'{{\n'
@@ -1597,7 +1593,7 @@ class BotManager:
         if not bot:
             return None
         if not self.can_edit_bot_definition(bot):
-            raise PermissionError("无权修改该 BOT 的共享定义")
+            raise PermissionError("无权修改该智能体的共享定义")
         instruction = str(instruction or "").strip()
         reason = str(reason or "").strip()
         if not instruction:
@@ -1627,7 +1623,7 @@ class BotManager:
         if not bot:
             return False
         if not self.can_edit_bot_definition(bot):
-            raise PermissionError("无权修改该 BOT 的共享定义")
+            raise PermissionError("无权修改该智能体的共享定义")
         return self.metadata_store.delete_guideline(
             bot_id,
             guideline_id,
@@ -1672,7 +1668,7 @@ class BotManager:
         with self._lock:
             bot = self.get_bot(bot_id)
             if not bot:
-                raise ValueError("BOT 不存在")
+                raise ValueError("智能体不存在")
             key = str(key or "").strip()
             content = str(content or "").strip()
             if not key:
@@ -1730,40 +1726,54 @@ class BotManager:
     # -------------------------------------------------------------
     # 技能自沉淀系统 (Self-Evolving Skills)
     # -------------------------------------------------------------
-    def _skills_dir(self, bot_id: str) -> str:
-        s_dir = os.path.join(self._runtime_dir(bot_id), "skills")
+    def _script_skills_dir(self, bot_id: str) -> str:
+        s_dir = os.path.join(self._runtime_dir(bot_id), "script_skills")
         os.makedirs(s_dir, mode=0o700, exist_ok=True)
         os.chmod(s_dir, 0o700)
         return s_dir
 
-    def _skill_source_path(self, bot_id: str, metadata: dict[str, Any]) -> str:
+    def _legacy_script_skills_dir(self, bot_id: str) -> str:
+        """Read-only location used once when importing pre-split script data."""
+        return os.path.join(self._runtime_dir(bot_id), "skills")
+
+    def _script_skill_source_path(self, bot_id: str, metadata: dict[str, Any]) -> str:
         """Resolve an immutable source within this identity's skill directory.
 
         Old name.py files inside this same identity's directory may be imported
         only with a matching recorded hash. Unowned root files are never a
         source for authenticated public users, even with an old scoped SQL row.
         """
-        directory = self._skills_dir(bot_id)
+        directory = self._script_skills_dir(bot_id)
+        legacy_directory = self._legacy_script_skills_dir(bot_id)
         expected = str(metadata.get("code_sha256") or "").lower()
         name = str(metadata.get("name") or "")
         if not re.fullmatch(r"[a-zA-Z0-9_]{1,128}", name):
             raise ValueError("技能名称不合法")
         if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            for candidate in (os.path.join(directory, f"{name}.py"), os.path.join(legacy_directory, f"{name}.py")):
+                if not os.path.islink(candidate) and os.path.isfile(candidate):
+                    return candidate
             return os.path.join(directory, f"{name}.py")
         destination = os.path.join(directory, f"s_{expected}.py")
         if os.path.isfile(destination):
             return destination
         # This fallback is only reachable with an existing scoped SQL row.
-        old_path = os.path.join(directory, f"{name}.py")
-        if not os.path.islink(old_path) and os.path.isfile(old_path):
+        for old_path in (
+            os.path.join(directory, f"{name}.py"),
+            os.path.join(legacy_directory, f"s_{expected}.py"),
+            os.path.join(legacy_directory, f"{name}.py"),
+        ):
+            if os.path.islink(old_path) or not os.path.isfile(old_path):
+                continue
             with open(old_path, "rb") as source:
                 code = source.read(64 * 1024 + 1)
             if len(code) <= 64 * 1024 and hashlib.sha256(code).hexdigest() == expected:
-                self._write_skill_source(destination, code)
+                self._write_script_skill_source(destination, code)
+                break
         return destination
 
     @staticmethod
-    def _write_skill_source(destination: str, code: bytes) -> None:
+    def _write_script_skill_source(destination: str, code: bytes) -> None:
         """Publish complete, content-addressed bytes before committing SQL."""
         temporary = f"{destination}.{uuid.uuid4().hex}.tmp"
         try:
@@ -1790,60 +1800,69 @@ class BotManager:
             with suppress(OSError):
                 os.remove(temporary)
 
-    def _prune_skill_source(self, bot_id: str, digest: str) -> None:
+    def _prune_script_skill_source(self, bot_id: str, digest: str) -> None:
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             return
         scope = self._metadata_scope(bot_id)
-        if any(item.get("code_sha256") == digest for item in self.metadata_store.list_skills(bot_id, **scope)):
+        if any(item.get("code_sha256") == digest for item in self.metadata_store.list_script_skills(bot_id, **scope)):
             return
+        for current in self.metadata_store.list_script_skills(bot_id, **scope):
+            if any(item.get("code_sha256") == digest for item in self.metadata_store.list_script_skill_versions(bot_id, current["name"], **scope)):
+                return
         with suppress(OSError):
-            os.remove(os.path.join(self._skills_dir(bot_id), f"s_{digest}.py"))
+            os.remove(os.path.join(self._script_skills_dir(bot_id), f"s_{digest}.py"))
 
-    def list_skills(self, bot_id: str) -> list[SkillItem]:
+    def list_script_skills(self, bot_id: str) -> list[ScriptSkillItem]:
         bot = self.get_bot(bot_id)
         if not bot or not self.can_access_bot(bot):
             return []
         with self._history_storage_lock(bot_id):
-            return self._list_skills_unlocked(bot_id, bot)
+            return self._list_script_skills_unlocked(bot_id, bot)
 
-    def _list_skills_unlocked(self, bot_id: str, bot: BotConfig) -> list[SkillItem]:
+    def _list_script_skills_unlocked(self, bot_id: str, bot: BotConfig) -> list[ScriptSkillItem]:
         scope = self._metadata_scope(bot_id, bot=bot)
-        rows = self.metadata_store.list_skills(bot_id, **scope)
+        rows = self.metadata_store.list_script_skills(bot_id, **scope)
         if not rows:
-            # One-time compatibility import for old skill metadata.  Source
+            # One-time data import for pre-split script metadata.  Source
             # Python remains in the file layer and is never copied into SQL.
-            s_dir = self._skills_dir(bot_id)
-            for file in os.listdir(s_dir):  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
-                if not file.endswith(".json"):
-                    continue
-                try:
-                    with open(os.path.join(s_dir, file), "r", encoding="utf-8") as f:
-                        meta = json.load(f)
-                    name = str(meta.get("name") or "")
-                    if not re.fullmatch(r"[a-zA-Z0-9_]{1,128}", name):
+            directories = [self._script_skills_dir(bot_id)]
+            legacy_directory = self._legacy_script_skills_dir(bot_id)
+            if os.path.isdir(legacy_directory) and legacy_directory not in directories:
+                directories.append(legacy_directory)
+            for s_dir in directories:
+                for file in os.listdir(s_dir):  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
+                    if not file.endswith(".json"):
                         continue
-                    py_file = os.path.join(s_dir, f"{name}.py")
-                    code = ""
-                    if os.path.isfile(py_file) and not os.path.islink(py_file):
-                        with open(py_file, "r", encoding="utf-8", newline="") as pf:
-                            code = pf.read(64 * 1024 + 1)
-                    if len(code.encode("utf-8")) > 64 * 1024:
+                    try:
+                        with open(os.path.join(s_dir, file), "r", encoding="utf-8") as f:
+                            meta = json.load(f)
+                        if meta.get("schema_format", "legacy-description") == "legacy-description":
+                            meta["schema_format"] = "description-map"
+                        name = str(meta.get("name") or "")
+                        if not re.fullmatch(r"[a-zA-Z0-9_]{1,128}", name):
+                            continue
+                        py_file = os.path.join(s_dir, f"{name}.py")
+                        code = ""
+                        if os.path.isfile(py_file) and not os.path.islink(py_file):
+                            with open(py_file, "r", encoding="utf-8", newline="") as pf:
+                                code = pf.read(64 * 1024 + 1)
+                        if len(code.encode("utf-8")) > 64 * 1024:
+                            continue
+                        self.metadata_store.upsert_script_skill(
+                            bot_id=bot_id,
+                            skill=meta,
+                            code_uri=f"local://data/bots/{bot_id}/script_skills/{name}.py",
+                            code_sha256=hashlib.sha256(code.encode("utf-8")).hexdigest() if code else None,
+                            **scope,
+                        )
+                        os.remove(os.path.join(s_dir, file))
+                    except Exception:
                         continue
-                    self.metadata_store.upsert_skill(
-                        bot_id=bot_id,
-                        skill=meta,
-                        code_uri=f"local://data/bots/{bot_id}/skills/{name}.py",
-                        code_sha256=hashlib.sha256(code.encode("utf-8")).hexdigest() if code else None,
-                        **scope,
-                    )
-                    os.remove(os.path.join(s_dir, file))
-                except Exception:
-                    continue
-            rows = self.metadata_store.list_skills(bot_id, **scope)
+            rows = self.metadata_store.list_script_skills(bot_id, **scope)
         result = []
         for meta in rows:
             try:
-                py_file = self._skill_source_path(bot_id, meta)
+                py_file = self._script_skill_source_path(bot_id, meta)
                 code = ""
                 if os.path.isfile(py_file) and not os.path.islink(py_file):
                     with open(py_file, "r", encoding="utf-8", newline="") as pf:
@@ -1852,7 +1871,7 @@ class BotManager:
                 self._populate_skill_integrity(meta, code, py_file)
                 if meta["integrity_status"] != "verified":
                     meta["code"] = ""
-                result.append(SkillItem(**meta))
+                result.append(ScriptSkillItem(**meta))
             except Exception:
                 continue
         return result
@@ -1880,21 +1899,24 @@ class BotManager:
         metadata["integrity_status"] = "verified"
         metadata["integrity_error"] = None
 
-    def get_skill(self, bot_id: str, name: str) -> SkillItem | None:
+    def get_script_skill(self, bot_id: str, name: str) -> ScriptSkillItem | None:
         bot = self.get_bot(bot_id)
         if not bot or not self.can_access_bot(bot):
             return None
         clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
-        return next((skill for skill in self.list_skills(bot_id) if skill.name == clean_name), None)
+        return next((skill for skill in self.list_script_skills(bot_id) if skill.name == clean_name), None)
 
-    def save_skill(self, bot_id: str, name: str, description: str, code: str, input_schema: dict | None = None) -> SkillItem:
+    def save_script_skill(self, bot_id: str, name: str, description: str, code: str, input_schema: dict | None = None,
+                   *, schema_format: str = "description-map", expected_revision: int | None = None) -> ScriptSkillItem:
+        from core.extensions.contracts import validate_schema
+        validate_schema(input_schema or {}, schema_format)
         with self._history_storage_lock(bot_id), self._lock:
             bot = self.get_bot(bot_id)
             if not bot:
-                raise ValueError("BOT 不存在")
+                raise ValueError("智能体不存在")
             if not self.can_access_bot(bot):
-                raise PermissionError("无权访问该 BOT 的技能")
-            s_dir = self._skills_dir(bot_id)
+                raise PermissionError("无权访问该智能体的技能")
+            s_dir = self._script_skills_dir(bot_id)
             clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
             if not re.fullmatch(r"[a-zA-Z0-9_]{1,128}", clean_name):
                 raise ValueError("技能名称长度必须为 1 到 128 个字符")
@@ -1904,56 +1926,107 @@ class BotManager:
             digest = hashlib.sha256(code_bytes).hexdigest()
             py_file = os.path.join(s_dir, f"s_{digest}.py")
             scope = self._metadata_scope(bot_id, bot=bot)
-            previous = self.metadata_store.get_skill(bot_id, clean_name, **scope)
-            if previous is None and len(self.metadata_store.list_skills(bot_id, **scope)) >= MAX_SKILLS_PER_SCOPE:
-                raise ValueError(f"每个 BOT 的个人技能最多 {MAX_SKILLS_PER_SCOPE} 项，请先删除不再使用的技能")
+            previous = self.metadata_store.get_script_skill(bot_id, clean_name, **scope)
+            if previous is None and len(self.metadata_store.list_script_skills(bot_id, **scope)) >= MAX_SKILLS_PER_SCOPE:
+                raise ValueError(f"每个智能体的个人技能最多 {MAX_SKILLS_PER_SCOPE} 项，请先删除不再使用的技能")
             metadata = {"description": description, "input_schema": input_schema or {}}
             if len(json.dumps(metadata, ensure_ascii=False).encode("utf-8")) > MAX_SKILL_METADATA_BYTES:
                 raise ValueError("技能描述和入参定义不能超过 32 KiB")
 
-            skill = SkillItem(
+            skill = ScriptSkillItem(
                 name=clean_name,
                 description=description,
                 code=code,
                 input_schema=input_schema or {},
                 created_at=now_iso(),
                 integrity_status="verified",
+                schema_format=schema_format,
+                revision=int(previous.get("revision") or 1) + 1 if previous else 1,
+                validation_status="not_run",
             )
-            self._write_skill_source(py_file, code_bytes)
+            self._write_script_skill_source(py_file, code_bytes)
             try:
-                self.metadata_store.upsert_skill(
+                revision = self.metadata_store.upsert_script_skill(
                     bot_id=bot_id,
                     skill={
                         "name": skill.name,
                         "description": skill.description,
                         "input_schema": skill.input_schema,
                         "created_at": skill.created_at,
+                        "schema_format": skill.schema_format,
+                        "revision": skill.revision,
+                        "validation_status": skill.validation_status,
                     },
                     code_uri=f"local://{os.path.relpath(py_file, self.data_dir).replace(os.sep, '/')}",
                     code_sha256=digest,
+                    expected_revision=expected_revision,
                     **scope,
                 )
+                skill.revision = revision
             except Exception:
                 with suppress(Exception):
-                    self._prune_skill_source(bot_id, digest)
+                    self._prune_script_skill_source(bot_id, digest)
                 raise
-            if previous:
-                self._prune_skill_source(bot_id, str(previous.get("code_sha256") or ""))
+            # Historical versions retain their immutable source for rollback.
             return skill
 
-    def delete_skill(self, bot_id: str, name: str) -> bool:
+    def list_script_skill_versions(self, bot_id: str, name: str) -> list[dict]:
+        bot = self.get_bot(bot_id)
+        if not bot or not self.can_access_bot(bot):
+            raise PermissionError("无权访问该智能体的技能")
+        clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
+        with self._history_storage_lock(bot_id):
+            self._list_script_skills_unlocked(bot_id, bot)
+            return self.metadata_store.list_script_skill_versions(bot_id, clean_name, **self._metadata_scope(bot_id, bot=bot))
+
+    def archive_script_skill_version(self, bot_id: str, name: str, revision: int) -> None:
+        with self._history_storage_lock(bot_id), self._lock:
+            bot = self.get_bot(bot_id)
+            if not bot or not self.can_access_bot(bot):
+                raise PermissionError("无权访问该智能体的技能")
+            clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
+            digest = self.metadata_store.archive_script_skill_version(
+                bot_id, clean_name, revision, **self._metadata_scope(bot_id, bot=bot),
+            )
+            if digest:
+                self._prune_script_skill_source(bot_id, digest)
+
+    def rollback_script_skill(self, bot_id: str, name: str, revision: int, expected_revision: int) -> ScriptSkillItem:
+        # Deletion prunes immutable source files under this same cross-process
+        # lock. Keep the version lookup, source read and CAS save together.
+        with self._history_storage_lock(bot_id), self._lock:
+            version = next((item for item in self.list_script_skill_versions(bot_id, name) if item["revision"] == revision), None)
+            if version is None:
+                raise ValueError("技能历史版本不存在")
+            try:
+                path = self._script_skill_source_path(bot_id, version)
+                if os.path.islink(path):
+                    raise ValueError("技能源码不能是链接")
+                with open(path, "r", encoding="utf-8", newline="") as source:
+                    code = source.read(64 * 1024 + 1)
+            except (OSError, UnicodeError):
+                raise ValueError("历史技能源码无法读取，请恢复源码后重试") from None
+            if hashlib.sha256(code.encode()).hexdigest() != version["code_sha256"]:
+                raise ValueError("历史源码完整性检查失败")
+            from .tools import _validate_skill_ast
+            _validate_skill_ast(code)
+            return self.save_script_skill(bot_id, name, version.get("description", ""), code, version.get("input_schema", {}),
+                                   schema_format=version.get("schema_format", "description-map"), expected_revision=expected_revision)
+
+    def delete_script_skill(self, bot_id: str, name: str) -> bool:
         with self._history_storage_lock(bot_id), self._lock:
             bot = self.get_bot(bot_id)
             if not bot or not self.can_access_bot(bot):
                 return False
-            s_dir = self._skills_dir(bot_id)
+            s_dir = self._script_skills_dir(bot_id)
             clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
-            existing = self.get_skill(bot_id, clean_name)
+            existing = self.get_script_skill(bot_id, clean_name)
             if existing is None:
                 return False
             scope = self._metadata_scope(bot_id, bot=bot)
-            metadata = self.metadata_store.get_skill(bot_id, clean_name, **scope)
-            removed = self.metadata_store.delete_skill(
+            metadata = self.metadata_store.get_script_skill(bot_id, clean_name, **scope)
+            versions = self.metadata_store.list_script_skill_versions(bot_id, clean_name, **scope)
+            removed = self.metadata_store.delete_script_skill(
                 bot_id,
                 clean_name,
                 **scope,
@@ -1961,7 +2034,9 @@ class BotManager:
             with suppress(OSError):
                 os.remove(os.path.join(s_dir, f"{clean_name}.json"))
             if removed and metadata:
-                self._prune_skill_source(bot_id, str(metadata.get("code_sha256") or ""))
+                self._prune_script_skill_source(bot_id, str(metadata.get("code_sha256") or ""))
+                for version in versions:
+                    self._prune_script_skill_source(bot_id, str(version.get("code_sha256") or ""))
             return removed
 
     # -------------------------------------------------------------
@@ -2226,7 +2301,7 @@ class BotManager:
     ) -> None:
         bot = self.get_bot(bot_id)
         if not bot:
-            raise ValueError("BOT 不存在")
+            raise ValueError("智能体不存在")
         scope = self._metadata_scope(bot_id, user_id=user_id, bot=bot)
         self.metadata_store.upsert_file(
             {
@@ -2354,17 +2429,16 @@ class BotManager:
                         os.remove(target)
                     except OSError:
                         return False
-                    self.metadata_store.delete_file(
-                        bot_id,
-                        target_name,
-                        **scope,
-                    )
-                    return True
-                return False
+                elif os.path.lexists(target):
+                    return False
+                # Missing disk content is already deleted; finish the scoped
+                # metadata deletion so it no longer consumes file quota.
+                return self.metadata_store.delete_file(bot_id, target_name, **scope)
             fp = os.path.join(uploads_dir, safe_name)
             if os.path.exists(fp) and os.path.isfile(fp):
                 try:
                     os.remove(fp)
+                    self.metadata_store.delete_file(bot_id, safe_name, **scope)
                     return True
                 except Exception:
                     return False
@@ -2376,6 +2450,7 @@ class BotManager:
                         if os.path.isfile(target):
                             try:
                                 os.remove(target)
+                                self.metadata_store.delete_file(bot_id, fn, **scope)
                                 return True
                             except Exception:
                                 return False
@@ -2435,7 +2510,7 @@ class BotManager:
                     "name": b.get("name", ""),
                     "avatar": b.get("avatar", "🤖"),
                     "description": b.get("description", ""),
-                    "skills_count": b.get("skills_count", 0),
+                    "script_skills_count": b.get("script_skills_count", 0),
                     "runs_count": b.get("stats", {}).get("total_runs", 0) if b.get("stats") else 0,
                     "is_default": b["id"] == "default_assistant"
                 }
@@ -2496,5 +2571,38 @@ class BotManager:
 
 
 
-# 单例实例
-bot_manager = BotManager()
+class _ProcessBotManager:
+    """Process-wide manager opened on first use instead of at import time.
+
+    Importing routes, tools or tests must not create or migrate the default
+    database; storage errors surface at startup or on the first request.
+    Callers that replace the module attribute keep working unchanged.
+    """
+
+    __slots__ = ("_instance", "_lock")
+
+    def __init__(self):
+        object.__setattr__(self, "_instance", None)
+        object.__setattr__(self, "_lock", threading.RLock())
+
+    def _resolve(self) -> BotManager:
+        instance = self._instance
+        if instance is None:
+            with self._lock:
+                instance = self._instance
+                if instance is None:
+                    instance = BotManager()
+                    object.__setattr__(self, "_instance", instance)
+        return instance
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._resolve(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._resolve(), name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(self._resolve(), name)
+
+
+bot_manager = cast(BotManager, _ProcessBotManager())

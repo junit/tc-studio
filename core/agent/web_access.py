@@ -15,39 +15,54 @@ import socket
 import ssl
 import threading
 import time
+from contextvars import ContextVar
 from html.parser import HTMLParser
 
 from core.persistence import SqliteWebRequestLimiter, WebRequestLimitError
 from core.runtime_context import runtime_auth_scope, runtime_capability_cancelled, runtime_is_operator, runtime_user_id
+from core.runtime_context import AuthScope
+from core.network_settings import NetworkConfigurationError, web_origin_approved, web_request_policy
 from .executor_transport import decode_message, encode_message
 from .web_policy import WebAccessError, WebReadPolicy, public_address, validate_web_url
 
 logger = logging.getLogger(__name__)
 MAX_WEB_IPC_BYTES = 700_000
+_web_network_context = ContextVar("web_network_context", default=None)
 
 
 class _ResponseLimitExceeded(RuntimeError):
     """Do not inherit ValueError: http.client wraps chunk ValueErrors."""
 
 
-def _resolve_public_addresses(host: str, port: int) -> list[tuple[int, tuple]]:
+def _resolve_public_addresses(host: str, port: int, *, approved: bool = False) -> list[tuple[int, tuple]]:
     try:
         answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
     except OSError as exc:
         raise WebAccessError("网页域名解析失败") from exc
     if not answers or len(answers) > 32:
         raise WebAccessError("网页 DNS 结果为空或超过上限")
-    approved = []
+    result = []
     for family, _, _, _, sockaddr in answers:
         if family not in {socket.AF_INET, socket.AF_INET6}:
             raise WebAccessError("DNS 地址类型不受支持")
-        address = public_address(sockaddr[0])
+        if approved:
+            from core.extensions.network import NetworkPolicy, NetworkPolicyError
+            try:
+                NetworkPolicy._check_address(sockaddr[0], ("https", host, port), {("https", host, port)})
+                address = ipaddress.ip_address(sockaddr[0])
+                mapped = getattr(address, "ipv4_mapped", None) or address
+                if mapped.is_link_local:
+                    raise ValueError("网页读取不接受链路本地地址")
+            except (ValueError, NetworkPolicyError) as exc:
+                raise WebAccessError("网页实际目标被网络防护拒绝") from exc
+        else:
+            address = public_address(sockaddr[0])
         if (family == socket.AF_INET) != (address.version == 4):
             raise WebAccessError("DNS 地址类型不匹配")
         item = (family, (str(address), port) if family == socket.AF_INET else (str(address), port, 0, 0))
-        if item not in approved:
-            approved.append(item)
-    return approved
+        if item not in result:
+            result.append(item)
+    return result
 
 
 class _BoundedMetadataReader:
@@ -139,15 +154,23 @@ class _PageText(HTMLParser):
             self.length += len(part)
 
 
-def _fetch_page(url: str, policy: WebReadPolicy) -> dict:
+def _fetch_page(url: str, policy: WebReadPolicy, *, guard=None) -> dict:
     normalized, host, target = validate_web_url(url, policy)
-    addresses = _resolve_public_addresses(host, 443)
+    approved = guard() if guard else False
+    addresses = _resolve_public_addresses(host, 443, approved=approved)
     # The parent enforces the whole-operation deadline including DNS, TLS,
     # headers and slow-drip bodies. No automatic retry or redirect is performed.
     connection = _PinnedHTTPSConnection(host, addresses[0], timeout=policy.connect_timeout_seconds,
                                         context=ssl.create_default_context())
     response = None
+    def recheck():
+        if guard:
+            approved = guard()
+            if not approved:
+                for _family, sockaddr in addresses:
+                    public_address(sockaddr[0])
     try:
+        recheck()
         connection.request("GET", target, headers={
             "Host": host, "Accept": "text/html, text/plain", "Accept-Encoding": "identity",
             "User-Agent": "TC-Studio-WebRead/1.0", "Connection": "close",
@@ -178,6 +201,7 @@ def _fetch_page(url: str, policy: WebReadPolicy) -> dict:
                 raise WebAccessError("网页响应超过字节上限")
         body = bytearray()
         while True:
+            recheck()
             chunk = response.read(min(16_384, policy.max_response_bytes + 1 - len(body)))
             if not chunk:
                 break
@@ -222,8 +246,14 @@ def _web_worker(conn, liveness, url, policy_data):
     threading.Thread(target=_watch_parent, args=(liveness,), daemon=True).start()
     try:
         try:
+            policy_data = dict(policy_data)
+            network = policy_data.pop("_network_context", None)
             policy = WebReadPolicy.model_validate(policy_data)
-            result = {"ok": True, "result": _fetch_page(url, policy)}
+            def guard():
+                path, issuer, tenant_id = network
+                validate_web_url(url, web_request_policy(path, AuthScope(issuer, tenant_id)))
+                return web_origin_approved(path, url)
+            result = {"ok": True, "result": _fetch_page(url, policy, guard=guard if network else None)}
         except WebAccessError as exc:
             result = {"ok": False, "error": str(exc)}
         except Exception:
@@ -240,10 +270,16 @@ def _read_in_worker(url: str, policy: WebReadPolicy, deadline: float, *, _worker
     context = multiprocessing.get_context("spawn")
     parent, child = context.Pipe(duplex=False)
     alive_read, alive_write = context.Pipe(duplex=False)
-    process = context.Process(target=_worker, args=(child, alive_read, url, policy.model_dump(mode="json")), daemon=True)
+    policy_data = policy.model_dump(mode="json")
+    network = _web_network_context.get()
+    if network:
+        policy_data["_network_context"] = network
+    process = context.Process(target=_worker, args=(child, alive_read, url, policy_data), daemon=True)
     cancelled = runtime_capability_cancelled.get()
     started = False
+    checked = 0.0
     try:
+        approved_at_start = bool(network and web_origin_approved(network[0], url))
         if cancelled and cancelled():
             raise WebAccessError("网页读取已取消")
         if time.monotonic() >= deadline:
@@ -253,6 +289,12 @@ def _read_in_worker(url: str, policy: WebReadPolicy, deadline: float, *, _worker
         child.close()
         alive_read.close()
         while True:
+            if network and time.monotonic() - checked >= 0.25:
+                path, issuer, tenant_id = network
+                validate_web_url(url, web_request_policy(path, AuthScope(issuer, tenant_id)))
+                if approved_at_start and not web_origin_approved(path, url):
+                    raise WebAccessError("网页私网例外已撤销，网络进程已终止")
+                checked = time.monotonic()
             if cancelled and cancelled():
                 raise WebAccessError("网页读取已取消")
             remaining = deadline - time.monotonic()
@@ -266,7 +308,7 @@ def _read_in_worker(url: str, policy: WebReadPolicy, deadline: float, *, _worker
             if not process.is_alive():
                 raise WebAccessError("网页读取进程异常退出")
     except (OSError, EOFError, ValueError) as exc:
-        if isinstance(exc, WebAccessError):
+        if isinstance(exc, (WebAccessError, NetworkConfigurationError)):
             raise
         raise WebAccessError("网页读取进程通信失败") from exc
     finally:
@@ -310,13 +352,22 @@ def bind_web_reader(context):
         result = None
         outcome = "ERROR"
         try:
-            _, host, _ = validate_web_url(url, snapshot.web_read)
-            deadline = started + snapshot.web_read.total_timeout_seconds
+            policy = web_request_policy(snapshot.database_path, identity)
+            _, host, _ = validate_web_url(url, policy)
+            deadline = started + policy.total_timeout_seconds
             lease = limiter.acquire(issuer=identity.issuer, tenant_id=identity.tenant_id, subject=subject,
-                                    concurrency=snapshot.web_read.max_concurrent_requests,
-                                    per_minute=snapshot.web_read.requests_per_minute,
-                                    lifetime=snapshot.web_read.total_timeout_seconds)
-            result = _read_in_worker(url, snapshot.web_read, deadline)
+                                    concurrency=policy.max_concurrent_requests,
+                                    per_minute=policy.requests_per_minute,
+                                    lifetime=policy.total_timeout_seconds)
+            token = _web_network_context.set((snapshot.database_path, identity.issuer, identity.tenant_id))
+            try:
+                approved_at_start = web_origin_approved(snapshot.database_path, url)
+                result = _read_in_worker(url, policy, deadline)
+                validate_web_url(url, web_request_policy(snapshot.database_path, identity))
+                if approved_at_start and not web_origin_approved(snapshot.database_path, url):
+                    raise WebAccessError("网页私网例外已撤销，请按最新权限重试")
+            finally:
+                _web_network_context.reset(token)
             outcome = "SUCCESS"
             return result
         except WebRequestLimitError as exc:

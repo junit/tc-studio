@@ -43,7 +43,7 @@ BATCH_TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
 SYNC_TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED", "UNKNOWN"})
 
 _initialization_lock = threading.Lock()
-_initialized_paths: set[str] = set()
+_initialized_paths: dict[str, tuple[int, int, int] | None] = {}
 
 
 class PersistenceConfigurationError(ValueError):
@@ -396,7 +396,7 @@ CREATE TABLE IF NOT EXISTS bot_guidelines (
     FOREIGN KEY (bot_id) REFERENCES bots(bot_id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS bot_skills (
+CREATE TABLE IF NOT EXISTS bot_script_skills (
     skill_id TEXT PRIMARY KEY,
     bot_id TEXT NOT NULL,
     issuer TEXT NOT NULL DEFAULT '',
@@ -411,6 +411,23 @@ CREATE TABLE IF NOT EXISTS bot_skills (
     updated_at TEXT NOT NULL,
     UNIQUE (bot_id, issuer, tenant_id, owner_subject, name),
     FOREIGN KEY (bot_id) REFERENCES bots(bot_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS bot_script_skill_versions (
+    bot_id TEXT NOT NULL, issuer TEXT NOT NULL, tenant_id TEXT NOT NULL,
+    owner_subject TEXT NOT NULL, name TEXT NOT NULL, revision INTEGER NOT NULL,
+    definition_json TEXT NOT NULL, code_uri TEXT, code_sha256 TEXT, created_at TEXT NOT NULL,
+    PRIMARY KEY(bot_id,issuer,tenant_id,owner_subject,name,revision),
+    FOREIGN KEY(bot_id) REFERENCES bots(bot_id) ON DELETE CASCADE
+);
+
+-- Highest revision a deleted script name reached. A recreated script continues
+-- above it, so an editor or debugger holding an old revision cannot match.
+CREATE TABLE IF NOT EXISTS bot_script_skill_revision_floors (
+    bot_id TEXT NOT NULL, issuer TEXT NOT NULL, tenant_id TEXT NOT NULL,
+    owner_subject TEXT NOT NULL, name TEXT NOT NULL, revision INTEGER NOT NULL,
+    PRIMARY KEY(bot_id,issuer,tenant_id,owner_subject,name),
+    FOREIGN KEY(bot_id) REFERENCES bots(bot_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS conversation_sessions (
@@ -439,8 +456,8 @@ CREATE TABLE IF NOT EXISTS conversation_messages (
 CREATE INDEX IF NOT EXISTS idx_bot_memories_scope
     ON bot_memories(bot_id, issuer, tenant_id, owner_subject, updated_at);
 
-CREATE INDEX IF NOT EXISTS idx_bot_skills_scope
-    ON bot_skills(bot_id, issuer, tenant_id, owner_subject, updated_at);
+CREATE INDEX IF NOT EXISTS idx_bot_script_skills_scope
+    ON bot_script_skills(bot_id, issuer, tenant_id, owner_subject, updated_at);
 
 CREATE INDEX IF NOT EXISTS idx_conversation_messages_session
     ON conversation_messages(session_id, sequence);
@@ -699,12 +716,11 @@ def _migrate_rag_documents_to_scoped_keys(connection: sqlite3.Connection) -> Non
                 tenant_id=tenant_id,
                 owner_subject=owner_subject,
             )
-            # A legacy database could contain duplicate scope rows after a
-            # manually repaired import. Preserve every row deterministically.
-            if document_key in document_keys.values():
-                document_key = hashlib.sha256(
-                    f"{document_key}\0{row['name']}\0{row['created_at']}".encode("utf-8")
-                ).hexdigest()
+            # Supported legacy tables have a global document_id primary key.
+            # A repaired table may have lost that constraint; its unscoped
+            # chunks cannot be assigned safely by choosing an arbitrary row.
+            if document_id in document_keys:
+                raise ValueError("旧版知识库含重复文档标识，无法确定切片归属，请修复后再迁移")
             document_keys[document_id] = document_key
             connection.execute(
                 """
@@ -1726,7 +1742,7 @@ class SqliteMetadataMigrationStore:
         finally:
             connection.close()
 
-    def upsert_skill(
+    def upsert_script_skill(
         self,
         *,
         bot_id: str,
@@ -1750,7 +1766,7 @@ class SqliteMetadataMigrationStore:
             ).hexdigest()
             connection.execute(
                 """
-                INSERT INTO bot_skills (
+                INSERT INTO bot_script_skills (
                     skill_id, bot_id, issuer, tenant_id, owner_subject,
                     name, version, definition_json, code_uri, code_sha256,
                     created_at, updated_at
@@ -1880,8 +1896,8 @@ class SqliteMetadataMigrationStore:
                 "bot_memories": int(
                     connection.execute("SELECT COUNT(*) FROM bot_memories").fetchone()[0]
                 ),
-                "bot_skills": int(
-                    connection.execute("SELECT COUNT(*) FROM bot_skills").fetchone()[0]
+                "bot_script_skills": int(
+                    connection.execute("SELECT COUNT(*) FROM bot_script_skills").fetchone()[0]
                 ),
                 "bot_files": int(
                     connection.execute("SELECT COUNT(*) FROM bot_files").fetchone()[0]
@@ -2572,7 +2588,7 @@ class SqliteBotMetadataStore:
     # ------------------------------------------------------------------
     # Skill metadata; source code stays in the Blob/file layer.
     # ------------------------------------------------------------------
-    def list_skills(
+    def list_script_skills(
         self,
         bot_id: str,
         *,
@@ -2585,7 +2601,7 @@ class SqliteBotMetadataStore:
             rows = connection.execute(
                 """
                 SELECT *
-                FROM bot_skills
+                FROM bot_script_skills
                 WHERE bot_id = ? AND issuer = ? AND tenant_id = ?
                   AND owner_subject = ?
                 ORDER BY name ASC
@@ -2610,7 +2626,7 @@ class SqliteBotMetadataStore:
         finally:
             connection.close()
 
-    def get_skill(
+    def get_script_skill(
         self,
         bot_id: str,
         name: str,
@@ -2624,7 +2640,7 @@ class SqliteBotMetadataStore:
             row = connection.execute(
                 """
                 SELECT *
-                FROM bot_skills
+                FROM bot_script_skills
                 WHERE bot_id = ? AND issuer = ? AND tenant_id = ?
                   AND owner_subject = ? AND name = ?
                 """,
@@ -2647,17 +2663,18 @@ class SqliteBotMetadataStore:
         finally:
             connection.close()
 
-    def upsert_skill(
+    def upsert_script_skill(
         self,
         *,
         bot_id: str,
         skill: Mapping[str, Any],
         code_uri: str | None,
         code_sha256: str | None,
+        expected_revision: int | None = None,
         issuer: str = "",
         tenant_id: str = "",
         owner_subject: str = "",
-    ) -> None:
+    ) -> int:
         name = str(skill.get("name") or "")
         if not name:
             raise ValueError("skill name cannot be empty")
@@ -2673,9 +2690,40 @@ class SqliteBotMetadataStore:
         ).hexdigest()
         connection = self._open()
         try:
+            connection.execute("BEGIN IMMEDIATE")
+            identity = (str(bot_id), issuer, tenant_id, owner_subject, name)
+            previous = connection.execute(
+                "SELECT * FROM bot_script_skills WHERE bot_id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND name=?",
+                identity,
+            ).fetchone()
+            revision = int(_json_load_object(previous["definition_json"]).get("revision") or 1) if previous else 0
+            if expected_revision is not None and revision != expected_revision:
+                from core.extensions.store import ExtensionConflict
+                raise ExtensionConflict("技能已变更，请重新载入后保存")
+            if previous:
+                next_revision = revision + 1
+            else:
+                floor = connection.execute(
+                    "SELECT revision FROM bot_script_skill_revision_floors WHERE bot_id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND name=?",
+                    identity,
+                ).fetchone()
+                next_revision = (int(floor[0]) if floor else 0) + 1
+            retained = int(connection.execute(
+                "SELECT COUNT(*) FROM bot_script_skill_versions WHERE bot_id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND name=?",
+                identity,
+            ).fetchone()[0])
+            if retained >= 100:
+                raise ValueError("每个脚本技能最多保留 100 个版本，请先归档")
+            if previous:
+                connection.execute(
+                    "INSERT OR IGNORE INTO bot_script_skill_versions(bot_id,issuer,tenant_id,owner_subject,name,revision,"
+                    "definition_json,code_uri,code_sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (*identity, revision, previous["definition_json"], previous["code_uri"], previous["code_sha256"], previous["updated_at"]),
+                )
+            definition = {**dict(skill), "revision": next_revision}
             connection.execute(
                 """
-                INSERT INTO bot_skills (
+                INSERT INTO bot_script_skills (
                     skill_id, bot_id, issuer, tenant_id, owner_subject,
                     name, version, definition_json, code_uri, code_sha256,
                     created_at, updated_at
@@ -2696,18 +2744,75 @@ class SqliteBotMetadataStore:
                     owner_subject,
                     name,
                     str(skill.get("version") or ""),
-                    self._encode(dict(skill)),
+                    self._encode(definition),
                     code_uri,
                     code_sha256,
                     str(skill.get("created_at") or now),
                     now,
                 ),
             )
+            connection.execute(
+                "INSERT INTO bot_script_skill_versions(bot_id,issuer,tenant_id,owner_subject,name,revision,"
+                "definition_json,code_uri,code_sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (*identity, next_revision, self._encode(definition), code_uri, code_sha256, now),
+            )
             connection.commit()
+            return next_revision
         finally:
             connection.close()
 
-    def delete_skill(
+    def list_script_skill_versions(self, bot_id: str, name: str, *, issuer: str = "", tenant_id: str = "", owner_subject: str = "") -> list[dict[str, Any]]:
+        connection = self._open()
+        try:
+            rows = connection.execute(
+                "SELECT * FROM bot_script_skill_versions WHERE bot_id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND name=? ORDER BY revision DESC",
+                (str(bot_id), issuer, tenant_id, owner_subject, name),
+            ).fetchall()
+            if not rows:
+                # Pre-versioning scripts already have a current immutable
+                # source. Expose that baseline without mutating on a GET.
+                row = connection.execute(
+                    "SELECT * FROM bot_script_skills WHERE bot_id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND name=?",
+                    (str(bot_id), issuer, tenant_id, owner_subject, name),
+                ).fetchone()
+                if row is not None:
+                    definition = _json_load_object(row["definition_json"])
+                    return [{**definition, "code_uri": row["code_uri"], "code_sha256": row["code_sha256"],
+                             "revision": int(definition.get("revision") or 1)}]
+            return [{**_json_load_object(row["definition_json"]), "code_uri": row["code_uri"], "code_sha256": row["code_sha256"], "revision": row["revision"]} for row in rows]
+        finally:
+            connection.close()
+
+    def archive_script_skill_version(self, bot_id: str, name: str, revision: int, *,
+                              issuer: str = "", tenant_id: str = "", owner_subject: str = "") -> str | None:
+        connection = self._open()
+        identity = (str(bot_id), issuer, tenant_id, owner_subject, name)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute(
+                "SELECT definition_json FROM bot_script_skills WHERE bot_id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND name=?",
+                identity,
+            ).fetchone()
+            if current is None:
+                raise ValueError("技能不存在")
+            if int(_json_load_object(current[0]).get("revision") or 1) == revision:
+                raise ValueError("不能归档当前技能版本")
+            row = connection.execute(
+                "SELECT code_sha256 FROM bot_script_skill_versions WHERE bot_id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND name=? AND revision=?",
+                (*identity, revision),
+            ).fetchone()
+            if row is None:
+                raise ValueError("技能历史版本不存在")
+            connection.execute(
+                "DELETE FROM bot_script_skill_versions WHERE bot_id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND name=? AND revision=?",
+                (*identity, revision),
+            )
+            connection.commit()
+            return row[0]
+        finally:
+            connection.close()
+
+    def delete_script_skill(
         self,
         bot_id: str,
         name: str,
@@ -2717,13 +2822,35 @@ class SqliteBotMetadataStore:
         owner_subject: str = "",
     ) -> bool:
         connection = self._open()
+        identity = (str(bot_id), issuer, tenant_id, owner_subject, str(name))
         try:
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute(
+                "SELECT definition_json FROM bot_script_skills WHERE bot_id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND name=?",
+                identity,
+            ).fetchone()
+            if current is not None:
+                retained = connection.execute(
+                    "SELECT COALESCE(MAX(revision), 0) FROM bot_script_skill_versions WHERE bot_id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND name=?",
+                    identity,
+                ).fetchone()[0]
+                latest = max(int(_json_load_object(current[0]).get("revision") or 1), int(retained or 0))
+                connection.execute(
+                    "INSERT INTO bot_script_skill_revision_floors(bot_id,issuer,tenant_id,owner_subject,name,revision) "
+                    "VALUES(?,?,?,?,?,?) ON CONFLICT(bot_id,issuer,tenant_id,owner_subject,name) "
+                    "DO UPDATE SET revision=MAX(revision, excluded.revision)",
+                    (*identity, latest),
+                )
             cursor = connection.execute(
                 """
-                DELETE FROM bot_skills
+                DELETE FROM bot_script_skills
                 WHERE bot_id = ? AND issuer = ? AND tenant_id = ?
                   AND owner_subject = ? AND name = ?
                 """,
+                (str(bot_id), issuer, tenant_id, owner_subject, str(name)),
+            )
+            connection.execute(
+                "DELETE FROM bot_script_skill_versions WHERE bot_id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND name=?",
                 (str(bot_id), issuer, tenant_id, owner_subject, str(name)),
             )
             connection.commit()
@@ -5168,18 +5295,34 @@ def _migrate_legacy_idempotency(connection: sqlite3.Connection, target_path: str
     return imported
 
 
+def _database_file_identity(path: str) -> tuple[int, int, int] | None:
+    try:
+        stat = os.stat(path)
+    except FileNotFoundError:
+        return None
+    if stat.st_size < 100:
+        return None
+    return stat.st_dev, stat.st_ino, getattr(stat, "st_birthtime_ns", 0)
+
+
 def initialize_database(path: str | None = None) -> str:
     """Create the schema once and import the old idempotency ledger."""
     target_path = database_path(path)
     with _initialization_lock:
-        if target_path in _initialized_paths:
+        identity = _database_file_identity(target_path)
+        if identity is not None and _initialized_paths.get(target_path) == identity:
             return target_path
         connection = _connection(target_path)
         try:
+            from core.skill_migrations import migrate_script_contracts, migrate_script_storage
+            connection.execute("BEGIN IMMEDIATE")
+            migrate_script_storage(connection)
+            connection.commit()
             connection.executescript(SCHEMA_SQL)
             _ensure_schema_columns(connection)
             _migrate_rag_documents_to_scoped_keys(connection)
             _migrate_embedded_bot_guidelines(connection)
+            migrate_script_contracts(connection)
             connection.execute(
                 """
                 INSERT OR IGNORE INTO schema_migrations(version, applied_at)
@@ -5262,7 +5405,7 @@ def initialize_database(path: str | None = None) -> str:
             raise
         finally:
             connection.close()
-        _initialized_paths.add(target_path)
+        _initialized_paths[target_path] = _database_file_identity(target_path)
     return target_path
 
 

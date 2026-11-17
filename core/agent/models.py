@@ -1,5 +1,5 @@
 """
-智能体数据模型定义：BOT 实体、自增强提示词规则、长期记忆与自编技能
+智能体数据模型定义：智能体实体、自增强提示词规则、长期记忆与自编技能
 """
 
 from datetime import UTC, datetime
@@ -13,7 +13,7 @@ def now_iso() -> str:
 
 
 class LearnedGuideline(BaseModel):
-    """BOT 自主增强或学习到的行为准则"""
+    """智能体自主增强或学习到的行为准则"""
 
     id: str = Field(..., description="准则唯一 ID")
     instruction: str = Field(..., description="增强的具体指令内容")
@@ -22,7 +22,7 @@ class LearnedGuideline(BaseModel):
 
 
 class MemoryItem(BaseModel):
-    """BOT 长期事实记忆条目"""
+    """智能体长期事实记忆条目"""
 
     key: str = Field(..., description="记忆键名或标识")
     content: str = Field(..., description="记忆内容详情")
@@ -30,8 +30,8 @@ class MemoryItem(BaseModel):
     updated_at: str = Field(default_factory=now_iso)
 
 
-class SkillItem(BaseModel):
-    """BOT 自编并持久化的技能"""
+class ScriptSkillItem(BaseModel):
+    """智能体自编并持久化的技能"""
 
     name: str = Field(..., description="技能名称（字母数字下划线）")
     description: str = Field(..., description="技能功能描述")
@@ -39,6 +39,9 @@ class SkillItem(BaseModel):
     input_schema: dict[str, Any] = Field(
         default_factory=dict, description="入参模式说明"
     )
+    schema_format: str = "description-map"
+    revision: int = 1
+    validation_status: str = "not_run"
     created_at: str = Field(default_factory=now_iso)
     integrity_status: str = Field(
         default="unknown",
@@ -51,7 +54,7 @@ class SkillItem(BaseModel):
 
 
 class BotStats(BaseModel):
-    """BOT 运行与消耗统计数据"""
+    """智能体运行与消耗统计数据"""
 
     total_runs: int = Field(default=0, description="累计对话执行次数")
     total_tokens: int = Field(default=0, description="累计消耗 Token 总量")
@@ -62,14 +65,14 @@ class BotStats(BaseModel):
 
 
 class BotConfig(BaseModel):
-    """BOT 实体配置"""
+    """智能体实体配置"""
 
-    id: str = Field(..., description="BOT 唯一标识符")
+    id: str = Field(..., description="智能体唯一标识符")
     owner_id: str | None = Field(default=None, description="资源所有者 OIDC subject")
     issuer: str = Field(default="", description="资源所有者的 OIDC issuer")
     tenant_id: str = Field(default="", description="资源所属租户")
-    visibility: str = Field(default="private", description="Bot 可见性：public 或 private")
-    name: str = Field(..., description="BOT 名称")
+    visibility: str = Field(default="private", description="智能体可见性：public 或 private")
+    name: str = Field(..., description="智能体名称")
     avatar: str = Field(default="🤖", description="头像 Emoji")
     description: str = Field(default="", description="简短功能描述")
     base_prompt: str = Field(
@@ -86,13 +89,13 @@ class BotConfig(BaseModel):
         default=None, description="专属模型配置（如指定特殊模型），为空则沿用全局配置"
     )
     max_steps: int | None = Field(
-        default=None, description="BOT 专属最大执行步数覆盖，未设置则使用模型/全局默认"
+        default=None, description="智能体专属最大执行步数覆盖，未设置则使用模型/全局默认"
     )
     context_budget: int | None = Field(
-        default=None, description="BOT 专属即时工作记忆总字符预算覆盖"
+        default=None, description="智能体专属即时工作记忆总字符预算覆盖"
     )
     max_context_turns: int | None = Field(
-        default=None, description="BOT 专属即时工作记忆最大轮数覆盖"
+        default=None, description="智能体专属即时工作记忆最大轮数覆盖"
     )
     stats: BotStats = Field(
         default_factory=BotStats, description="累计执行与 Token 消耗统计"

@@ -25,12 +25,12 @@ from pydantic import ValidationError
 from core.agent import web_access
 from core.agent.bot_manager import BotManager
 from core.agent.capabilities import (
-    CAPABILITY_CATALOG, POLICY_KEY, CapabilityCatalog, CapabilityConflict, CapabilityContext,
+    POLICY_KEY, CapabilityCatalog, CapabilityContext,
     CapabilityDefinition, CapabilityPolicyError, CapabilitySession, describe_capabilities,
     load_capability_snapshot, update_capability_policy,
 )
 from core.agent.engine import KillablePythonExecutor
-from core.agent.tools import CloudCallTool, RunSkillTool
+from core.agent.tools import CloudCallTool, RunScriptSkillTool
 from core.agent.web_policy import WebAccessError, WebReadPolicy, canonical_domain, public_address, validate_web_url
 from core.auth import CurrentUser
 from core.persistence import SqliteWebRequestLimiter, WebRequestLimitError, open_database
@@ -64,7 +64,8 @@ def enable_web(manager, **policy):
 
 def test_default_off_in_fresh_and_legacy_policies_and_explicit_enable_required(manager):
     assert not load_capability_snapshot(manager).enabled("web_read")
-    manager.settings_store.set(POLICY_KEY, {"schema_version": 1, "disabled_ids": []})
+    from core.skill_migrations import migrate_policy
+    manager.settings_store.set(POLICY_KEY, migrate_policy({"schema_version": 1, "disabled_ids": []}))
     old = load_capability_snapshot(manager)
     assert not old.enabled("web_read")
     updated = update_capability_policy(manager, [], expected_version=old.version, catalog_version=old.catalog_version)
@@ -89,7 +90,7 @@ def test_generic_default_off_registration_and_fingerprint():
 
 
 @pytest.mark.parametrize("data", [
-    {"allowed_domains": "pages.example.test"}, {"allowed_domains": ["*.example.test"]},
+    {"allowed_domains": "pages.example.test"}, {"allowed_domains": ["*bad.example.test"]},
     {"allowed_domains": ["https://example.test/a"]}, {"allowed_domains": ["127.0.0.1"]},
     {"allowed_domains": ["localhost"]}, {"allowed_domains": ["metadata.google.internal"]},
     {"allowed_domains": ["example.test", "EXAMPLE.test."]}, {"allowed_domains": [1]},
@@ -239,7 +240,10 @@ def _controlled_tls_worker(conn, liveness, url, policy_data):
     # Explicitly trusted fixture seam; the production policy has no bypass flag.
     from core.agent import web_access as module
     port = int(os.environ["TC_STUDIO_TEST_TLS_PORT"])
-    module._resolve_public_addresses = lambda host, port_ignored: [(socket.AF_INET, ("127.0.0.1", port))]
+    module._resolve_public_addresses = lambda host, port_ignored, **kwargs: [(socket.AF_INET, ("127.0.0.1", port))]
+    # This fixture already substitutes the production DNS boundary. Keep that
+    # substitution explicit when the live policy rechecks a selected address.
+    module.public_address = lambda value: module.ipaddress.ip_address(value)
     original_context = ssl.create_default_context
     module.ssl.create_default_context = lambda: original_context(cafile=os.environ["TC_STUDIO_TEST_TLS_CERT"])
     # Any accidental second DNS resolution must fail the TLS integration test.
@@ -339,6 +343,30 @@ def test_dns_resolution_is_inside_the_killable_deadline():
     assert {p.pid for p in multiprocessing.active_children()} == before
 
 
+def test_private_origin_revocation_kills_idle_worker_without_waiting_for_dns(manager, monkeypatch):
+    from core.network_settings import PrivateOrigins, save_deployment_network
+    monkeypatch.delenv("TC_STUDIO_WEB_PRIVATE_ORIGINS", raising=False)
+    snapshot = enable_web(manager)
+    save_deployment_network(manager.settings_store,
+        PrivateOrigins(web_private_origins=["https://pages.example.test"]), expected_version=0, updated_by="test")
+    before = {p.pid for p in multiprocessing.active_children()}
+    timer = threading.Timer(0.5, lambda: save_deployment_network(manager.settings_store,
+        PrivateOrigins(), expected_version=1, updated_by="test"))
+    token = web_access._web_network_context.set((snapshot.database_path, "", ""))
+    started = time.monotonic()
+    timer.start()
+    try:
+        with pytest.raises(WebAccessError, match="私网例外已撤销"):
+            web_access._read_in_worker("https://pages.example.test/ok", snapshot.web_read,
+                                      started + 5, _worker=_blocked_dns_worker)
+    finally:
+        timer.cancel()
+        timer.join(2)
+        web_access._web_network_context.reset(token)
+    assert time.monotonic() - started < 2.5
+    assert {p.pid for p in multiprocessing.active_children()} == before
+
+
 def test_worker_exits_when_parent_liveness_pipe_is_lost():
     context = multiprocessing.get_context("spawn")
     parent, child = context.Pipe(duplex=False)
@@ -404,12 +432,12 @@ def test_real_agent_stop_terminates_pending_host_network_call(manager, local_rea
     assert {process.pid for process in multiprocessing.active_children()} == before
 
 
-@pytest.mark.parametrize("kind", ["agent", "delegate", "skill"])
+@pytest.mark.parametrize("kind", ["agent", "delegate", "script_skill"])
 def test_actual_rpc_binding_for_every_context(manager, local_reader, kind):
     enable_web(manager)
     with CapabilitySession(CapabilityContext("default_assistant", manager, TimClient(), kind=kind)) as session:
-        if kind == "skill":
-            runner = RunSkillTool("default_assistant", manager, TimClient(), capability_snapshot=session.snapshot)
+        if kind == "script_skill":
+            runner = RunScriptSkillTool("default_assistant", manager, TimClient(), capability_snapshot=session.snapshot)
             result = runner._run_isolated("result = read_web_page('https://pages.example.test/ok')", {}, CloudCallTool(), session.snapshot)
             assert result["success"] and "你好" in result["result"]["text"]
         else:
@@ -445,13 +473,13 @@ def test_network_snapshot_updates_are_immutable_and_audit_omits_query(manager, l
     with CapabilitySession(CapabilityContext("default_assistant", manager, TimClient())) as session:
         old = session.snapshot
         enable_web(manager, allowed_domains=["new.example.test"])
-        result = session.scope["read_web_page"]("https://pages.example.test/ok?secret=synthetic-sensitive-query")
-        assert result["untrusted"]
+        with pytest.raises(WebAccessError, match="批准"):
+            session.scope["read_web_page"]("https://pages.example.test/ok?secret=synthetic-sensitive-query")
         assert old.web_read.allowed_domains == ("pages.example.test",)
         assert load_capability_snapshot(manager).web_read.allowed_domains == ("new.example.test",)
     audits = manager.audit_store.list_recent()
     event = next(item for item in audits if item["action"] == "agent.web_read")
-    assert event["actor_subject"] == "local" and event["outcome"] == "SUCCESS"
+    assert event["actor_subject"] == "local" and event["outcome"] == "ERROR"
     assert "synthetic-sensitive-query" not in json.dumps(event)
     connection = open_database(manager.database_path)
     try:

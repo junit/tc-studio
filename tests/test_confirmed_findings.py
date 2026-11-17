@@ -207,10 +207,14 @@ def test_file_export_truncates_at_aggregate_size_budget(tmp_path, monkeypatch):
         handle.write(b"1" * 700)
     with open(os.path.join(uploads, "f_2_second.txt"), "wb") as handle:
         handle.write(b"2" * 700)
+    for name in ("first", "second"):
+        manager.register_bot_file(bot.id, file_id=name, original_name=name + ".txt",
+                                  stored_name=f"f_{1 if name == 'first' else 2}_{name}.txt",
+                                  content_type="text/plain", size_bytes=700, sha256=None)
 
     monkeypatch.setattr(agent_api, "MAX_AGENT_EXPORT_BYTES", 1024)
     monkeypatch.setattr(agent_api, "bot_manager", manager)
-    response = agent_api.export_all_bot_files(bot.id)
+    response = agent_api.export_all_bot_files(bot.id, user=app_module.CurrentUser("local", frozenset({"operator"})))
     assert response.status_code == 200
     assert response.media_type == "application/zip"
     import zipfile
@@ -479,10 +483,13 @@ def test_file_export_limits_count_without_rejecting_the_bounded_prefix(tmp_path,
     for index in range(3):
         with open(os.path.join(uploads, f"f_{index}_report-{index}.txt"), "wb") as handle:
             handle.write(f"report-{index}".encode())
+        manager.register_bot_file(bot.id, file_id=f"report-{index}", original_name=f"report-{index}.txt",
+                                  stored_name=f"f_{index}_report-{index}.txt", content_type="text/plain",
+                                  size_bytes=len(f"report-{index}".encode()), sha256=None)
 
     monkeypatch.setattr(agent_api, "MAX_AGENT_FILES_PER_BOT", 2)
     monkeypatch.setattr(agent_api, "bot_manager", manager)
-    response = agent_api.export_all_bot_files(bot.id)
+    response = agent_api.export_all_bot_files(bot.id, user=app_module.CurrentUser("local", frozenset({"operator"})))
 
     async def collect_body():
         return b"".join([chunk async for chunk in response.body_iterator])

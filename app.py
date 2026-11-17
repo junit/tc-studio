@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import os
+from pathlib import Path
 import queue
 import re
 import sqlite3
@@ -16,6 +17,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import openpyxl
+import anyio
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -24,6 +26,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from apis.agent import router as agent_router
+from apis.extensions import router as extensions_router
 from core.auth import (
     AuthenticationMiddleware,
     CurrentUser,
@@ -58,7 +61,6 @@ from core.task_runner import (
     delete_history_item,
     iter_task_results,
     load_history,
-    save_history_item,
     task_result_consistency,
     task_results_path,
     task_runner,
@@ -92,7 +94,44 @@ async def lifespan(_app: FastAPI):
     # Neither check contacts a provider or reads user credentials.
     await run_in_threadpool(check_model_runtime)
     await run_in_threadpool(check_pdf_runtime)
-    yield
+    from core.agent.bot_manager import bot_manager
+    # The manager opens storage lazily; open it here so a failed migration stops startup.
+    await run_in_threadpool(lambda: bot_manager.metadata_store)
+    docker_enabled = (os.getenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() == "true"
+                      or os.getenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "").lower() == "true")
+    gc_enabled = os.getenv("TC_STUDIO_EXTENSION_GC_ENABLED", "true").lower() == "true"
+    observation_enabled = os.getenv("TC_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true").lower() == "true"
+    if docker_enabled or gc_enabled or observation_enabled:
+        from core.extensions.bundles import BundleStore
+        from core.extensions.maintenance import blob_janitor
+        from core.extensions.stdio import container_janitor
+        from core.extensions.store import ExtensionStore
+        from core.extensions.observation import observation_worker
+        from core.extensions.secrets import SecretConfigurationError, SecretVault
+        store = ExtensionStore(bot_manager.metadata_store.path)
+        try:
+            vault = SecretVault(store)
+        except SecretConfigurationError:
+            vault = None
+        async with anyio.create_task_group() as tasks:
+            if observation_enabled:
+                tasks.start_soon(observation_worker, store, vault)
+            if gc_enabled:
+                tasks.start_soon(blob_janitor, store, BundleStore(Path(store.path).parent / "extension-blobs"))
+            if docker_enabled:
+                tasks.start_soon(container_janitor, store)
+                from core.extensions.build_specs import available as builds_available
+                if builds_available():
+                    from core.extensions.build_worker import build_worker
+                    from core.extensions.build_maintenance import build_cache_janitor
+                    tasks.start_soon(build_worker, store)
+                    tasks.start_soon(build_cache_janitor, store)
+            try:
+                yield
+            finally:
+                tasks.cancel_scope.cancel()
+    else:
+        yield
 
 
 app = FastAPI(title="TC Studio (Nova) - Tencent Cloud Multi-Service Architecture Studio", version="2.0.0", lifespan=lifespan)
@@ -108,6 +147,7 @@ app.add_middleware(
 )
 
 app.include_router(agent_router)
+app.include_router(extensions_router)
 
 # Both catalog operations rewrite files consumed by the shared registry. Keep
 # their file-write/reload critical section serialized even though they have
@@ -1599,34 +1639,6 @@ def get_history_list(user: CurrentUser = Depends(current_user)):
             if item.get("owner_id") == user.subject
         ]
     )
-    # 仅在全局历史确实为空且当前用户为管理员时，初始化一次兼容旧版演示记录。
-    # 不能根据普通用户过滤后的空视图初始化，否则不同用户会反复抢占 init_208。
-    if not all_history and user.is_admin:
-        prev_res_path = os.path.join(BASE_DIR, "withdraw_results.json")
-        if os.path.exists(prev_res_path):
-            try:
-                with open(prev_res_path, encoding="utf-8") as f:
-                    data = json.load(f)
-                    init_record = {
-                        "task_id": "init_208",
-                        "issuer": user.issuer,
-                        "tenant_id": user.tenant_id,
-                        "owner_id": None,
-                        "api_id": "c2c_msg_withdraw",
-                        "api_name": "撤回单聊消息 (历史归档)",
-                        "total": len(data),
-                        "success": sum(1 for d in data if d.get("status") == "OK" and d.get("err_code") == 0),
-                        "failed": sum(1 for d in data if not (d.get("status") == "OK" and d.get("err_code") == 0)),
-                        "duration_sec": 53.28,
-                        "status": "COMPLETED",
-                        "created_at": "2026-10-23 15:18:00",
-                        "results": data
-                    }
-                    save_history_item(init_record)
-                    history = [init_record]
-            except (OSError, json.JSONDecodeError):
-                history = load_history()
-
     # 列表仅返回摘要，不带 results 大数据
     summary_list = []
     for h in history:

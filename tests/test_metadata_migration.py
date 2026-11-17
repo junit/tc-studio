@@ -105,7 +105,7 @@ def test_json_metadata_migration_is_additive_and_skips_unattributed_partitions(t
     counts = store.counts()
     assert counts["bots"] == 1
     assert counts["bot_memories"] == 1
-    assert counts["bot_skills"] == 1
+    assert counts["bot_script_skills"] == 1
     assert counts["conversation_messages"] == 1
     assert counts["rag_documents"] == 1
     assert counts["rag_chunks"] == 1

@@ -13,12 +13,12 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from apis import agent as agent_api
 from core.agent.bot_manager import BotManager
-from core.agent.tools import MAX_SKILL_CODE_BYTES, SaveSkillTool
+from core.agent.tools import MAX_SKILL_CODE_BYTES, SaveScriptSkillTool
 
 
 def test_skill_payload_rejects_code_over_64_kibibytes():
     with pytest.raises(ValidationError):
-        agent_api.SaveSkillPayload(
+        agent_api.SaveScriptSkillPayload(
             name="oversized",
             description="too large",
             # Keep the character count below 64 KiB while exceeding the byte
@@ -32,23 +32,23 @@ def test_skill_endpoint_runs_ast_preflight_before_persisting(tmp_path, monkeypat
     bot = manager.create_bot("skill_preflight", "Skill preflight")
     monkeypatch.setattr(agent_api, "bot_manager", manager)
 
-    payload = agent_api.SaveSkillPayload(
+    payload = agent_api.SaveScriptSkillPayload(
         name="unsafe",
         description="must be rejected",
         python_code="import os\ndef execute():\n    return os.system('id')",
     )
     with pytest.raises(HTTPException) as exc_info:
-        agent_api.create_or_save_skill(bot.id, payload)
+        agent_api.create_or_save_script_skill(bot.id, payload)
 
     assert exc_info.value.status_code == 400
     assert "预检" in str(exc_info.value.detail)
-    assert manager.get_skill(bot.id, "unsafe") is None
+    assert manager.get_script_skill(bot.id, "unsafe") is None
 
 
 def test_save_skill_tool_runs_same_preflight(tmp_path):
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("tool_preflight", "Skill tool preflight")
-    tool = SaveSkillTool(bot.id, manager)
+    tool = SaveScriptSkillTool(bot.id, manager)
 
     result = tool.forward(
         "unsafe",
@@ -57,4 +57,4 @@ def test_save_skill_tool_runs_same_preflight(tmp_path):
     )
 
     assert "预检" in result
-    assert manager.get_skill(bot.id, "unsafe") is None
+    assert manager.get_script_skill(bot.id, "unsafe") is None

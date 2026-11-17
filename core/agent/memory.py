@@ -52,10 +52,6 @@ class HierarchicalContext:
 class HierarchicalMemoryManager:
     """四层分级记忆与无限上下文管理器"""
 
-    def __init__(self):
-        # 内存中缓存各 bot 的运行时实体目录，避免重复正则全量扫描
-        self._entity_cache: dict[str, dict[str, set[str]]] = {}
-
     # -------------------------------------------------------------
     # Layer 4: Execution Runtime Memory (沙箱运行时内存与变量空间)
     # -------------------------------------------------------------
@@ -131,7 +127,6 @@ class HierarchicalMemoryManager:
     def extract_entities_from_messages(self, messages: list[dict[str, Any]]) -> dict[str, set[str]]:
         """从消息流中智能捕获关联的群组 ID、账号和常用接口标识"""
         group_ids: set[str] = set()
-        user_ids: set[str] = set()
         apis: set[str] = set()
 
         group_regex = re.compile(r'(?:@TGS#\w+|LIVE_\w+|[A-Za-z][A-Za-z0-9_\-]*:\d+)')
@@ -168,7 +163,7 @@ class HierarchicalMemoryManager:
         return {
             "groups": group_ids,
             "apis": apis,
-            "accounts": user_ids
+            "accounts": set()  # Reserved projection; account inference is not implemented.
         }
 
     # -------------------------------------------------------------
@@ -232,8 +227,7 @@ class HierarchicalMemoryManager:
         return None
 
     def clear_session_memory(self, bot_id: str, bot_dir: str, manager: Any | None = None):
-        """清空该智能体的滚动摘要和内存实体缓存"""
-        self._entity_cache.pop(bot_id, None)
+        """清空该智能体的持久化滚动摘要"""
         store = self._metadata_store(bot_dir, manager)
         store.clear_summary(
             bot_id,
@@ -254,7 +248,7 @@ class HierarchicalMemoryManager:
         manager: Any | None = None,
     ) -> str:
         """
-        对滑出即时工作记忆窗口的长周期旧消息进行增量摘要压缩，保持宏观主线不丢失
+        历史窗口推进时重建有界摘要；末条消息未变时复用已保存结果
         """
         if not older_history:
             existing = self.get_session_summary(
@@ -274,19 +268,10 @@ class HierarchicalMemoryManager:
         )
         last_compacted_id = existing_data.get("last_compacted_msg_id")
 
-        # 找出尚未被压缩的新旧消息切片
-        start_idx = 0
-        if last_compacted_id:
-            for idx, m in enumerate(older_history):
-                if m.get("id") == last_compacted_id:
-                    start_idx = idx + 1
-                    break
-
-        new_slice = older_history[start_idx:]
-        if not new_slice and existing_data.get("summary"):
+        if last_compacted_id and older_history[-1].get("id") == last_compacted_id and existing_data.get("summary"):
             return existing_data["summary"]
 
-        # 增量提炼：提取诉求、操作要点与业务实体
+        # 从当前历史窗口提取诉求、操作要点与业务实体。
         entities = self.extract_entities_from_messages(older_history)
         user_intents: list[str] = []
         assistant_conclusions: list[str] = []
@@ -377,6 +362,14 @@ class HierarchicalMemoryManager:
 
             if t_names:
                 notes.append(f"调用工具: {', '.join(t_names[:3])}")
+        interactions = metadata.get("interactions", []) or []
+        if interactions:
+            from .questions import summarize_interaction
+
+            summaries = [summarize_interaction(item) for item in interactions if isinstance(item, dict)]
+            summary = "；".join(item for item in summaries if item)
+            if summary:
+                notes.append(f"向用户提问: {summary[:500]}")
 
         if notes:
             return f"{trimmed_content}\n  *(本轮注记: {' | '.join(notes)})*"
@@ -435,11 +428,18 @@ class HierarchicalMemoryManager:
         uploads_dir: str,
         context_budget: int | None = None,
         max_context_turns: int | None = None,
+        capability_snapshot=None,
+        exclude_current_user: bool = True,
     ) -> HierarchicalContext:
         """
         完整组装四层分级记忆与无限上下文提示词 (Prompt Assembly Pipeline)
         支持动态用户/模型上下文预算 (Context Budgeting)
         """
+        from .capabilities import load_capability_snapshot
+
+        snapshot = capability_snapshot or load_capability_snapshot(manager)
+        snapshot.validate_scope(manager)
+        enabled = snapshot.enabled
         bot_dir = manager._runtime_dir(bot_id)
         prompt_sections: list[str] = []
 
@@ -471,7 +471,7 @@ class HierarchicalMemoryManager:
             )
 
         # 3.2 长期事实记忆 (Memories)
-        if "## 🧠 智能体长期事实记忆" not in system_prompt:
+        if enabled("memory") and "## 🧠 智能体长期事实记忆" not in system_prompt:
             memories = manager.list_memories(bot.id)
             if memories:
                 max_injected = 20
@@ -484,7 +484,7 @@ class HierarchicalMemoryManager:
                 )
 
         # 3.3 自增强行为准则 (Guidelines)
-        if "## 🛡️ 智能体自我强化的行为准则" not in system_prompt and bot.learned_guidelines:
+        if enabled("prompt") and "## 🛡️ 智能体自我强化的行为准则" not in system_prompt and bot.learned_guidelines:
             guidelines_text = "\n".join([
                 f"- **[准则 {idx+1}]**: {g.instruction}" + (f" （背景: {g.reason}）" if g.reason else "")
                 for idx, g in enumerate(bot.learned_guidelines)
@@ -494,22 +494,22 @@ class HierarchicalMemoryManager:
                 f"这些是你与用户在过去的业务实践中沉淀的专属规则，你必须严格优先遵守：\n{guidelines_text}\n"
             )
 
-        # 3.4 专属技能库 (Skills)
-        if "## ⚡ 智能体已沉淀的专属技能库" not in system_prompt:
-            skills = manager.list_skills(bot.id)
+        # 3.4 脚本技能库 (Skills)
+        if enabled("script_skills") and "## ⚡ 智能体已沉淀的脚本技能库" not in system_prompt:
+            skills = manager.list_script_skills(bot.id)
             if skills:
                 skills_text = "\n".join([
                     f"- `{s.name}`: {s.description} (入参: {json.dumps(s.input_schema, ensure_ascii=False)})"
                     for s in skills
                 ])
                 prompt_sections.append(
-                    f"## ⚡ 智能体已沉淀的专属技能库 (Layer 3: Available Skills)\n"
-                    f"你可以直接通过 `run_skill(name, kwargs)` 运行这些技能，也可以在解决新场景后使用 `save_skill` 沉淀新技能：\n{skills_text}\n"
+                    f"## ⚡ 智能体已沉淀的脚本技能库 (Layer 3: Available Script Skills)\n"
+                    f"你可以直接通过 `run_script_skill(name, kwargs)` 运行这些技能，也可以在解决新场景后使用 `save_script_skill` 沉淀新技能：\n{skills_text}\n"
                 )
 
-        # 3.5 企业知识库 RAG 实时召回。公共 BOT 对话不允许把企业私有
-        # 文档自动注入给不可信用户；私有 BOT 继续沿用原有召回链路。
-        if getattr(bot, "visibility", "private") != "public":
+        # 3.5 企业知识库 RAG 实时召回。公共智能体对话不允许把企业私有
+        # 文档自动注入给不可信用户；私有智能体继续沿用原有召回链路。
+        if enabled("knowledge") and getattr(bot, "visibility", "private") != "public":
             try:
                 from .rag_manager import rag_manager
                 matched_chunks = rag_manager.search(bot_id, user_message, top_k=3, min_score=0.15)
@@ -553,8 +553,13 @@ class HierarchicalMemoryManager:
         # Layer 1: 即时高保真工作记忆 (Working Memory)
         # ---------------------------------------------------------
         recent_slice = all_history[-working_limit:] if len(all_history) > working_limit else all_history
-        # 排除最新一条（即当前这条 user_message 自身）
-        dialogue_slice = recent_slice[:-1] if (dialogue_slice := recent_slice) and len(recent_slice) > 1 else []
+        # Execution has already appended its current user input; read-only
+        # previews have not and must retain the latest assistant reply.
+        dialogue_slice = (
+            recent_slice[:-1]
+            if exclude_current_user and recent_slice and recent_slice[-1].get("role") == "user"
+            else recent_slice
+        )
         working_turns = self.build_working_memory(dialogue_slice, char_budget=effective_char_budget)
 
         if working_turns:
@@ -588,7 +593,7 @@ class HierarchicalMemoryManager:
                 f"{chr(10).join(att_lines)}\n\n"
                 f"【附件处理操作提示】:\n"
                 f"1. 你可以使用 `read_file(file_path)` 工具读取附件名对应的已上传文件；\n"
-                f"2. 文件解析与访问由服务端限制在当前 BOT 的上传目录内，禁止使用绝对路径或自行打开宿主机文件；\n"
+                f"2. 文件解析与访问由服务端限制在当前智能体的上传目录内，禁止使用绝对路径或自行打开宿主机文件；\n"
                 f"3. 若涉及腾讯云 IM 业务（如导入账号名单、批量群禁言、白名单对账等），可结合 `tim_call` 进行自动化批量执行并汇报结果。"
             )
         else:

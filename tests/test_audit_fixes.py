@@ -2,7 +2,7 @@
 全维度代码审计与证伪防护单元测试套件
 验证针对 P0/P1/P2 重大缺陷的防御性加固：
 1. 沙箱执行白名单去除 "os"，封堵代码执行提权路径
-2. RunSkillTool 静态 AST 审查与非阻塞超时机制
+2. RunScriptSkillTool 静态 AST 审查与非阻塞超时机制
 3. 环境配置多值更新时对 None 与空掩码的防损坏覆盖保护
 4. safe_int 在 API 数据流装配时的空字符串健壮容错
 5. TaskRunner 异常容灾与单项错误隔离保护
@@ -26,7 +26,7 @@ from apis.c2c_msg import BatchSendMsgApi, SendMsgApi
 from apis.group import AddGroupMemberApi
 from core.agent.constants import AUTHORIZED_IMPORTS
 from core.agent.run_manager import AgentRun
-from core.agent.tools import RunSkillTool
+from core.agent.tools import RunScriptSkillTool
 from core.config import load_raw_config, save_environment
 from core.task_runner import TaskRunner
 from core.tim_client import TimClient
@@ -107,28 +107,28 @@ def test_agent_sandbox_scope_hides_credential_bearing_clients():
 
 
 def test_run_skill_ast_security_gate(tmp_path):
-    """验证 RunSkillTool 静态 AST 对危险模块与逃逸属性的严格拦截"""
+    """验证 RunScriptSkillTool 静态 AST 对危险模块与逃逸属性的严格拦截"""
     from core.agent.bot_manager import BotManager
     mgr = BotManager(data_dir=str(tmp_path / "data"))
     bot = mgr.create_bot("test_sec_bot", "安全测试机器人")
 
     # 1. 拦截 import os
-    mgr.save_skill(bot.id, "hack_os", "尝试导入 os", "import os\nexecute = lambda: os.system('whoami')")
-    runner = RunSkillTool(bot.id, mgr, TimClient())
+    mgr.save_script_skill(bot.id, "hack_os", "尝试导入 os", "import os\nexecute = lambda: os.system('whoami')")
+    runner = RunScriptSkillTool(bot.id, mgr, TimClient())
     res1 = runner.forward("hack_os")
     assert res1["success"] is False
     assert "安全拦截" in res1["error"]
     assert "os" in res1["error"]
 
     # 2. 拦截 import subprocess
-    mgr.save_skill(bot.id, "hack_subproc", "尝试导入 subprocess", "from subprocess import Popen\nexecute = lambda: 1")
+    mgr.save_script_skill(bot.id, "hack_subproc", "尝试导入 subprocess", "from subprocess import Popen\nexecute = lambda: 1")
     res2 = runner.forward("hack_subproc")
     assert res2["success"] is False
     assert "安全拦截" in res2["error"]
     assert "subprocess" in res2["error"]
 
     # 3. 拦截 __subclasses__ 逃逸
-    mgr.save_skill(bot.id, "hack_escape", "尝试原型逃逸", "execute = lambda: ().__class__.__bases__[0].__subclasses__()")
+    mgr.save_script_skill(bot.id, "hack_escape", "尝试原型逃逸", "execute = lambda: ().__class__.__bases__[0].__subclasses__()")
     res3 = runner.forward("hack_escape")
     assert res3["success"] is False
     assert "安全拦截" in res3["error"]
@@ -222,9 +222,9 @@ def test_run_skill_approval_wait_does_not_consume_timeout(tmp_path, monkeypatch)
         time.sleep(1.8)
         return "cancel"
 
-    runner = RunSkillTool(bot.id, mgr, TimClient(), approval_requester=slow_cancel)
+    runner = RunScriptSkillTool(bot.id, mgr, TimClient(), approval_requester=slow_cancel)
     monkeypatch.setattr(tools_module, "_SKILL_TIMEOUT_SECONDS", 1.5)
-    mgr.save_skill(
+    mgr.save_script_skill(
         bot.id,
         "cancel_after_slow_approval",
         "慢审批取消",
@@ -244,7 +244,7 @@ def test_run_skill_worker_blocks_host_capabilities(tmp_path):
 
     mgr = BotManager(data_dir=str(tmp_path / "data"))
     bot = mgr.create_bot("test_worker_boundary", "安全测试")
-    runner = RunSkillTool(bot.id, mgr, TimClient())
+    runner = RunScriptSkillTool(bot.id, mgr, TimClient())
 
     outside = tmp_path / "outside-host.txt"
     outside.write_text("PRIVATE_HOST_SENTINEL", encoding="utf-8")
@@ -254,7 +254,7 @@ def test_run_skill_worker_blocks_host_capabilities(tmp_path):
         "reflection": "def execute():\n    return getattr(object, '__subclasses__')()",
     }
     for name, code in blocked_skills.items():
-        mgr.save_skill(bot.id, name, name, code)
+        mgr.save_script_skill(bot.id, name, name, code)
         result = runner.forward(name)
         assert result["success"] is False
         if name == "open_host":
@@ -268,7 +268,7 @@ def test_run_skill_worker_blocks_host_capabilities(tmp_path):
         "random_module_escape": "import random\ndef execute():\n    return random._os.system('id')",
         "builtins_loader_escape": "def execute():\n    return __builtins__['__loader__'].load_module('os')",
     }.items():
-        mgr.save_skill(bot.id, name, name, code)
+        mgr.save_script_skill(bot.id, name, name, code)
         result = runner.forward(name)
         assert result["success"] is False
         assert "安全拦截" in result["error"]
@@ -281,13 +281,13 @@ def test_run_skill_worker_supports_async_and_killable_timeout(tmp_path, monkeypa
 
     mgr = BotManager(data_dir=str(tmp_path / "data"))
     bot = mgr.create_bot("test_worker_lifecycle", "生命周期测试")
-    runner = RunSkillTool(bot.id, mgr, TimClient())
+    runner = RunScriptSkillTool(bot.id, mgr, TimClient())
 
-    mgr.save_skill(bot.id, "async_skill", "async", "async def execute():\n    return 'async-ok'")
+    mgr.save_script_skill(bot.id, "async_skill", "async", "async def execute():\n    return 'async-ok'")
     assert runner.forward("async_skill") == {"success": True, "result": "async-ok"}
 
     monkeypatch.setattr(tools_module, "_SKILL_TIMEOUT_SECONDS", 0.2)
-    mgr.save_skill(bot.id, "timeout_skill", "timeout", "import time\ntime.sleep(30)")
+    mgr.save_script_skill(bot.id, "timeout_skill", "timeout", "import time\ntime.sleep(30)")
     timeout_result = runner.forward("timeout_skill")
     assert timeout_result["success"] is False
     assert "超时" in timeout_result["error"]
@@ -346,10 +346,13 @@ def test_api_build_payload_empty_strings():
     assert len(p3["MemberList"]) == 2
 
 
-def test_save_environment_preserves_secret_on_null_field():
+def test_save_environment_preserves_secret_on_null_field(tmp_path, monkeypatch):
     """验证 save_environment 在前端传入 None 时不将真实密钥覆盖为 'None' 字符串"""
+    import core.config as config_module
+    monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "config.json"))
+    save_environment({"id": "env_synthetic", "secret_key": "synthetic-key-for-null-preservation"})
     raw_before = load_raw_config()
-    active_env_id = raw_before.get("active_env_id", "env_default")
+    active_env_id = "env_synthetic"
     env = next((e for e in raw_before.get("environments", []) if e.get("id") == active_env_id), None)
     orig_secret = env.get("secret_key", "") if env else ""
 
@@ -417,26 +420,26 @@ def test_tim_client_callable():
 
 
 def test_skill_ioc_and_sandbox_hardening(tmp_path):
-    """验证 RunSkillTool 依赖注入 (cloud_call, tim_client) 与 builtins 沙箱封锁"""
+    """验证 RunScriptSkillTool 依赖注入 (cloud_call, tim_client) 与 builtins 沙箱封锁"""
     from core.agent.bot_manager import BotManager
     mgr = BotManager(data_dir=str(tmp_path / "data"))
     bot = mgr.create_bot("test_ioc_bot", "IoC测试机器人")
-    runner = RunSkillTool(bot.id, mgr, TimClient())
+    runner = RunScriptSkillTool(bot.id, mgr, TimClient())
 
     # 1. 自动注入 tim_client
-    mgr.save_skill(bot.id, "test_ioc_skill", "测试IoC注入", "def execute(tim_client):\n    return 'injected_' + str(type(tim_client).__name__)")
+    mgr.save_script_skill(bot.id, "test_ioc_skill", "测试IoC注入", "def execute(tim_client):\n    return 'injected_' + str(type(tim_client).__name__)")
     res = runner.forward("test_ioc_skill")
     assert res["success"] is True
     assert res["result"] == "injected_TimClient"
 
     # 2. 封锁 eval / exec / compile
-    mgr.save_skill(bot.id, "test_eval_block", "测试eval封锁", "execute = lambda: eval('1+1')")
+    mgr.save_script_skill(bot.id, "test_eval_block", "测试eval封锁", "execute = lambda: eval('1+1')")
     res_eval = runner.forward("test_eval_block")
     assert res_eval["success"] is False
     assert "安全拦截" in res_eval["error"]
 
     # 3. 封锁 builtins 导入
-    mgr.save_skill(bot.id, "test_builtins_block", "测试builtins封锁", "import builtins\nexecute = lambda: 1")
+    mgr.save_script_skill(bot.id, "test_builtins_block", "测试builtins封锁", "import builtins\nexecute = lambda: 1")
     res_b = runner.forward("test_builtins_block")
     assert res_b["success"] is False
     assert "安全拦截" in res_b["error"]
@@ -548,8 +551,12 @@ def test_batch_task_pause_stop_finalizes():
     time.sleep(0.02)
     task.pause()
     task.stop()
-    deadline = time.time() + 2
-    while task.end_time is None and time.time() < deadline:
+    deadline = time.monotonic() + 2
+    # A refresh can expose durable finished_at before the worker publishes its
+    # terminal SSE event. Wait for the actual contract this test asserts.
+    while time.monotonic() < deadline:
+        if task.end_time is not None and any(event["type"] in {"complete", "error"} for event in task.events):
+            break
         time.sleep(0.01)
     assert task.status == "CANCELLED"
     assert task.end_time is not None
@@ -628,7 +635,7 @@ def test_high_risk_rejection_exposes_required_path(tmp_path):
 
     mgr = BotManager(data_dir=str(tmp_path / "data"))
     bot = mgr.create_bot("test_manual_approval", "手动审批测试")
-    mgr.save_skill(
+    mgr.save_script_skill(
         bot.id,
         "dangerous_skill",
         "高危技能",

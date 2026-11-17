@@ -22,12 +22,12 @@ from core.agent.tools import (
     DeleteMemoryTool,
     EnhancePromptTool,
     ListAgentsTool,
-    ListSkillsTool,
+    ListScriptSkillsTool,
     ReadFileTool,
     RecallMemoryTool,
-    RunSkillTool,
+    RunScriptSkillTool,
     SaveMemoryTool,
-    SaveSkillTool,
+    SaveScriptSkillTool,
     SearchKnowledgeTool,
     _validate_skill_ast,
     build_sandbox_scope,
@@ -66,7 +66,7 @@ def test_tool_instances_do_not_expose_credential_dependencies():
     assert not hasattr(tool, "approval_requester")
     assert not hasattr(tool, "bot_manager")
 
-    skill_tool = RunSkillTool("bot", object(), tim, cloud_client=cloud)
+    skill_tool = RunScriptSkillTool("bot", object(), tim, cloud_client=cloud)
     assert not hasattr(skill_tool, "cloud_client")
     assert not hasattr(skill_tool, "tim_client")
 
@@ -381,19 +381,19 @@ def test_all_stateful_tools_hide_manager_engine_and_recursion_state():
         "save_memory": SaveMemoryTool("bot", manager),
         "recall_memory": RecallMemoryTool("bot", manager),
         "delete_memory": DeleteMemoryTool("bot", manager),
-        "save_skill": SaveSkillTool("bot", manager),
-        "list_skills": ListSkillsTool("bot", manager),
+        "save_script_skill": SaveScriptSkillTool("bot", manager),
+        "list_script_skills": ListScriptSkillsTool("bot", manager),
         "create_bot": CreateBotTool(manager),
         "list_agents": ListAgentsTool(manager),
         "call_agent": CallAgentTool("bot", manager, engine=engine, call_chain=["bot", "child"]),
         "read_file": ReadFileTool("bot", manager),
         "search_knowledge": SearchKnowledgeTool("bot", rag_mgr=SimpleNamespace()),
-        "run_skill": RunSkillTool("bot", manager, TimClient(), cloud_client=engine.cloud_client),
+        "run_script_skill": RunScriptSkillTool("bot", manager, TimClient(), cloud_client=engine.cloud_client),
     }
 
     for tool in tools.values():
         assert not hasattr(tool, "bot_manager")
-    for name in ("enhance_self_prompt", "save_memory", "recall_memory", "delete_memory", "save_skill", "list_skills", "call_agent", "read_file", "search_knowledge", "run_skill"):
+    for name in ("enhance_self_prompt", "save_memory", "recall_memory", "delete_memory", "save_script_skill", "list_script_skills", "call_agent", "read_file", "search_knowledge", "run_script_skill"):
         assert not hasattr(tools[name], "bot_id")
     assert not hasattr(tools["call_agent"], "engine")
     assert not hasattr(tools["call_agent"], "call_chain")

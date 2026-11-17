@@ -6,7 +6,8 @@ import ipaddress
 import re
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
+from core.network_rules import WebsiteRules, canonical_hostname
 
 
 class WebAccessError(ValueError):
@@ -17,7 +18,9 @@ def canonical_domain(value: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip() or len(value) > 253:
         raise ValueError("域名必须是不含协议、路径和空白的完整主机名")
     try:
-        host = value.rstrip(".").encode("idna").decode("ascii").lower()
+        if any(char in value for char in "/:@?#[]\\%*"):
+            raise ValueError("域名不能包含协议、路径或通配符")
+        host = canonical_hostname(value)
     except UnicodeError as exc:
         raise ValueError("域名编码无效") from exc
     if len(host) > 253 or "." not in host or any(
@@ -36,10 +39,9 @@ def canonical_domain(value: str) -> str:
     return host
 
 
-class WebReadPolicy(BaseModel):
+class WebReadPolicy(WebsiteRules):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    allowed_domains: tuple[str, ...] = ()
     allowed_ports: tuple[int, ...] = (443,)
     connect_timeout_seconds: int = Field(default=3, ge=1, le=10)
     total_timeout_seconds: int = Field(default=10, ge=2, le=30)
@@ -47,16 +49,6 @@ class WebReadPolicy(BaseModel):
     max_text_chars: int = Field(default=40_000, ge=100, le=100_000)
     max_concurrent_requests: int = Field(default=2, ge=1, le=8)
     requests_per_minute: int = Field(default=20, ge=1, le=120)
-
-    @field_validator("allowed_domains", mode="before")
-    @classmethod
-    def domains(cls, value):
-        if not isinstance(value, (list, tuple)) or len(value) > 64:
-            raise ValueError("最多允许 64 个精确域名")
-        result = tuple(canonical_domain(item) for item in value)
-        if len(set(result)) != len(result):
-            raise ValueError("允许域名不能重复")
-        return result
 
     @field_validator("allowed_ports", mode="before")
     @classmethod
@@ -67,6 +59,8 @@ class WebReadPolicy(BaseModel):
 
     @model_validator(mode="after")
     def deadlines(self):
+        for pattern in (*self.allowed_domains, *self.denied_domains):
+            canonical_domain(pattern[2:] if pattern.startswith("*.") else pattern)
         if self.connect_timeout_seconds > self.total_timeout_seconds:
             raise ValueError("连接超时不能大于整体超时")
         return self
@@ -84,7 +78,7 @@ def validate_web_url(url: str, policy: WebReadPolicy) -> tuple[str, str, str]:
         if parsed.fragment or (parsed.port if parsed.port is not None else 443) not in policy.allowed_ports:
             raise ValueError
         host = canonical_domain(parsed.hostname)
-        if host not in policy.allowed_domains:
+        if not policy.allows(host):
             raise WebAccessError("目标域名未获管理员批准")
         # Reconstruct the authority once; the HTTP transport receives the host
         # and origin-form target separately and never parses a second URL.

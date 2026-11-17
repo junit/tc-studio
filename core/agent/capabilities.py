@@ -21,9 +21,10 @@ from .sandbox_policy import AGENT_IMPORTS, SKILL_IMPORTS
 from .executor_transport import encode_message
 from .web_policy import WebReadPolicy
 from pydantic import ValidationError
+from core.network_rules import CAPABILITY_POLICY_KEY, WebsiteRules
 
-POLICY_KEY = "agent.capabilities.v1"
-CONTEXTS = frozenset({"agent", "delegate", "skill"})
+POLICY_KEY = CAPABILITY_POLICY_KEY
+CONTEXTS = frozenset({"agent", "delegate", "script_skill", "skill_package_script"})
 RESERVED_NAMES = frozenset((set(vars(builtins)) - {"open"}) | {
     "__builtins__", "final_answer", "cloud_client", "tim_client", "get_usersig",
     "args", "kwargs", "result", "print", "eval", "exec", "__import__",
@@ -121,6 +122,7 @@ class CapabilitySnapshot:
     database_path: str
     enabled_ids: frozenset[str] = frozenset()
     web_read: WebReadPolicy = field(default_factory=WebReadPolicy)
+    extension_network: WebsiteRules = field(default_factory=lambda: WebsiteRules(mode="all_public"))
 
     def enabled(self, key: str, context: str = "agent") -> bool:
         definition = next((item for item in self.definitions if item.id == key), None)
@@ -155,37 +157,48 @@ def _validated_disabled(value, catalog: CapabilityCatalog) -> frozenset[str]:
     return frozenset(value)
 
 
+CAPABILITY_POLICY_SCHEMA_VERSION = 4
+
+
+def parse_capability_policy(value, catalog=None):
+    """Use one persisted-policy contract at startup and network revalidation."""
+    catalog = catalog or CAPABILITY_CATALOG
+    disabled = frozenset()
+    enabled = frozenset()
+    web_read = WebReadPolicy()
+    extension_network = WebsiteRules(mode="all_public")
+    if value is not None:
+        if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
+                or value.get("schema_version") != CAPABILITY_POLICY_SCHEMA_VERSION):
+            raise CapabilityPolicyError("持久化能力策略格式无效，已拒绝启动任务")
+        fields = {"schema_version", "disabled_ids", "enabled_ids", "web_read", "extension_network"}
+        if set(value) != fields:
+            raise CapabilityPolicyError("持久化能力策略字段无效，已拒绝启动任务")
+        disabled = _validated_disabled(value.get("disabled_ids"), catalog)
+        enabled = _validated_disabled(value.get("enabled_ids"), catalog)
+        try:
+            web_read = WebReadPolicy.model_validate(value.get("web_read"))
+            extension_network = WebsiteRules.model_validate(value["extension_network"])
+        except ValidationError as exc:
+            raise CapabilityPolicyError("持久化网页策略无效，已拒绝启动任务") from exc
+        if disabled & enabled or ("web_read" in enabled and not web_read.configured()):
+            raise CapabilityPolicyError("持久化能力授权冲突或缺少批准域名，已拒绝启动任务")
+    return disabled, enabled, web_read, extension_network
+
+
 def load_capability_snapshot(manager, catalog=None) -> CapabilitySnapshot:
     catalog = catalog or CAPABILITY_CATALOG
     active = runtime_auth_scope.get()
     row = manager.settings_store.get(POLICY_KEY, issuer=active.issuer, tenant_id=active.tenant_id)
-    disabled = frozenset()
-    enabled = frozenset()
-    web_read = WebReadPolicy()
-    if row:
-        value = row["value"]
-        if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
-                or value.get("schema_version") not in {1, 2}):
-            raise CapabilityPolicyError("持久化能力策略格式无效，已拒绝启动任务")
-        disabled = _validated_disabled(value.get("disabled_ids"), catalog)
-        if value["schema_version"] == 2:
-            if set(value) != {"schema_version", "disabled_ids", "enabled_ids", "web_read"}:
-                raise CapabilityPolicyError("持久化能力策略字段无效，已拒绝启动任务")
-            enabled = _validated_disabled(value.get("enabled_ids"), catalog)
-            try:
-                web_read = WebReadPolicy.model_validate(value.get("web_read"))
-            except ValidationError as exc:
-                raise CapabilityPolicyError("持久化网页策略无效，已拒绝启动任务") from exc
-            if disabled & enabled or ("web_read" in enabled and not web_read.allowed_domains):
-                raise CapabilityPolicyError("持久化能力授权冲突或缺少批准域名，已拒绝启动任务")
+    disabled, enabled, web_read, extension_network = parse_capability_policy(row["value"] if row else None, catalog)
     return CapabilitySnapshot(
         catalog.definitions(), disabled, row["version"] if row else 0, catalog.version,
-        active.issuer, active.tenant_id, str(manager.database_path), enabled, web_read,
+        active.issuer, active.tenant_id, str(manager.database_path), enabled, web_read, extension_network,
     )
 
 
 def update_capability_policy(manager, disabled_ids, *, expected_version: int, catalog_version: str,
-                             enabled_ids=None, web_read=None, catalog=None):
+                             enabled_ids=None, web_read=None, extension_network=None, catalog=None):
     catalog = catalog or CAPABILITY_CATALOG
     if catalog_version != catalog.version:
         raise CapabilityConflict("能力目录已变化，请刷新后重试")
@@ -196,17 +209,19 @@ def update_capability_policy(manager, disabled_ids, *, expected_version: int, ca
     enabled = current.enabled_ids - disabled if enabled_ids is None else _validated_disabled(enabled_ids, catalog)
     try:
         policy = current.web_read if web_read is None else WebReadPolicy.model_validate(web_read)
+        extension_policy = current.extension_network if extension_network is None else WebsiteRules.model_validate(extension_network)
     except ValidationError as exc:
         raise CapabilityPolicyError("网页策略字段、类型或范围无效") from exc
     if enabled & disabled:
         raise CapabilityPolicyError("同一能力不能同时启用和禁用")
-    if "web_read" in enabled and not policy.allowed_domains:
-        raise CapabilityPolicyError("启用网页读取前必须批准至少一个完整域名")
+    if "web_read" in enabled and not policy.configured():
+        raise CapabilityPolicyError("启用网页读取前请选择指定网站或所有公网 HTTPS，并填写所需域名")
     active = runtime_auth_scope.get()
     try:
         manager.settings_store.set(
-            POLICY_KEY, {"schema_version": 2, "disabled_ids": sorted(disabled),
-                         "enabled_ids": sorted(enabled), "web_read": policy.model_dump(mode="json")},
+            POLICY_KEY, {"schema_version": CAPABILITY_POLICY_SCHEMA_VERSION, "disabled_ids": sorted(disabled),
+                         "enabled_ids": sorted(enabled), "web_read": policy.model_dump(mode="json"),
+                         "extension_network": extension_policy.model_dump(mode="json")},
             issuer=active.issuer, tenant_id=active.tenant_id,
             updated_by=runtime_user_id.get(), expected_version=expected_version,
         )
@@ -223,7 +238,8 @@ def describe_capabilities(snapshot: CapabilitySnapshot) -> dict:
         "disabled_ids": sorted(snapshot.disabled_ids),
         "enabled_ids": sorted(snapshot.enabled_ids),
         "web_read": snapshot.web_read.model_dump(mode="json"),
-        "imports": {"agent": list(AGENT_IMPORTS), "skill": sorted(SKILL_IMPORTS)},
+        "extension_network": snapshot.extension_network.model_dump(mode="json"),
+        "imports": {"agent": list(AGENT_IMPORTS), "script_skill": sorted(SKILL_IMPORTS), "skill_package_script": sorted(SKILL_IMPORTS)},
         "capabilities": [
             {"id": d.id, "title": d.title, "description": d.description,
              "version": d.version, "contexts": d.contexts, "requires": d.requires,
@@ -246,6 +262,8 @@ class CapabilityContext:
     approval_requester: Any = None
     orchestration_recorder: Any = None
     include_knowledge_tool: bool = True
+    question_requester: Any = None
+    interaction_recorder: Any = None
     kind: str = "agent"
     snapshot: CapabilitySnapshot | None = None
     tools: list[Any] = field(default_factory=list)
@@ -265,9 +283,9 @@ def build_capability_tools(context: CapabilityContext) -> list[Any]:
             tools.extend(bound)
     if len({tool.name for tool in tools}) != len(tools):
         raise ValueError("能力工厂产生了重复工具名称")
-    from .tools import CallAgentTool, RunSkillTool, _register_tool_deps
+    from .tools import CallAgentTool, RunScriptSkillTool, _register_tool_deps
     for tool in tools:
-        if isinstance(tool, (RunSkillTool, CallAgentTool)):
+        if isinstance(tool, (RunScriptSkillTool, CallAgentTool)):
             _register_tool_deps(tool, capability_snapshot=snapshot)
     return tools
 
@@ -295,9 +313,20 @@ class CapabilitySession:
                     orchestration_recorder=context.orchestration_recorder,
                     include_knowledge_tool=context.include_knowledge_tool,
                     capability_snapshot=snapshot, capability_context=context.kind,
+                    question_requester=context.question_requester,
+                    interaction_recorder=context.interaction_recorder,
                 )
             else:
                 context.tools = build_capability_tools(context)
+            from core.extensions.agent_tools import BoundAssetRun
+            from .tools import _get_tool_dep
+            runs = {}
+            for tool in context.tools:
+                run = _get_tool_dep(tool, "extension_run", None)
+                if isinstance(run, BoundAssetRun):
+                    runs[id(run)] = run
+            for run in runs.values():
+                self._resources.callback(run.close)
             if snapshot.enabled("files", context.kind):
                 from .engine import _confined_open, _save_generated_file
                 from .generated_files import GeneratedFileSession
@@ -308,6 +337,8 @@ class CapabilitySession:
                 if shared_files is None:
                     self._resources.callback(context.files.close)
                 self.files = context.files.files
+            for run in runs.values():
+                run.context.files = context.files
             self.uploads_dir = context.manager._uploads_dir(context.bot_id)
             for definition in snapshot.definitions:
                 if snapshot.enabled(definition.id, context.kind) and definition.scope:
@@ -323,13 +354,13 @@ class CapabilitySession:
                     encode_message({"constants": {name: value for name, value in scope.items()
                                                   if not inspect.isroutine(value)}}, 512 * 1024)
                     self.scope.update({key: value for key, value in scope.items() if value is not None})
-            if context.kind == "skill":
+            if context.kind in {"script_skill", "skill_package_script"}:
                 for tool in context.tools:
                     self.scope.setdefault(tool.name, tool.forward)
-            from .tools import CallAgentTool, RunSkillTool, _register_tool_deps
+            from .tools import CallAgentTool, RunScriptSkillTool, _register_tool_deps
 
             for tool in context.tools:
-                if isinstance(tool, (RunSkillTool, CallAgentTool)):
+                if isinstance(tool, (RunScriptSkillTool, CallAgentTool)):
                     _register_tool_deps(tool, capability_snapshot=snapshot, generated_files=context.files)
         except BaseException:
             self.close()
@@ -407,9 +438,9 @@ def _named_tools(*names):
 
 
 def _skill_tools(c):
-    from .tools import ListSkillsTool, RunSkillTool, SaveSkillTool
-    return [SaveSkillTool(c.bot_id, c.manager), ListSkillsTool(c.bot_id, c.manager),
-            RunSkillTool(c.bot_id, c.manager, c.tim_client, cloud_client=c.cloud_client,
+    from .tools import ListScriptSkillsTool, RunScriptSkillTool, SaveScriptSkillTool
+    return [SaveScriptSkillTool(c.bot_id, c.manager), ListScriptSkillsTool(c.bot_id, c.manager),
+            RunScriptSkillTool(c.bot_id, c.manager, c.tim_client, cloud_client=c.cloud_client,
                          approval_requester=c.approval_requester, capability_snapshot=c.snapshot)]
 
 
@@ -434,14 +465,29 @@ def _creation_tools(c):
     return [CreateBotTool(c.manager)] if c.bot_id == "default_assistant" else []
 
 
+def _question_tools(c):
+    from .tools import AskUserTool
+    return [AskUserTool(c.question_requester, c.interaction_recorder)]
+
+
 def _web_scope(c):
     from .web_access import bind_web_reader
     return {"read_web_page": bind_web_reader(c)}
 
 
+def _skill_package_tools(c):
+    from core.extensions.agent_tools import build_skill_package_tools
+    return build_skill_package_tools(c)
+
+
+def _mcp_tools(c):
+    from core.extensions.agent_tools import build_mcp_tools
+    return build_mcp_tools(c)
+
+
 def _builtin_catalog():
     catalog = CapabilityCatalog()
-    all_contexts = ("agent", "delegate", "skill")
+    all_contexts = ("agent", "delegate", "script_skill", "skill_package_script")
     definitions = [
         CapabilityDefinition("cloud", "云 API", "统一云接口、文档检索和兼容调用别名；破坏性操作仍需审批。",
                              ("cloud_call", "cloud_search_apis", "cloud_get_doc", "tim_call", "tim_search_apis", "tim_get_doc"),
@@ -449,12 +495,18 @@ def _builtin_catalog():
                              tools=_cloud_tools, scope=_cloud_scope),
         CapabilityDefinition("live_urls", "直播地址", "生成直播推拉流地址。", exports=("gen_live_push_url", "gen_live_play_url"),
                              contexts=all_contexts, scope=_live_scope),
-        CapabilityDefinition("prompt", "提示词改进", "保存当前用户的 BOT 使用准则。", ("enhance_self_prompt",),
+        CapabilityDefinition("prompt", "提示词改进", "保存当前用户的智能体使用准则。", ("enhance_self_prompt",),
                              tools=_named_tools("EnhancePromptTool")),
         CapabilityDefinition("memory", "长期记忆", "读取、保存和删除当前用户的记忆。", ("save_memory", "recall_memory", "delete_memory"),
                              tools=_named_tools("SaveMemoryTool", "RecallMemoryTool", "DeleteMemoryTool")),
-        CapabilityDefinition("skills", "技能库", "保存、列出和隔离运行用户技能；技能内不能递归执行技能。",
-                             ("save_skill", "list_skills", "run_skill"), tools=_skill_tools),
+        CapabilityDefinition("script_skills", "脚本技能", "保存、列出和隔离运行当前用户的 Python 脚本；脚本内不能递归执行脚本技能。",
+                             ("save_script_skill", "list_script_skills", "run_script_skill"), tools=_skill_tools),
+        CapabilityDefinition("skill_packages", "技能包", "读取和使用已安装的 SKILL.md 多文件包；包内容不自动授予权限。",
+                             ("list_skill_packages", "use_skill_package"), contexts=("agent", "delegate"), tools=_skill_package_tools),
+        CapabilityDefinition("skill_package_scripts", "技能包脚本", "在已批准的技能包运行时中执行包内脚本；受技能包能力和平台策略约束。",
+                             contexts=("agent", "delegate"), requires=("skill_packages",)),
+        CapabilityDefinition("mcp", "MCP 连接", "使用已配置的外部 MCP 工具、资源和提示；凭据只由宿主进程持有。",
+                             ("list_mcp_connections", "use_mcp_connection"), contexts=("agent", "delegate"), tools=_mcp_tools),
         CapabilityDefinition("delegation", "智能体协同", "在同一用户范围内委派任务；子任务继承能力策略。",
                              ("list_agents", "call_agent"), tools=_delegation_tools),
         CapabilityDefinition("files", "文件读写与发布", "受限工作区、常用文件编码和用户级产物发布。", ("read_file",),
@@ -464,7 +516,9 @@ def _builtin_catalog():
                              exports=("create_pdf_report",), contexts=all_contexts, requires=("files",), scope=_pdf_scope),
         CapabilityDefinition("charts", "图表", "输出供客户端安全渲染的图表数据。", exports=("render_chart",),
                              contexts=all_contexts, scope=_chart_scope),
-        CapabilityDefinition("knowledge", "知识库检索", "检索当前 BOT 下当前用户的知识库。", ("search_knowledge",), tools=_knowledge_tools),
+        CapabilityDefinition("knowledge", "知识库检索", "检索当前智能体下当前用户的知识库。", ("search_knowledge",), tools=_knowledge_tools),
+        CapabilityDefinition("ask_user", "向用户提问", "缺少关键信息时暂停任务，向本轮发起人提出 1-4 个选择题；最长等待 5 分钟，不能收集凭据。",
+                             ("ask_user",), contexts=("agent",), tools=_question_tools),
         CapabilityDefinition("bot_creation", "创建智能体", "仅内建全能助手可使用，仍遵守用户权限。", ("create_bot",), tools=_creation_tools),
         CapabilityDefinition("web_read", "网页读取", "读取批准域名的 HTTPS 网页文本；默认关闭，不跟随跳转或下载文件。",
                              exports=("read_web_page",), contexts=all_contexts, scope=_web_scope, default_enabled=False),

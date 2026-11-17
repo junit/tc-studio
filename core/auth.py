@@ -75,6 +75,11 @@ class CurrentUser:
         return self.is_admin or bool({"operator", "editor"} & self.roles)
 
     @property
+    def is_network_admin(self) -> bool:
+        local = self.claims.get("mode") == "disabled" and not self.issuer and not self.tenant_id
+        return self.is_admin and (local or "network_admin" in self.roles)
+
+    @property
     def auth_scope(self) -> AuthScope:
         return AuthScope(
             issuer=self.issuer,
@@ -354,6 +359,14 @@ class AuthenticationMiddleware:
             return
 
         request = Request(scope, receive=receive)
+        if request.method == "GET" and request.url.path == "/api/extensions/oauth/callback":
+            # This one callback authenticates with a hashed, single-use OAuth
+            # state. It must work after an external browser redirect without a
+            # TC Studio bearer header. Keep the query out of ASGI access logs.
+            callback_scope = dict(scope)
+            scope["query_string"] = b""
+            await self.app(callback_scope, receive, send)
+            return
         if request.method == "OPTIONS" or not request.url.path.startswith("/api/"):
             await self.app(scope, receive, send)
             return

@@ -222,11 +222,14 @@ def test_dry_run_redacts_tc3_authorization_header_for_non_admin(monkeypatch):
     assert result["headers"]["Host"] == "cvm.tencentcloudapi.com"
 
 
-def test_regenerate_does_not_duplicate_user_message(monkeypatch):
+def test_regenerate_does_not_duplicate_user_message(monkeypatch, tmp_path):
     import apis.agent as agent_api
+    from core.agent.bot_manager import BotManager
 
     captured = {}
-    monkeypatch.setattr(agent_api.bot_manager, "get_bot", lambda _bot_id: object())
+    manager = BotManager(data_dir=str(tmp_path / "data"))
+    bot = manager.create_bot("regenerate-fixture", "Regenerate fixture")
+    monkeypatch.setattr(agent_api, "bot_manager", manager)
     monkeypatch.setattr(
         agent_api.bot_manager,
         "get_last_user_message",
@@ -241,7 +244,7 @@ def test_regenerate_does_not_duplicate_user_message(monkeypatch):
     monkeypatch.setattr(agent_api, "_stream_run_sse", lambda _run: "stream")
 
     result = asyncio.run(
-        agent_api.regenerate_bot_stream("bot-1", CurrentUser("user-1", frozenset({"operator"})))
+        agent_api.regenerate_bot_stream(bot.id, CurrentUser("user-1", frozenset({"operator"})))
     )
 
     assert result == "stream"

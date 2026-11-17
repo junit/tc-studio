@@ -11,7 +11,7 @@ import pytest
 from core.agent.bot_manager import BotManager
 from core.agent.engine import AgentEngine
 from core.agent.rag_manager import RagManager
-from core.agent.tools import EnhancePromptTool, SaveSkillTool
+from core.agent.tools import EnhancePromptTool, SaveScriptSkillTool
 from core.auth import CurrentUser
 from core.runtime_context import (
     runtime_auth_scope, runtime_is_admin, runtime_is_operator, runtime_user_id,
@@ -63,20 +63,20 @@ def test_public_skill_source_and_deletion_are_user_partitioned(resources):
     manager, _, _, _, _ = resources
     alice, bob = identity('alice', admin=True), identity('bob', admin=True)
     with acting_as(alice):
-        manager.save_skill('default_assistant', 'diagnose', 'alice private workflow', "result = 'alice secret'")
-        alice_dir = manager._skills_dir('default_assistant')
+        manager.save_script_skill('default_assistant', 'diagnose', 'alice private workflow', "result = 'alice secret'")
+        alice_dir = manager._script_skills_dir('default_assistant')
     with acting_as(bob):
-        manager.save_skill('default_assistant', 'diagnose', 'bob private workflow', "result = 'bob secret'")
-        bob_dir = manager._skills_dir('default_assistant')
+        manager.save_script_skill('default_assistant', 'diagnose', 'bob private workflow', "result = 'bob secret'")
+        bob_dir = manager._script_skills_dir('default_assistant')
     with acting_as(alice):
-        skill = manager.get_skill('default_assistant', 'diagnose')
+        skill = manager.get_script_skill('default_assistant', 'diagnose')
         assert skill.code == "result = 'alice secret'"
         assert skill.integrity_status == 'verified'
     assert alice_dir != bob_dir
     with acting_as(bob):
-        assert manager.delete_skill('default_assistant', 'diagnose')
+        assert manager.delete_script_skill('default_assistant', 'diagnose')
     with acting_as(alice):
-        assert manager.get_skill('default_assistant', 'diagnose').integrity_status == 'verified'
+        assert manager.get_script_skill('default_assistant', 'diagnose').integrity_status == 'verified'
 
 
 def test_signed_in_reader_does_not_import_quarantined_public_skills(resources):
@@ -85,10 +85,10 @@ def test_signed_in_reader_does_not_import_quarantined_public_skills(resources):
     root.mkdir(exist_ok=True)
     (root / 'old_private.json').write_text(json.dumps({'name': 'old_private', 'description': 'pre-auth private data'}))
     (root / 'old_private.py').write_text("result = 'PRE_AUTH_PRIVATE_SOURCE'")
-    response = client.get('/api/agent/bots/default_assistant/skills')
+    response = client.get('/api/agent/bots/default_assistant/script-skills')
     assert response.status_code == 200
-    assert response.json()['skills'] == []
-    assert client.get('/api/agent/bots/default_assistant/skills/old_private').status_code == 404
+    assert response.json()['script_skills'] == []
+    assert client.get('/api/agent/bots/default_assistant/script-skills/old_private').status_code == 404
     assert (root / 'old_private.py').is_file()
 
 
@@ -98,37 +98,38 @@ def test_old_scoped_skill_row_cannot_launder_shared_root_source(resources):
     manager, _, _, client, state = resources
     code = "result = 'QUARANTINED_ROOT_SOURCE'"
     root = Path(manager._bot_dir('default_assistant')) / 'skills'
+    root.mkdir(parents=True, exist_ok=True)
     (root / 'legacy.py').write_text(code)
     with acting_as(state.user):
-        manager.metadata_store.upsert_skill(
+        manager.metadata_store.upsert_script_skill(
             bot_id='default_assistant', skill={'name': 'legacy', 'description': 'legacy metadata'},
             code_uri=f'local://{root}/legacy.py', code_sha256=hashlib.sha256(code.encode()).hexdigest(),
             **manager._metadata_scope('default_assistant'),
         )
-    skill = client.get('/api/agent/bots/default_assistant/skills/legacy').json()['skill']
+    skill = client.get('/api/agent/bots/default_assistant/script-skills/legacy').json()['skill']
     assert skill['integrity_status'] == 'missing'
     assert skill['code'] == ''
-    assert client.delete('/api/agent/bots/default_assistant/skills/legacy').json()['success']
+    assert client.delete('/api/agent/bots/default_assistant/script-skills/legacy').json()['success']
     assert (root / 'legacy.py').read_text() == code
 
 
 def test_public_skill_crud_is_personal_and_ordinary_users_can_save(resources):
     manager, _, _, client, state = resources
-    response = client.post('/api/agent/bots/default_assistant/skills', json={
+    response = client.post('/api/agent/bots/default_assistant/script-skills', json={
         'name': 'personal', 'description': 'alice only', 'python_code': "result = 'ALICE_ONLY'", 'input_schema': {},
     })
     assert response.status_code == 200
     for other in (identity('bob'), identity('alice', issuer='https://issuer-b'),
                   identity('alice', tenant='tenant-b'), identity('local', admin=True)):
         state.user = other
-        assert client.get('/api/agent/bots/default_assistant/skills').json()['skills'] == []
-        assert client.get('/api/agent/bots/default_assistant/skills/personal').status_code == 404
-        assert client.delete('/api/agent/bots/default_assistant/skills/personal').json()['success'] is False
+        assert client.get('/api/agent/bots/default_assistant/script-skills').json()['script_skills'] == []
+        assert client.get('/api/agent/bots/default_assistant/script-skills/personal').status_code == 404
+        assert client.delete('/api/agent/bots/default_assistant/script-skills/personal').json()['success'] is False
     state.user = identity('alice')
-    assert client.get('/api/agent/bots/default_assistant/skills/personal').json()['skill']['code'] == "result = 'ALICE_ONLY'"
-    assert client.delete('/api/agent/bots/default_assistant/skills/personal').json()['success']
+    assert client.get('/api/agent/bots/default_assistant/script-skills/personal').json()['skill']['code'] == "result = 'ALICE_ONLY'"
+    assert client.delete('/api/agent/bots/default_assistant/script-skills/personal').json()['success']
     with acting_as(state.user):
-        assert manager.list_skills('default_assistant') == []
+        assert manager.list_script_skills('default_assistant') == []
 
 
 def test_personal_skill_quota_and_metadata_limits_return_422_without_writing(resources, monkeypatch):
@@ -137,18 +138,18 @@ def test_personal_skill_quota_and_metadata_limits_return_422_without_writing(res
     manager, _, _, client, state = resources
     monkeypatch.setattr(module, 'MAX_SKILLS_PER_SCOPE', 1)
     def save(name, **extra):
-        return client.post('/api/agent/bots/default_assistant/skills', json={
+        return client.post('/api/agent/bots/default_assistant/script-skills', json={
             'name': name, 'description': 'personal', 'python_code': 'result = 1', **extra,
         })
     assert save('first').status_code == 200
     assert save('second').status_code == 422
-    assert save('first', python_code='result = 2').status_code == 200
-    assert save('first', input_schema={'oversized': 'x' * 32768}).status_code == 422
+    assert save('first', python_code='result = 2', expected_revision=1).status_code == 200
+    assert save('first', expected_revision=2, input_schema={'oversized': 'x' * 32768}).status_code == 422
     state.user = identity('bob')
     assert save('second').status_code == 200
     with acting_as(identity('alice')):
-        assert [item.name for item in manager.list_skills('default_assistant')] == ['first']
-        assert manager.get_skill('default_assistant', 'first').code == 'result = 2'
+        assert [item.name for item in manager.list_script_skills('default_assistant')] == ['first']
+        assert manager.get_script_skill('default_assistant', 'first').code == 'result = 2'
 
 
 def test_authenticated_subject_local_creates_private_bot_owned_by_local(resources):
@@ -297,26 +298,26 @@ def test_concurrent_background_workers_keep_prompt_history_rag_and_approval_iden
 def test_skill_failed_sql_commit_preserves_previous_code_and_cleans_new_source(resources, monkeypatch):
     manager, _, _, _, state = resources
     with acting_as(state.user):
-        manager.save_skill('default_assistant', 'workflow', 'old', "result = 'OLD'")
-        directory = Path(manager._skills_dir('default_assistant'))
+        manager.save_script_skill('default_assistant', 'workflow', 'old', "result = 'OLD'")
+        directory = Path(manager._script_skills_dir('default_assistant'))
         previous_files = set(directory.iterdir())
         def fail(**_kwargs):
             raise RuntimeError('injected SQL failure')
-        monkeypatch.setattr(manager.metadata_store, 'upsert_skill', fail)
+        monkeypatch.setattr(manager.metadata_store, 'upsert_script_skill', fail)
         with pytest.raises(RuntimeError, match='SQL failure'):
-            manager.save_skill('default_assistant', 'workflow', 'new', "result = 'NEW'")
+            manager.save_script_skill('default_assistant', 'workflow', 'new', "result = 'NEW'")
         assert set(directory.iterdir()) == previous_files
-        assert manager.get_skill('default_assistant', 'workflow').code == "result = 'OLD'"
+        assert manager.get_script_skill('default_assistant', 'workflow').code == "result = 'OLD'"
 
 
 def _save_skill_in_process(data_dir, subject):
     manager = BotManager(data_dir=data_dir)
     with acting_as(identity(subject)):
-        manager.save_skill('default_assistant', 'shared_name', f'{subject} workflow', f"result = '{subject}'\r\n")
+        manager.save_script_skill('default_assistant', 'shared_name', f'{subject} workflow', f"result = '{subject}'\r\n")
         for _ in range(10):
             manager.record_run_stats('default_assistant', {'total_tokens': 1})
-        loaded = manager.get_skill('default_assistant', 'shared_name')
-        return loaded.code, loaded.integrity_status, manager._skills_dir('default_assistant')
+        loaded = manager.get_script_skill('default_assistant', 'shared_name')
+        return loaded.code, loaded.integrity_status, manager._script_skills_dir('default_assistant')
 
 
 def test_two_processes_save_same_skill_name_without_crossing_source(resources):
@@ -415,14 +416,14 @@ def test_preference_and_skill_tools_keep_identity_through_real_worker_rpc(resour
         executor = KillablePythonExecutor([], timeout_seconds=5)
         executor.send_tools({
             'enhance_self_prompt': EnhancePromptTool('default_assistant', manager),
-            'save_skill': SaveSkillTool('default_assistant', manager),
+            'save_script_skill': SaveScriptSkillTool('default_assistant', manager),
         })
         try:
-            executor("print(enhance_self_prompt('ALICE_RPC_PREFERENCE', 'private'))\nprint(save_skill('rpc_workflow', 'private', \"result = 'ALICE_RPC_CODE'\"))")
+            executor("print(enhance_self_prompt('ALICE_RPC_PREFERENCE', 'private'))\nprint(save_script_skill('rpc_workflow', 'private', \"result = 'ALICE_RPC_CODE'\"))")
         finally:
             executor.close()
         assert 'ALICE_RPC_PREFERENCE' in engine.assemble_system_prompt(manager.get_bot('default_assistant'))
-        assert manager.get_skill('default_assistant', 'rpc_workflow').integrity_status == 'verified'
+        assert manager.get_script_skill('default_assistant', 'rpc_workflow').integrity_status == 'verified'
     with acting_as(identity('bob')):
         assert 'ALICE_RPC_' not in engine.assemble_system_prompt(manager.get_bot('default_assistant'))
-        assert manager.get_skill('default_assistant', 'rpc_workflow') is None
+        assert manager.get_script_skill('default_assistant', 'rpc_workflow') is None

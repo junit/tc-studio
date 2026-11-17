@@ -7,7 +7,6 @@ apis/agent.py 的 API 层校验与 core 层（engine / bot_manager）的实际�
 from __future__ import annotations
 
 import ipaddress
-import os
 import socket
 from urllib.parse import urlparse, urlunparse
 
@@ -155,17 +154,19 @@ def validate_model_base_url(base_url: str) -> str:
 
     host = host.lower().rstrip(".")
     if host in LOCAL_MODEL_HOSTS:
-        # Ollama 默认 11434；未写端口时归一化补齐，显式端口必须命中白名单。
+        # The implicit Ollama port obeys the same allowlist as an explicit one.
+        effective_port = 11434 if port is None else port
+        allowed = _local_model_allowed_ports()
+        if effective_port not in allowed:
+            allowed_ports = ", ".join(str(item) for item in sorted(allowed))
+            raise UnsafeModelUrlError(
+                f"本地模型端口不在允许列表，仅支持：{allowed_ports}；可通过 TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置（旧 LOCAL_MODEL_ALLOWED_PORTS 仍兼容）"
+            )
         if port is None:
             netloc = parsed.hostname
             if ":" in netloc and not netloc.startswith("["):
                 netloc = f"[{netloc}]"
             return urlunparse(parsed._replace(netloc=f"{netloc}:11434")).rstrip("/")
-        if port not in _local_model_allowed_ports():
-            allowed_ports = ", ".join(str(item) for item in sorted(_local_model_allowed_ports()))
-            raise UnsafeModelUrlError(
-                f"本地模型端口不在允许列表，仅支持：{allowed_ports}；可通过 TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置（旧 LOCAL_MODEL_ALLOWED_PORTS 仍兼容）"
-            )
         return base_url.rstrip("/")
 
     try:

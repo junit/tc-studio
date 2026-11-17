@@ -403,7 +403,7 @@ def migrate(
                 code_path = skills_dir / f"{skill['name']}.py"
                 report["skill_rows"] += 1
                 if apply:
-                    store.upsert_skill(
+                    store.upsert_script_skill(
                         bot_id=bot_id,
                         skill=skill,
                         code_uri=f"local://data/bots/{bot_id}/skills/{code_path.name}",

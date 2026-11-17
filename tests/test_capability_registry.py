@@ -17,7 +17,7 @@ from core.agent.capabilities import (
     describe_capabilities, load_capability_snapshot, update_capability_policy,
 )
 from core.agent.engine import AgentEngine
-from core.agent.tools import CallAgentTool, RunSkillTool, _get_tool_dep, build_bot_tools
+from core.agent.tools import CallAgentTool, RunScriptSkillTool, _get_tool_dep, build_bot_tools
 from core.auth import CurrentUser
 from core.runtime_context import AuthScope, runtime_auth_scope, runtime_user_id
 from core.tim_client import TimClient
@@ -45,7 +45,7 @@ def disable(manager, *ids, snapshot=None):
                                     catalog_version=current.catalog_version)
 
 
-@pytest.mark.parametrize("kind", ["agent", "delegate", "skill"])
+@pytest.mark.parametrize("kind", ["agent", "delegate", "script_skill"])
 def test_disabled_cloud_removes_named_tools_and_all_aliases(manager, kind):
     disable(manager, "cloud", "live_urls")
     with CapabilitySession(CapabilityContext("default_assistant", manager, TimClient(), kind=kind)) as session:
@@ -69,13 +69,13 @@ def test_disabled_files_disable_dependent_pdf_and_create_no_workdir(manager):
 def test_snapshot_is_immutable_and_policy_changes_apply_only_to_new_tasks(manager):
     old = load_capability_snapshot(manager)
     with CapabilitySession(CapabilityContext("default_assistant", manager, TimClient(), snapshot=old)) as session:
-        disable(manager, "files", "cloud", "delegation", "skills")
+        disable(manager, "files", "cloud", "delegation", "script_skills")
         assert callable(session.scope["create_pdf_report"])
-        nested = [tool for tool in session.tools if isinstance(tool, (RunSkillTool, CallAgentTool))]
+        nested = [tool for tool in session.tools if isinstance(tool, (RunScriptSkillTool, CallAgentTool))]
         assert len(nested) == 2
         assert all(_get_tool_dep(tool, "capability_snapshot") is old for tool in nested)
-        runner = next(tool for tool in nested if isinstance(tool, RunSkillTool))
-        manager.save_skill("default_assistant", name="snapshot_probe", description="probe", code="result = cloud_call('probe', {})")
+        runner = next(tool for tool in nested if isinstance(tool, RunScriptSkillTool))
+        manager.save_script_skill("default_assistant", name="snapshot_probe", description="probe", code="result = cloud_call('probe', {})")
         # No network: a host-owned capability records which snapshot was used.
         from core.agent.tools import CloudCallTool
         from unittest.mock import patch
@@ -85,9 +85,9 @@ def test_snapshot_is_immutable_and_policy_changes_apply_only_to_new_tasks(manage
             result = runner.forward("snapshot_probe")
         assert result["success"] and result["result"] == {"ok": True}
     new_tools = build_bot_tools("default_assistant", manager, TimClient())
-    assert not {"run_skill", "call_agent", "cloud_call", "read_file"} & {t.name for t in new_tools}
+    assert not {"run_script_skill", "call_agent", "cloud_call", "read_file"} & {t.name for t in new_tools}
     assert old.disabled_ids == frozenset()
-    assert load_capability_snapshot(manager).disabled_ids == frozenset({"files", "cloud", "delegation", "skills"})
+    assert load_capability_snapshot(manager).disabled_ids == frozenset({"files", "cloud", "delegation", "script_skills"})
 
 
 def _read_policy_in_other_process(database, conn):
@@ -179,13 +179,13 @@ def test_reviewed_extension_binds_all_contexts_without_executor_changes(manager)
     catalog = CapabilityCatalog()
     catalog.register(CapabilityDefinition(
         "sample", "Sample", "trusted test extension", exports=("render_sample",),
-        contexts=("agent", "delegate", "skill"), scope=lambda _c: {"render_sample": lambda x: {"sample": x}},
+        contexts=("agent", "delegate", "script_skill"), scope=lambda _c: {"render_sample": lambda x: {"sample": x}},
     ))
     snapshot = load_capability_snapshot(manager, catalog)
-    for kind in ("agent", "delegate", "skill"):
+    for kind in ("agent", "delegate", "script_skill"):
         with CapabilitySession(CapabilityContext("default_assistant", manager, TimClient(), kind=kind, snapshot=snapshot)) as session:
             assert session.scope["render_sample"]("hi") == {"sample": "hi"}
-            if kind != "skill":
+            if kind != "script_skill":
                 from core.agent.engine import KillablePythonExecutor, _install_sandbox_scope
                 executor = KillablePythonExecutor([], force_spawn=True, timeout_seconds=3)
                 try:
@@ -195,14 +195,14 @@ def test_reviewed_extension_binds_all_contexts_without_executor_changes(manager)
                 finally:
                     executor.close()
     from core.agent.tools import CloudCallTool
-    runner = RunSkillTool("default_assistant", manager, TimClient(), capability_snapshot=snapshot)
+    runner = RunScriptSkillTool("default_assistant", manager, TimClient(), capability_snapshot=snapshot)
     result = runner._run_isolated("result = render_sample('worker')", {}, CloudCallTool(), snapshot)
     assert result == {"success": True, "result": {"sample": "worker"}}
 
 
 def test_real_skill_worker_generates_binary_files_and_pdf_and_cleans_scratch(manager):
     from pypdf import PdfReader
-    manager.save_skill("default_assistant", name="report", description="report", code="""
+    manager.save_script_skill("default_assistant", name="report", description="report", code="""
 def execute(save_file, create_pdf_report):
     with open('scratch.bin', 'wb') as stream:
         stream.write(b'\\x00\\xff')
@@ -212,7 +212,7 @@ def execute(save_file, create_pdf_report):
     pdf = create_pdf_report('report.pdf', '能力注册测试', '中文字体与二进制 RPC 回归测试。')
     return {'sample': sample, 'pdf': pdf}
 """)
-    result = RunSkillTool("default_assistant", manager, TimClient()).forward("report")
+    result = RunScriptSkillTool("default_assistant", manager, TimClient()).forward("report")
     assert result["success"], result
     assert result["result"]["sample"] == {"encoding": "base64", "data": "AP8="}
     files = result["files"]
@@ -228,20 +228,20 @@ def execute(save_file, create_pdf_report):
     "result = cloud_client.invoke_api('probe', {})", "result = tim_client('probe', {})",
 ])
 def test_skill_worker_cannot_use_disabled_cloud_aliases_or_legacy_clients(manager, code):
-    manager.save_skill("default_assistant", name="disabled_probe", description="probe", code=code)
+    manager.save_script_skill("default_assistant", name="disabled_probe", description="probe", code=code)
     disable(manager, "cloud")
-    result = RunSkillTool("default_assistant", manager, TimClient()).forward("disabled_probe")
+    result = RunScriptSkillTool("default_assistant", manager, TimClient()).forward("disabled_probe")
     assert result["success"] is False
     assert "not defined" in result["error"]
 
 
 def test_standalone_skill_cannot_run_when_skills_disabled_and_rejects_array_args(manager):
-    manager.save_skill("default_assistant", name="probe", description="probe", code="result = 1")
-    runner = RunSkillTool("default_assistant", manager, TimClient())
+    manager.save_script_skill("default_assistant", name="probe", description="probe", code="result = 1")
+    runner = RunScriptSkillTool("default_assistant", manager, TimClient())
     assert not runner.forward("probe", [1, 2])["success"]
     assert not runner.forward("probe", "[1, 2]")["success"]
     assert not runner.forward("probe", "invalid-json")["success"]
-    disable(manager, "skills")
+    disable(manager, "script_skills")
     assert runner.forward("probe")["error"] == "技能库能力已禁用"
 
 
@@ -325,7 +325,7 @@ def test_registry_rejects_live_dependency_objects_in_constant_scope(manager):
 def test_skill_artifacts_share_main_run_session_snapshot_and_history(manager, monkeypatch):
     import core.agent.engine as engine_module
     from core.agent.memory import memory_manager
-    manager.save_skill("default_assistant", name="shared_report", description="report", code="""
+    manager.save_script_skill("default_assistant", name="shared_report", description="report", code="""
 def execute(create_pdf_report):
     return create_pdf_report('shared.pdf', '共享产物会话', '技能生成的文件进入当前会话历史。')
 """)
@@ -341,8 +341,8 @@ def execute(create_pdf_report):
             self.tools = {tool.name: tool for tool in kwargs["tools"]}
 
         def run(self, _prompt, stream=True):
-            disable(manager, "files", "skills")
-            result = self.tools["run_skill"].forward("shared_report")
+            disable(manager, "files", "script_skills")
+            result = self.tools["run_script_skill"].forward("shared_report")
             assert result["success"], result
             yield engine_module.FinalAnswerStep("报告已生成")
 

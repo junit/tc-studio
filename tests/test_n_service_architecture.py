@@ -19,9 +19,12 @@ from core.registry import registry
 from core.agent.tools import build_sandbox_scope, CloudCallTool
 
 
-def test_config_n_service_dynamic_property_preservation():
+def test_config_n_service_dynamic_property_preservation(tmp_path, monkeypatch):
     """验证新业务专有配置在 load_config 中不被截断丢弃"""
-    from core.config import CONFIG_PATH
+    import core.config as config_module
+    CONFIG_PATH = str(tmp_path / "config.json")
+    monkeypatch.setattr(config_module, "CONFIG_PATH", CONFIG_PATH)
+    save_environment({"id": "env_synthetic", "name": "Synthetic test environment"})
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         original = json.load(f)
 
@@ -51,9 +54,18 @@ def test_config_n_service_dynamic_property_preservation():
             json.dump(original, f, ensure_ascii=False, indent=2)
 
 
-def test_test_connectivity_routing_and_isolation():
+def test_test_connectivity_routing_and_isolation(monkeypatch):
     """验证 test_connection 根据业务类型精准分发驱动，杜绝跨业务回退至 IM"""
     client = UniversalCloudClient()
+    routes = []
+    def im_connection():
+        routes.append("im")
+        return {"ActionStatus": "OK", "QueryResult": []}
+    def tc3_connection(service):
+        routes.append(service)
+        return {"ActionStatus": "OK", "service": service}
+    monkeypatch.setattr(client.tim_client, "test_connection", im_connection)
+    monkeypatch.setattr(client.tc3_client, "test_connection", tc3_connection)
 
     # 1. IM 业务测试 -> 分发至 TimClient
     res_im = client.test_connection(service="im")
@@ -71,6 +83,7 @@ def test_test_connectivity_routing_and_isolation():
     assert "ActionStatus" in res_vod
     # 确认回包不是 IM 的 QueryResult 格式
     assert "QueryResult" not in res_vod
+    assert routes == ["im", "live", "vod"]
 
 
 def test_task_runner_credential_snapshot_isolation():

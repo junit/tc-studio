@@ -1,6 +1,6 @@
 # ruff: noqa
 """
-智能体 REST & SSE 路由：多 BOT 管理、流式对话、记忆库、自编技能与自增强准则
+智能体 REST & SSE 路由：多智能体管理、流式对话、记忆库、自编技能与自增强准则
 """
 
 import asyncio
@@ -34,6 +34,11 @@ from core.agent.capabilities import (
     load_capability_snapshot, update_capability_policy,
 )
 from core.agent.web_policy import WebReadPolicy
+from core.network_rules import WebsiteRules
+from core.network_settings import (
+    NetworkConfigurationError, NetworkSettingsConflict, PrivateOrigins,
+    deployment_view, save_deployment_network,
+)
 from core.auth import CurrentUser, current_user, require_admin, require_operator
 from core.agent.constants import SUPPORTED_PROVIDERS, BOT_PRESET_TEMPLATES, HIGH_RISK_API_KEYWORDS
 from core.agent.risk import matching_confirmation_paths, resolve_api
@@ -43,67 +48,68 @@ from core.agent.models import BotConfig, LLMConfig
 from core.agent import model_url_guard
 from core.agent.rag_manager import rag_manager
 from core.agent.run_manager import AgentRun, MAX_EVENTS_PER_RUN, agent_run_manager
+from core.agent.questions import MAX_OTHER_CHARS, MAX_QUESTIONS, MAX_REPLY_CHARS, QuestionValidationError
 from core.tim_client import TimClient
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/agent", tags=["AI 智能体"])
+router = APIRouter(prefix="/api/agent", tags=["AI BOT"])
 
 
 def require_bot_access(bot_id: str, user: CurrentUser = Depends(current_user)) -> CurrentUser:
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     if not bot_manager.bot_scope_matches(
         bot,
         issuer=user.issuer,
         tenant_id=user.tenant_id,
     ):
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     if user.is_admin:
         return user
     if bot.visibility == "public":
         return user
     if bot.owner_id and bot.owner_id == user.subject:
         return user
-    raise HTTPException(status_code=403, detail="无权访问该 BOT")
+    raise HTTPException(status_code=403, detail="无权访问该智能体")
 
 def require_bot_definition_editor(bot_id: str, user: CurrentUser = Depends(current_user)) -> CurrentUser:
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     if not bot_manager.bot_scope_matches(
         bot,
         issuer=user.issuer,
         tenant_id=user.tenant_id,
     ):
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     if bot_manager.can_edit_bot_definition(
         bot, user_id=user.subject, is_admin=user.is_admin,
         issuer=user.issuer, tenant_id=user.tenant_id,
     ):
         return user
-    raise HTTPException(status_code=403, detail="无权修改该 BOT 定义；全局公共模板不属于租户管理员")
+    raise HTTPException(status_code=403, detail="无权修改该智能体定义；全局公共模板不属于租户管理员")
 
 
 def require_scoped_admin(bot_id: str, user: CurrentUser = Depends(current_user)) -> CurrentUser:
     """Require an administrator who belongs to the BOT's issuer/tenant scope."""
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     if not bot_manager.bot_scope_matches(
         bot,
         issuer=user.issuer,
         tenant_id=user.tenant_id,
     ):
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     if not user.is_admin:
         raise HTTPException(status_code=403, detail="需要管理员权限")
     if not bot_manager.can_edit_bot_definition(
         bot, user_id=user.subject, is_admin=True,
         issuer=user.issuer, tenant_id=user.tenant_id,
     ):
-        raise HTTPException(status_code=403, detail="无权管理其他认证范围的 BOT 定义与旧版状态")
+        raise HTTPException(status_code=403, detail="无权管理其他认证范围的智能体定义与旧版状态")
     return user
 
 
@@ -810,11 +816,13 @@ class GuidelinePayload(BaseModel):
     reason: Optional[str] = Field(default="", max_length=MAX_GUIDELINE_REASON_CHARS, description="强化原因")
 
 
-class SaveSkillPayload(BaseModel):
+class SaveScriptSkillPayload(BaseModel):
     name: str = Field(..., min_length=1, max_length=128, description="技能名称")
     description: str = Field(..., max_length=MAX_BOT_DESCRIPTION_CHARS, description="功能描述")
     python_code: str = Field(..., max_length=MAX_SKILL_CODE_BYTES, description="Python 代码")
     input_schema: Optional[Dict[str, Any]] = Field(default_factory=dict, description="入参模式说明")
+    schema_format: str = Field(default="description-map", pattern="^(description-map|json-schema-2020-12)$")
+    expected_revision: int = Field(default=0, ge=0)
 
     @field_validator("python_code")
     @classmethod
@@ -824,8 +832,9 @@ class SaveSkillPayload(BaseModel):
         return value
 
 
-class RunSkillPayload(BaseModel):
+class RunScriptSkillPayload(BaseModel):
     kwargs: Optional[Dict[str, Any]] = Field(default_factory=dict, description="执行入参")
+    expected_revision: int | None = Field(default=None, ge=1)
     confirm_high_risk: bool = Field(default=False, description="明确确认执行高危技能")
     approved_high_risk_paths: List[str] = Field(
         default_factory=list,
@@ -847,6 +856,21 @@ class ApprovalDecisionPayload(BaseModel):
     decision: str = Field(..., description="决策：'approve' 或 'reject'")
 
 
+class QuestionAnswerItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question_id: str = Field(..., max_length=16)
+    selected: List[str] = Field(default_factory=list, max_length=4)
+    other: Optional[str] = Field(default=None, max_length=MAX_OTHER_CHARS)
+
+
+class QuestionResponsePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_id: str = Field(..., min_length=1, max_length=200)
+    action: str = Field(..., description="answer 提交选项；skip 跳过；reply 用一段文字直接回复")
+    answers: List[QuestionAnswerItem] = Field(default_factory=list, max_length=MAX_QUESTIONS)
+    text: Optional[str] = Field(default=None, max_length=MAX_REPLY_CHARS)
+
+
 
 # -------------------------------------------------------------
 # LLM 全局模型配置与预设
@@ -858,34 +882,71 @@ class CapabilityPolicyPayload(BaseModel):
     disabled_ids: list[str] = Field(..., max_length=128)
     enabled_ids: list[str] | None = Field(default=None, max_length=128)
     web_read: WebReadPolicy | None = None
+    extension_network: WebsiteRules | None = None
 
 
 @router.get("/capabilities")
-def get_capability_catalog(_user: CurrentUser = Depends(require_admin)):
+def get_capability_catalog(response: Response, _user: CurrentUser = Depends(require_admin)):
     try:
-        return describe_capabilities(load_capability_snapshot(bot_manager))
-    except CapabilityPolicyError as exc:
+        result = describe_capabilities(load_capability_snapshot(bot_manager))
+        result["deployment_network"] = deployment_view(bot_manager.settings_store) if _user.is_network_admin else None
+        response.headers["Cache-Control"] = "no-store"
+        return result
+    except (CapabilityPolicyError, NetworkConfigurationError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.put("/capabilities")
-def set_capability_policy(payload: CapabilityPolicyPayload, user: CurrentUser = Depends(require_admin)):
+def set_capability_policy(payload: CapabilityPolicyPayload, response: Response, user: CurrentUser = Depends(require_admin)):
     try:
+        deployment = deployment_view(bot_manager.settings_store) if user.is_network_admin else None
         snapshot = update_capability_policy(
             bot_manager, payload.disabled_ids, expected_version=payload.expected_version,
             catalog_version=payload.catalog_version,
             enabled_ids=payload.enabled_ids, web_read=payload.web_read,
+            extension_network=payload.extension_network,
         )
     except CapabilityConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except CapabilityPolicyError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except NetworkConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     _write_agent_audit(user, action="agent.capabilities.update", bot_id="capability_policy",
                        metadata={"version": snapshot.version, "disabled_ids": sorted(snapshot.disabled_ids),
                                  "enabled_ids": sorted(snapshot.enabled_ids),
                                  "web_read": snapshot.web_read.model_dump(mode="json"),
+                                 "extension_network": snapshot.extension_network.model_dump(mode="json"),
                                  "catalog_version": snapshot.catalog_version})
-    return describe_capabilities(snapshot)
+    result = describe_capabilities(snapshot)
+    result["deployment_network"] = deployment
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
+class DeploymentNetworkPayload(PrivateOrigins):
+    expected_version: int = Field(..., ge=0)
+
+
+@router.put("/network/deployment")
+def update_deployment_network(payload: DeploymentNetworkPayload, response: Response,
+                              user: CurrentUser = Depends(require_admin)):
+    if not user.is_network_admin:
+        raise HTTPException(status_code=403, detail="需要部署网络管理员权限；普通管理员不能修改全服务私网例外")
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        policy = PrivateOrigins.model_validate(payload.model_dump(exclude={"expected_version"}))
+        result = save_deployment_network(bot_manager.settings_store, policy,
+                                         expected_version=payload.expected_version,
+                                         updated_by="\0".join((user.issuer, user.tenant_id, user.subject)))
+    except NetworkSettingsConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except NetworkConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    _write_agent_audit(user, action="network.deployment.update", bot_id="network_policy",
+                       metadata={"version": result["version"], "extension_origin_count": len(policy.extension_private_origins),
+                                 "web_origin_count": len(policy.web_private_origins)})
+    return result
 
 
 @router.get("/config")
@@ -953,9 +1014,9 @@ def save_llm_config(payload: LLMConfigPayload, _user=Depends(require_admin)):
         base_url=payload.base_url.strip(),
         api_key=api_key,
         temperature=payload.temperature,
-        max_steps=payload.max_steps if payload.max_steps and payload.max_steps >= 5 else 30,
-        context_budget=payload.context_budget if payload.context_budget and payload.context_budget >= 4000 else 32000,
-        max_context_turns=payload.max_context_turns if payload.max_context_turns and payload.max_context_turns >= 5 else 25,
+        max_steps=payload.max_steps if payload.max_steps is not None else 30,
+        context_budget=payload.context_budget if payload.context_budget is not None else 32000,
+        max_context_turns=payload.max_context_turns if payload.max_context_turns is not None else 25,
     )
     bot_manager.save_llm_config(new_cfg)
     return {"success": True, "config": bot_manager.get_masked_llm_config()}
@@ -991,7 +1052,7 @@ def _is_official_model_base_url(provider: str, base_url: str) -> bool:
 
 
 def _validate_model_override_for_persistence(model_override: Optional[Dict[str, Any]], user: CurrentUser) -> Optional[Dict[str, Any]]:
-    """BOT 持久化前校验自定义模型地址：URL 安全 + 非管理员必须自带 API Key。"""
+    """智能体持久化前校验自定义模型地址：URL 安全 + 非管理员必须自带 API Key。"""
     if not model_override:
         return model_override
     base_url = str(model_override.get("base_url") or "").strip()
@@ -1003,7 +1064,7 @@ def _validate_model_override_for_persistence(model_override: Optional[Dict[str, 
     if not user.is_admin and not trusted_target:
         api_key = str(model_override.get("api_key") or "").strip()
         if not api_key or "..." in api_key:
-            raise HTTPException(status_code=403, detail="普通用户使用自定义模型地址时必须在 BOT 模型配置中提供自己的 API Key")
+            raise HTTPException(status_code=403, detail="普通用户使用自定义模型地址时必须在智能体模型配置中提供自己的 API Key")
     return model_override
 
 
@@ -1184,7 +1245,7 @@ def create_bot(payload: CreateBotPayload, user: CurrentUser = Depends(current_us
             target_suggested_prompts = profile.get("suggested_prompts", [])
 
     if not target_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(target_id)):
-        raise HTTPException(status_code=422, detail="BOT ID 只能包含字母、数字、下划线和连字符，长度为 1-64")
+        raise HTTPException(status_code=422, detail="智能体 ID 只能包含字母、数字、下划线和连字符，长度为 1-64")
 
     # 持久化前强制校验自定义模型地址（SSRF 守卫 + 非管理员自带 Key）
     _validate_model_override_for_persistence(payload.model_override, user)
@@ -1215,7 +1276,7 @@ def create_bot(payload: CreateBotPayload, user: CurrentUser = Depends(current_us
         except BotIdConflict:
             continue
     if bot is None:
-        raise HTTPException(status_code=409, detail="BOT ID 创建冲突，请稍后重试")
+        raise HTTPException(status_code=409, detail="智能体 ID 创建冲突，请稍后重试")
     return {"success": True, "bot": _format_bot_response(bot)}
 
 
@@ -1223,7 +1284,7 @@ def _format_bot_response(bot):
     """格式化智能体返回体，包含记忆、技能与实时合成的系统提示词以及四层分级记忆运行期透视"""
     data = bot.model_dump()
     data["permissions"] = {"can_edit_definition": bot_manager.can_edit_bot_definition(bot)}
-    data["skills"] = [s.model_dump() for s in bot_manager.list_skills(bot.id)]
+    data["script_skills"] = [s.model_dump() for s in bot_manager.list_script_skills(bot.id)]
     data["memories"] = [m.model_dump() for m in bot_manager.list_memories(bot.id)]
     data["history_count"] = len(bot_manager.get_history(bot.id))
     data["assembled_prompt"] = agent_engine.assemble_system_prompt(bot)
@@ -1251,13 +1312,13 @@ def _format_bot_response(bot):
             manager=bot_manager,
             uploads_dir=uploads_dir,
             context_budget=effective_budget,
-            max_context_turns=effective_turns
+            max_context_turns=effective_turns,
+            exclude_current_user=False,
         )
 
         working_limit = effective_turns
         recent_slice = history[-working_limit:] if len(history) > working_limit else history
-        dialogue_slice = recent_slice[:-1] if (dialogue_slice := recent_slice) and len(recent_slice) > 1 else recent_slice
-        working_turns_texts = memory_manager.build_working_memory(dialogue_slice, char_budget=effective_budget)
+        working_turns_texts = memory_manager.build_working_memory(recent_slice, char_budget=effective_budget)
         working_chars = sum(len(t) for t in working_turns_texts)
 
         data["hierarchical_memory"] = {
@@ -1304,12 +1365,12 @@ def transfer_bot_ownership(
     payload: TransferBotOwnershipPayload,
     user: CurrentUser = Depends(current_user),
 ):
-    """管理员显式认领/转移历史 ownerless 私有 Bot；不根据请求者自动猜测归属。"""
+    """管理员显式认领/转移历史 ownerless 私有智能体；不根据请求者自动猜测归属。"""
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     if bot.visibility == "public":
-        raise HTTPException(status_code=400, detail="公共 BOT 无需设置 owner")
+        raise HTTPException(status_code=400, detail="公共智能体无需设置 owner")
     bot.owner_id = payload.owner_id.strip()
     bot_manager.save_bot(bot)
     _write_agent_audit(
@@ -1327,10 +1388,10 @@ def migrate_bot_legacy_state(
     payload: LegacyStateMigrationPayload,
     user: CurrentUser = Depends(current_user),
 ):
-    """管理员将无法自动归属的认证前 BOT 状态迁移给明确 subject。"""
+    """管理员将无法自动归属的认证前智能体状态迁移给明确 subject。"""
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     try:
         bot_manager.migrate_legacy_state(bot_id, payload.target_user_id.strip())
     except ValueError as exc:
@@ -1417,7 +1478,9 @@ def get_bot_history(
 @router.delete("/bots/{bot_id}/history", dependencies=[Depends(require_bot_access)])
 def clear_bot_history(bot_id: str, delete_files: bool = Query(default=True), user: CurrentUser = Depends(current_user)):
     """清空会话历史并同步清理物理磁盘上的上传附件"""
-    bot_manager.clear_history(bot_id, delete_files=delete_files, user_id=user.subject)
+    with bot_manager._history_storage_lock(bot_id, user.subject):
+        agent_run_manager.stop_run(bot_id, user.subject, user.issuer, user.tenant_id)
+        bot_manager.clear_history(bot_id, delete_files=delete_files, user_id=user.subject)
     return {"success": True}
 
 
@@ -1513,6 +1576,7 @@ def list_all_active_runs(user: CurrentUser = Depends(current_user)):
             user.subject,
             user.issuer,
             user.tenant_id,
+            is_admin=user.is_admin,
         )
     }
 
@@ -1530,7 +1594,7 @@ async def upload_bot_file(
     """
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
 
     bot_manager.ensure_legacy_state(bot_id)
     bot_dir = bot_manager._runtime_dir(bot_id)
@@ -1888,21 +1952,23 @@ def export_all_bot_files(
     import zipfile
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
 
-    bot_manager.ensure_legacy_state(bot_id)
-    bot_dir = bot_manager._runtime_dir(bot_id)
+    bot_manager.ensure_legacy_state(bot_id, user.subject)
+    bot_dir = bot_manager._runtime_dir(bot_id, user.subject)
     uploads_dir = os.path.join(bot_dir, "uploads")
-    try:
-        upload_names = os.listdir(uploads_dir) if os.path.exists(uploads_dir) else []
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail="读取文件目录失败") from exc
-    if not upload_names:
+    scope = bot_manager._metadata_scope(bot_id, user_id=user.subject, bot=bot)
+    records = bot_manager.metadata_store.list_files(bot_id, **scope)
+    if not records:
         raise HTTPException(status_code=404, detail="该智能体当前暂无任何产出物或文件")
 
     export_files: list[tuple[str, str, int]] = []
     total_bytes = 0
-    for fn in sorted(upload_names):
+    for record in sorted(records, key=lambda item: str(item["stored_name"])):
+        fn = str(record["stored_name"])
+        if (record is None or fn != os.path.basename(fn) or fn.startswith((".", "_"))
+                or fn.lower().endswith((".tmp", ".bin"))):
+            continue
         # Stop before touching any further directory entries once the count
         # quota is reached; the archive is intentionally a bounded prefix.
         if len(export_files) >= MAX_AGENT_FILES_PER_BOT:
@@ -1913,6 +1979,15 @@ def export_all_bot_files(
             if os.path.islink(fp) or not os.path.isfile(fp):
                 continue
             size = os.path.getsize(fp)
+            if size != int(record["size_bytes"] or 0):
+                continue
+            if record.get("sha256"):
+                digest = hashlib.sha256()
+                with open(fp, "rb") as verified:
+                    for chunk in iter(lambda: verified.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                if digest.hexdigest() != record["sha256"]:
+                    continue
         except OSError as exc:
             raise HTTPException(status_code=500, detail="读取待导出文件失败") from exc
         if total_bytes + size > MAX_AGENT_EXPORT_BYTES:
@@ -1920,7 +1995,7 @@ def export_all_bot_files(
             # recoverable even after it crosses the aggregate budget.  The
             # archive-size check below still protects the response itself.
             break
-        export_files.append((fn, fp, size))
+        export_files.append((str(record["original_name"] or fn), fp, size))
         total_bytes += size
     if not export_files:
         _write_agent_audit(
@@ -1941,8 +2016,7 @@ def export_all_bot_files(
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
             used_names = set()
             for fn, fp, _size in export_files:
-                clean_name = re.sub(r"^f_\d+_", "", fn)
-                arc_name = _unique_archive_name(clean_name, used_names)
+                arc_name = _unique_archive_name(fn, used_names)
                 zf.write(fp, arcname=arc_name)
                 if tmp.tell() > MAX_AGENT_EXPORT_BYTES:
                     raise HTTPException(status_code=413, detail="导出文件压缩结果超过 100 MiB 安全上限")
@@ -2027,11 +2101,11 @@ def get_bot_active_run(bot_id: str, user: CurrentUser = Depends(current_user)):
 @router.post("/bots/{bot_id}/chat", dependencies=[Depends(require_bot_access)])
 async def chat_with_bot_stream(bot_id: str, payload: ChatPayload, user: CurrentUser = Depends(current_user)):
     """
-    与指定 BOT 进行流式对话 (后台解耦执行，支持断线恢复与刷新重连)
+    与指定智能体进行流式对话 (后台解耦执行，支持断线恢复与刷新重连)
     """
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
 
     # 启动/复用后台执行任务
     raw_attachments = []
@@ -2068,36 +2142,40 @@ async def regenerate_bot_stream(bot_id: str, user: CurrentUser = Depends(current
     """
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
 
-    last_user = bot_manager.get_last_user_message(bot_id, user_id=user.subject)
-    if not last_user:
-        raise HTTPException(status_code=400, detail="当前暂无用户历史消息，无法重新生成")
+    with bot_manager._history_storage_lock(bot_id, user.subject):
+        agent_run_manager.stop_run(bot_id, user.subject, user.issuer, user.tenant_id)
+        last_user = bot_manager.get_last_user_message(bot_id, user_id=user.subject)
+        if not last_user:
+            raise HTTPException(status_code=400, detail="当前暂无用户历史消息，无法重新生成")
 
-    # 弹出上一次的助手回答
-    bot_manager.pop_last_assistant_message(bot_id, user_id=user.subject)
+        # 弹出上一次的助手回答
+        bot_manager.pop_last_assistant_message(bot_id, user_id=user.subject)
 
-    attachments = last_user.get("metadata", {}).get("attachments")
-    run = agent_run_manager.start_run(
-        bot_id=bot_id,
-        user_message=last_user.get("content", ""),
-        engine=agent_engine,
-        bot_manager=bot_manager,
-        attachments=attachments,
-        skip_user_append=True,
-        user_id=user.subject,
-        is_admin=user.is_admin,
-        is_operator=user.is_operator,
-        issuer=user.issuer,
-        tenant_id=user.tenant_id,
-    )
+        attachments = last_user.get("metadata", {}).get("attachments")
+        run = agent_run_manager.start_run(
+            bot_id=bot_id,
+            user_message=last_user.get("content", ""),
+            engine=agent_engine,
+            bot_manager=bot_manager,
+            attachments=attachments,
+            skip_user_append=True,
+            user_id=user.subject,
+            is_admin=user.is_admin,
+            is_operator=user.is_operator,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
     return _stream_run_sse(run)
 
 
 @router.post("/bots/{bot_id}/truncate-history", dependencies=[Depends(require_bot_access)])
 def truncate_bot_history(bot_id: str, payload: TruncateHistoryPayload, user: CurrentUser = Depends(current_user)):
     """截断会话历史至指定消息 ID（保留该消息及之前内容，用于编辑重发前的回滚）"""
-    ok = bot_manager.truncate_history(bot_id, payload.message_id, user_id=user.subject)
+    with bot_manager._history_storage_lock(bot_id, user.subject):
+        agent_run_manager.stop_run(bot_id, user.subject, user.issuer, user.tenant_id)
+        ok = bot_manager.truncate_history(bot_id, payload.message_id, user_id=user.subject)
     if not ok:
         raise HTTPException(status_code=404, detail="未找到指定的消息 ID")
     return {"success": True}
@@ -2143,6 +2221,32 @@ def resolve_bot_approval(bot_id: str, approval_id: str, payload: ApprovalDecisio
     if not ok:
         raise HTTPException(status_code=404, detail="未找到对应的待审批高危操作或已超时关闭")
     return {"success": True, "approval_id": approval_id, "decision": payload.decision}
+
+
+@router.post("/bots/{bot_id}/questions/{question_id}", dependencies=[Depends(require_bot_access)])
+def resolve_bot_question(bot_id: str, question_id: str, payload: QuestionResponsePayload, user: CurrentUser = Depends(current_user)):
+    """回答智能体在本轮对话中提出的问题；只有发起本轮对话的用户可以回答，先到先得。"""
+    try:
+        outcome = agent_run_manager.resolve_question(
+            bot_id,
+            payload.run_id,
+            question_id,
+            payload.action,
+            answers=[item.model_dump() for item in payload.answers],
+            text=payload.text,
+            user_id=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
+    except QuestionValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if outcome == "not_found":
+        raise HTTPException(status_code=404, detail="未找到进行中的对话，提问可能已结束")
+    if outcome == "forbidden":
+        raise HTTPException(status_code=403, detail="只有发起本轮对话的用户可以回答该问题")
+    if outcome == "conflict":
+        raise HTTPException(status_code=409, detail="该问题已被回答、已超时或已取消")
+    return {"success": True, "question_id": question_id, "action": payload.action}
 
 
 @router.get("/bots/{bot_id}/export", dependencies=[Depends(require_bot_access)])
@@ -2388,7 +2492,7 @@ def export_bot_chat(
                     <div>
                         <h1 style="margin: 0; font-size: 20px; font-weight: 800; color: #0f172a;">TIM 智能体排障分析报告</h1>
                         <p style="margin: 4px 0 0; font-size: 13px; color: #64748b;">
-                            智能体: <strong>{html_lib.escape(bot.name)}</strong> ({html_lib.escape(bot.id)})
+                            BOT: <strong>{html_lib.escape(bot.name)}</strong> ({html_lib.escape(bot.id)})
                         </p>
                     </div>
                 </div>
@@ -2482,7 +2586,7 @@ def export_bot_chat(
         f"# 📋 TIM 智能体排障分析报告 - {bot.name}",
         "",
         f"> **生成时间**: {export_time}  ",
-        f"> **智能体**: {bot.avatar} **{bot.name}** (`{bot.id}`)  ",
+        f"> **BOT**: {bot.avatar} **{bot.name}** (`{bot.id}`)  ",
         f"> **职责定位**: {bot.description or '腾讯云 IM 全能业务技术支持'}  ",
         f"> **累计会话**: 共计 {len(history)} 条排障与操作记录  ",
         "",
@@ -2561,7 +2665,7 @@ def export_bot_chat(
 # -------------------------------------------------------------
 @router.get("/bots/{bot_id}/memory", dependencies=[Depends(require_bot_access)])
 def list_bot_memories(bot_id: str):
-    """获取指定 BOT 的长期记忆"""
+    """获取指定智能体的长期记忆"""
     return {"memories": [m.model_dump() for m in bot_manager.list_memories(bot_id)]}
 
 
@@ -2584,10 +2688,10 @@ def delete_memory(bot_id: str, key: str):
 # -------------------------------------------------------------
 @router.get("/bots/{bot_id}/guidelines", dependencies=[Depends(require_bot_access)])
 def list_bot_guidelines(bot_id: str):
-    """获取指定 BOT 的提示词自我强化准则"""
+    """获取指定智能体的提示词自我强化准则"""
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     return {"guidelines": [g.model_dump() for g in bot.learned_guidelines]}
 
 
@@ -2596,7 +2700,7 @@ def add_guideline(bot_id: str, payload: GuidelinePayload):
     """手动或代添加行为准则"""
     g = bot_manager.add_learned_guideline(bot_id, payload.instruction, payload.reason or "")
     if not g:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     return {"success": True, "guideline": g.model_dump()}
 
 
@@ -2610,50 +2714,129 @@ def delete_guideline(bot_id: str, guideline_id: str):
 # -------------------------------------------------------------
 # 自编技能库管理 (Skills)
 # -------------------------------------------------------------
-@router.get("/bots/{bot_id}/skills", dependencies=[Depends(require_bot_access)])
+@router.get("/bots/{bot_id}/script-skills", dependencies=[Depends(require_bot_access)])
 def list_bot_skills(bot_id: str):
-    """获取指定 BOT 沉淀的技能列表"""
-    skills = bot_manager.list_skills(bot_id)
-    return {"skills": [s.model_dump() for s in skills]}
+    """获取指定智能体沉淀的技能列表"""
+    skills = bot_manager.list_script_skills(bot_id)
+    return {"script_skills": [s.model_dump() for s in skills]}
 
 
-@router.post("/bots/{bot_id}/skills", dependencies=[Depends(require_bot_access)])
-def create_or_save_skill(bot_id: str, payload: SaveSkillPayload):
-    """用户或前端一键将验证通过的脚本沉淀为专属技能"""
+@router.post("/bots/{bot_id}/script-skills", dependencies=[Depends(require_bot_access)])
+def create_or_save_script_skill(bot_id: str, payload: SaveScriptSkillPayload):
+    """保存通过静态检查的脚本；保存不代表业务验证通过。"""
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     try:
         _validate_skill_ast(payload.python_code)
     except (SyntaxError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=f"技能代码预检失败: {exc}") from exc
     try:
-        skill = bot_manager.save_skill(
+        skill = bot_manager.save_script_skill(
             bot_id=bot_id,
             name=payload.name,
             description=payload.description,
             code=payload.python_code,
-            input_schema=payload.input_schema
+            input_schema=payload.input_schema,
+            schema_format=payload.schema_format,
+            expected_revision=payload.expected_revision,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        from core.extensions.store import ExtensionConflict
+        raise HTTPException(status_code=409 if isinstance(exc, ExtensionConflict) else 422, detail=str(exc)) from exc
     return {"success": True, "skill": skill.model_dump()}
 
 
-@router.get("/bots/{bot_id}/skills/{name}", dependencies=[Depends(require_bot_access)])
+@router.get("/bots/{bot_id}/script-skills/{name}", dependencies=[Depends(require_bot_access)])
 def get_bot_skill(bot_id: str, name: str):
     """获取指定技能代码与入参"""
-    skill = bot_manager.get_skill(bot_id, name)
+    skill = bot_manager.get_script_skill(bot_id, name)
     if not skill:
         raise HTTPException(status_code=404, detail="技能不存在")
     return {"skill": skill.model_dump()}
 
 
-@router.post("/bots/{bot_id}/skills/{name}/run", dependencies=[Depends(require_bot_access), Depends(require_operator)])
-def run_bot_skill(bot_id: str, name: str, payload: RunSkillPayload, _user=Depends(require_operator)):
+class RollbackSkillPayload(BaseModel):
+    revision: int = Field(ge=1)
+    expected_revision: int = Field(ge=1)
+
+
+@router.get("/bots/{bot_id}/script-skills/{name}/versions", dependencies=[Depends(require_bot_access)])
+def list_bot_skill_versions(bot_id: str, name: str):
+    return {"versions": [
+        {key: value for key, value in version.items() if key not in {"code_uri", "code_sha256"}}
+        for version in bot_manager.list_script_skill_versions(bot_id, name)
+    ]}
+
+
+@router.get("/bots/{bot_id}/script-skills/{name}/versions/{revision}", dependencies=[Depends(require_bot_access)])
+def read_script_skill_version(bot_id: str, name: str, revision: int):
+    from core.extensions.skill_review import script_skill_version
+    from core.extensions.store import ExtensionNotFound
+
+    try:
+        with bot_manager._history_storage_lock(bot_id):
+            version, code = script_skill_version(bot_manager, bot_id, name, revision)
+        return {"skill": {**{key: value for key, value in version.items() if key not in {"code_uri", "code_sha256"}}, "code": code}}
+    except ExtensionNotFound as exc:
+        raise HTTPException(404, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
+
+@router.post("/bots/{bot_id}/script-skills/{name}/rollback", dependencies=[Depends(require_bot_access)])
+def rollback_bot_skill(bot_id: str, name: str, payload: RollbackSkillPayload):
+    from core.extensions.store import ExtensionConflict
+    try:
+        skill = bot_manager.rollback_script_skill(bot_id, name, payload.revision, payload.expected_revision)
+        return {"success": True, "skill": skill.model_dump()}
+    except ValueError as exc:
+        raise HTTPException(status_code=409 if isinstance(exc, ExtensionConflict) else 422, detail=str(exc)) from exc
+
+
+@router.delete("/bots/{bot_id}/script-skills/{name}/versions/{revision}", dependencies=[Depends(require_bot_access)])
+def archive_bot_skill_version(bot_id: str, name: str, revision: int):
+    """Explicitly release one historical script version; keep the current one."""
+    if revision < 1:
+        raise HTTPException(status_code=422, detail="版本必须为正整数")
+    try:
+        bot_manager.archive_script_skill_version(bot_id, name, revision)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"success": True}
+
+
+@router.get("/bots/{bot_id}/script-skills/{name}/package-draft", dependencies=[Depends(require_bot_access)])
+def script_skill_package_draft(bot_id: str, name: str, revision: int = Query(ge=1)):
+    from core.extensions.skill_review import script_skill_version
+    from core.extensions.store import ExtensionNotFound
+    try:
+        with bot_manager._history_storage_lock(bot_id):
+            metadata, code = script_skill_version(bot_manager, bot_id, name, revision)
+    except ExtensionNotFound as exc:
+        raise HTTPException(404, str(exc)) from None
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from None
+    from core.extensions.bundles import package_name_from
+    package_name = package_name_from(name)
+    markdown = ("---\nname: " + json.dumps(package_name, ensure_ascii=False) + "\ndescription: "
+                + json.dumps(metadata.get("description") or name, ensure_ascii=False)
+                + "\n---\n\n# " + package_name + "\n\n调用 scripts/" + name + ".py；参数契约如下。\n\n```json\n"
+                + json.dumps({"schema_format": metadata.get("schema_format"), "input_schema": metadata.get("input_schema", {})},
+                             ensure_ascii=False, indent=2) + "\n```\n\n"
+                + "Python 使用平台受控运行时；包内文件通过 read_package_file(path, encoding='utf-8') 读取。\n"
+                + "发布前请检查说明、参数和平台工具依赖。\n")
+    return {"markdown": markdown, "files": {"scripts/" + name + ".py": code},
+            "source_revision": revision, "state": "draft"}
+
+
+@router.post("/bots/{bot_id}/script-skills/{name}/run", dependencies=[Depends(require_bot_access), Depends(require_operator)])
+def run_bot_skill(bot_id: str, name: str, payload: RunScriptSkillPayload, _user=Depends(require_operator)):
     """手动测试运行某个技能"""
     tim_client = TimClient()
-    from core.agent.tools import RunSkillTool
+    from core.agent.tools import RunScriptSkillTool
     # This standalone endpoint has no interactive AgentRun approval context.
     # High-risk cloud calls must therefore fail closed; normal calls remain usable.
     approved_paths = {
@@ -2680,20 +2863,20 @@ def run_bot_skill(bot_id: str, name: str, payload: RunSkillPayload, _user=Depend
         )
         return "approve" if accepted & approved_paths else "reject"
 
-    runner = RunSkillTool(
+    runner = RunScriptSkillTool(
         bot_id,
         bot_manager,
         tim_client,
         approval_requester=approve_specific_high_risk_call,
     )
-    res = runner.forward(name, payload.kwargs)
+    res = runner.run(name, payload.kwargs, expected_revision=payload.expected_revision)
     return res
 
 
-@router.delete("/bots/{bot_id}/skills/{name}", dependencies=[Depends(require_bot_access)])
+@router.delete("/bots/{bot_id}/script-skills/{name}", dependencies=[Depends(require_bot_access)])
 def delete_bot_skill(bot_id: str, name: str):
     """删除技能"""
-    ok = bot_manager.delete_skill(bot_id, name)
+    ok = bot_manager.delete_script_skill(bot_id, name)
     return {"success": ok}
 
 
@@ -2705,7 +2888,7 @@ def list_bot_knowledge_docs(bot_id: str):
     """获取指定智能体挂载的所有企业知识库与手册文档"""
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     docs = rag_manager.list_documents(bot_id)
     return {"docs": docs}
 
@@ -2718,7 +2901,7 @@ async def upload_bot_knowledge_doc(
     """上传并挂载业务规范文档/排障手册（支持 MD、TXT、DOCX、PDF、JSON、CSV）"""
     bot = bot_manager.get_bot(bot_id)
     if not bot:
-        raise HTTPException(status_code=404, detail="BOT 不存在")
+        raise HTTPException(status_code=404, detail="智能体不存在")
     filename = file.filename or "unknown_doc.txt"
     extension = os.path.splitext(filename)[1].lower()
     if extension == ".xls":

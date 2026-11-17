@@ -8,6 +8,8 @@
 | --- | --- | --- | --- |
 | [0001](0001-persistence-and-task-backend.md) | 持久化分层与任务后端演进 | Accepted（分阶段实施） | 2026-11-07 |
 | [0002](0002-tc-studio-namespace-compatibility.md) | TC Studio 命名空间迁移与 TIM 兼容窗口 | Accepted | 2026-11-08 |
+| [0003](0003-mcp-automatic-package-builds.md) | MCP 包自动准备与个人使用分层 | Accepted（标准公开 npm / wheel-only PyPI 已实现） | 2026-11-15 |
+| [0004](0004-script-skills-and-skill-packages.md) | 脚本技能、技能包与 MCP 的独立契约 | Accepted（已实现，本地验收通过） | 2026-11-17 |
 
 ## 状态说明
 

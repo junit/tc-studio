@@ -82,6 +82,8 @@ TC_STUDIO_NSJAIL_BIN=/usr/local/bin/nsjail
 TC_STUDIO_NSJAIL_ROOT=/opt/tc-studio/nsjail-rootfs
 TC_STUDIO_NSJAIL_PYTHON=/usr/bin/python3
 TC_STUDIO_NSJAIL_SECCOMP_POLICY=/opt/tc-studio/nsjail-python.policy
+# 常驻 nsjail worker 的寿命上限（秒），默认 3600；不能小于单步执行上限加 5 秒
+TC_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS=3600
 TC_STUDIO_CODE_EXECUTOR_MODE=nsjail
 ```
 

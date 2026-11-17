@@ -94,6 +94,8 @@ TC Studio 的智能体并非传统打字聊天的对话机器人，而是**以�
   基于 Hugging Face 开源 `smolagents` 思想架构，智能体直接编写并沙箱执行 Python 脚本来驱动腾讯云 427+ 个接口。相比传统固定 JSON Tool Calling，在多接口串接、条件分支判断与高频批量循环上具备压倒性灵活性与确定性。
 - **🛡️ 高危操作人机协同门禁（Human-in-the-Loop Consent Gate）**：
   当智能体在沙箱代码或直接工具调用中触发断流（`DropLiveStream`）、禁推封禁（`ForbidLiveStream`）、解散群组（`destroy_group`）、批量注销账号（`account_delete`）等高危操作时，执行引擎即时挂起并实时流式推送至前端。UI 弹出高危授权卡片展示涉及接口与受影响目标。用户可点击【批准执行】或【拒绝拦截】，从根源杜绝模型幻觉导致的不可逆灾难。
+- **向用户提问（`ask_user`）**：
+  缺少关键信息或存在多个代价不同的方案时，智能体可暂停本轮任务，向发起人提出 1-4 个选择题（每题 2-4 个选项，可填写“其他”）。只有发起本轮对话的用户可以作答，先到先得；用户也可以跳过，或直接在输入框里回复一段文字。每轮最多提问 3 次，每次最长等待 5 分钟，超时后智能体按稳妥默认方案继续；提问不能用于收集密码、令牌等凭据，也不替代高危操作审批。该能力只在交互式会话中启用，委派子任务和脚本技能中不可用；等待状态保存在进程内，服务重启后不会恢复。
 - **动态单点真实源提示词（Zero-Hardcoding SSoT Prompt）**：
   系统提示词不再硬编码任何静态接口数，由 `DynamicTimRegistry` 运行时动态检测并注入所有已挂载云产品与最新接口统计，确保新业务接入时提示词 100% 自动对齐。
 - **📖 轻量企业私有知识库挂载（RAG 检索增强）**：
@@ -191,7 +193,7 @@ TC Studio 的智能体并非传统打字聊天的对话机器人，而是**以�
 ├── data/                             # Blob/文件层与旧格式迁移源
 │   ├── bots/<bot>/uploads/           # 上传原件与生成文件
 │   ├── bots/<bot>/knowledge/files/   # RAG 原始文档
-│   ├── bots/<bot>/skills/*.py        # 技能源码
+│   ├── bots/<bot>/script_skills/*.py # 不可变脚本源码（公共智能体按身份分区）
 │   └── llm_config.json               # 本地模型配置（可能含密钥，需收紧权限）
 ├── docs/                             # 项目文档与展示资源
 │   ├── images/                       # 高清脱敏界面截图 (WebP / 压缩 PNG)
@@ -417,13 +419,39 @@ uv run --locked --no-dev uvicorn app:app --host 0.0.0.0 --port 8000 --workers 1
 
 主 CodeAgent 的代码执行通过独立的非 daemon worker、父子 JSON RPC、父端硬超时和进程组回收实现。带工具或文件能力的正常 Agent 路径使用 spawn + RPC，macOS/Windows 也使用该路径；仅无外部能力、单线程且支持 fork 的非 macOS POSIX 计算路径可使用 `fork`。
 
-模块导入集合由 `sandbox_policy.py` 显式固定；`run_skill` 保留独立且更窄的模块/属性策略。
+模块导入集合由 `sandbox_policy.py` 显式固定；`run_script_skill` 与技能包 Python 共享受控执行基础设施，各自的 Runner 负责权限、契约和资源边界。
+脚本技能用于当前智能体的个人自动化，技能包用于 SKILL.md 多文件复用；模型工具、能力开关和安装流程各自独立。
+当前入口见 [技能与 MCP 使用指南](docs/SKILLS_AND_MCP_SUPPORT.md)，破坏性命名切换见 [迁移说明](docs/SKILL_FORMS_MIGRATION.md)。
 文件、PDF、云 API、受控网页读取等统一由能力目录注册，按声明的上下文绑定到主会话、协同和技能 worker。
-网页读取默认关闭；需管理员批准精确域名后启用，仅 HTTPS/443，通过固定连接地址的 TLS 和可终止网络进程执行，
+网页读取默认关闭；管理员可在网络访问中选择指定网站或所有公网 HTTPS，配置允许/拒绝域名及子域通配。仅 HTTPS/443，通过固定连接地址的 TLS 和可终止网络进程执行，
 不跟随跳转、不下载文件、不携带凭据；并发和分钟配额通过 SQLite 跨服务进程共享。
-管理员可在“配置 → 能力权限 / 网页访问”在线启停已部署能力，与模型连接共用底部“保存更改”；[配置交互与保存边界](docs/AGENT_SETTINGS_UX.md)说明冲突及部分失败处理。策略存在 SQLite，新任务读取最新设置，
-任务及其子调用固定使用启动快照。新增执行代码/依赖仍需审查、锁定和部署。
+管理员可在“配置 → 能力权限 / 网络访问”在线启停已部署能力，与模型连接共用底部“保存更改”；[配置交互与保存边界](docs/AGENT_SETTINGS_UX.md)说明冲突及部分失败处理。网站规则存在 SQLite，后续网络请求及长流复核最新权限；其他能力仍按任务启动快照。新增执行代码/依赖仍需审查、锁定和部署。
+
+扩展网络也在同一页面管理。部署私网/Fake-IP 例外支持页面、[network.toml 示例](network.example.toml) 和环境变量，优先级为环境 > 文件 > SQLite > 默认；被部署锁定的字段在页面只读。配置入口、Docker 挂载、权限和验证边界见 [网络访问策略](docs/NETWORK_ACCESS_POLICY_DESIGN.md)。
 管理接口、单机多进程语义、实测证伪与扩展步骤见[沙箱能力与扩展约定](docs/SANDBOX_CAPABILITIES_AND_EXTENSION.md)。
+
+当前已在原有 Python 脚本技能之外提供标准 `SKILL.md` 包、个人安装/版本管理及 MCP 客户端；来源支持用户上传、编写与管理员精选固定版本，不承诺任意市场或所有运行时均可运行。
+E28 增加 GitLab 固定提交、固定 SHA-256 ZIP 与可选 Ed25519 来源校验，以及部署固定镜像/命令的 Bash/Node/CLI profile。来源升级只登记版本，容器脚本需每次确认；无网、无宿主挂载，产出登记当前会话。详见 [来源与运行时设计](docs/EXTENSION_SOURCE_RUNTIME_DESIGN.md)。E39 已恢复本机 Docker 存储并启用 MCP 容器执行，指定 MCP 测试镜像的真实 stdio 调用、隔离限制与清理通过；具体市场包及技能脚本环境仍需分别验收，见 [本机启用说明](docs/EXTENSION_OPERATIONS.md#本机开发实例启用mcp容器2026-11-14)。
+
+E29 增加个人连接的工作区 URI / 模型请求权限：默认关闭，Roots 只返回用户确认的 URI；Sampling 使用当前模型，仅发送已确认文本，结果再次确认后才返回外部服务。SQLite 共用并发与滚动尝试预算，兼容现代多轮及历史回调；详见 [资源权限与测试](docs/EXTENSION_CLIENT_RESOURCES_DESIGN.md)。不挂载宿主目录，不附带会话/知识库或开放模型工具。
+
+E30 将合成验证扩展到部署 profile 内的 Bash/Node/CLI 脚本：固定版本和运行时、本次明确确认、跨 worker 取消及个人 SQLite 历史。测试文件只检查输出边界，不加入用户会话；合成通过不代表真实业务认证。详见 [验证设计与回归矩阵](docs/EXTENSION_VALIDATION_DESIGN.md)，真实 Docker 仍待环境恢复后验收。
+发现页已在 E38 简化为搜索结果右侧直接“安装／添加”，完成后原地显示“已安装／已添加”。固定提交、包摘要和安全校验在后台执行。MCP 目录识别远程 HTTP/SSE 与 npm/PyPI 等 stdio 包，已有批准容器环境时自动匹配；未准备时明确说明原因，不伪装成 HTTP。私有来源仍使用各用户的加密令牌，保留模板撤销与下载发布校验。详见 [发现与安装操作](docs/EXTENSION_DISCOVERY_INSTALL.md) 及 [市场与私有来源](docs/EXTENSION_MARKETPLACE_DESIGN.md)。沿用 SQLite，无新依赖、Redis 或任意宿主包安装器。
+E44 新增 [通用 npm / PyPI 自动构建器](docs/MCP_AUTOMATIC_BUILD_DESIGN.md)：标准公开包一次添加，系统在受限 Docker 容器中锁依赖、校验下载并保存固定镜像，再创建个人连接。页面支持后台进度、取消、失败重试和关页恢复；也可直接填写包名和版本。单机多进程共享 SQLite 去重、排队与回收，不要求 Redis。需要 Docker 控制端权限；默认业务运行断网，特殊系统依赖、私有包及持久业务文件另行适配。当前支持受限的标准命令 JSON 预览导入，将可识别的 npm/PyPI 启动配置转换为受控构建请求；支持范围与限制见 [配置导入与运行版本说明](docs/MCP_CAPABILITIES_CLOSEOUT_2026-11-17.md)。准备成功后仍需读取和选择工具，不自动授予权限或升级软件。
+E40 修复根目录技能和内容完全相同的多目录技能副本被误判的问题。MCP 已添加连接默认进入“工具与使用”：连接并读取工具、勾选需要的工具，再一次保存并用于当前智能体；新建／修改连接支持“保存并连接”。日常使用不要求启动监听或配置本机运行环境。缺凭据、网络拒绝及工具未选择有具体下一步，写操作仍逐次确认。详见 [MCP 使用指南](docs/MCP_SETUP_GUIDE.md) 和 [WeKnora 流程复核](docs/MCP_USABILITY_REVIEW.md)。
+本地开发实例另已准备 [两个可以直接试用的 MCP 示例](docs/MCP_WORKING_EXAMPLES.md)：微软官方文档（HTTP）和官方时间服务（stdio），已关联“普通聊天”，真实模型会话及两端工具调用均通过，全程无需监听。时间服务的固定版本与容器构建脚本在 `examples/mcp/time-server/`，不作为主应用的必需依赖。
+当前支持范围、用户自行安装与授权、传输/认证覆盖和单机多进程路线见 [Skills 与 MCP 支持范围及扩展方案](docs/SKILLS_AND_MCP_SUPPORT.md)。
+官方 SDK、WeKnora 产品流程、现成客户端/网关与技能生态的复用取舍及最终建议见 [开源扩展选型调研](docs/EXTENSION_OPEN_SOURCE_SELECTION.md)。
+共享模板不保存个人凭据，公共 BOT 按用户使用个人连接和安装版本；MCP 补充输入通过会话表单显式答复、拒绝或取消，与工具操作审批分别处理。
+E42 将容量和通知管理移入管理员“更多 → MCP 诊断”；日常工具页没有监听操作。主动订阅仅用于排查目录／资源变更，展示服务实际确认的范围，目录变化仍需重新读取并审核工具。会话只在当前回复中显示执行中的外部调用进度和取消，不再常驻展示旧活动；无任务时不轮询活动。标准用法、stdio 一次准备与 Claude Code 等产品对照见 [MCP 使用指南](docs/MCP_SETUP_GUIDE.md) 及 [官方产品参考](docs/MCP_SESSION_PRODUCT_REFERENCE.md)。历史协议的周期核对不保证瞬态通知零丢失；本机双 HTTP worker 验证不替代最终 Docker 或生产验收。
+连接并发、有限等待、启动频率、退避/熔断和恢复探测由共享本机 SQLite 协调，随连接统一保存；20 秒短租约在 owner 失联后回收名额。运行状态只显示本人的已保存事实，未知写操作不会自动重放，详见 [MCP 容量与故障恢复](docs/EXTENSION_ADMISSION_DESIGN.md)。当前不需要 Redis。
+外部 MCP 可选择机器 Client Credentials、私钥 JWT、企业两步 ID-JAG；固定 AS/IdP、按个人连接加密凭据，企业 subject token 到期手工更新。远端撤销与本地清除为明确操作：先本地失效，服务商失败时显示部分/未知结果并允许短期主动重试，详见 [MCP 认证与撤销](docs/EXTENSION_AUTH_DESIGN.md)。真实供应商兼容仍需逐项验收。
+部署变量、个人授权、技能版本、受控 stdio 及存储/备份边界见 [扩展运行说明](docs/EXTENSION_OPERATIONS.md)，实际测试和未验范围见 [实施与验收记录](docs/EXTENSION_IMPLEMENTATION.md)。
+本期逐项交付见 [交付核对](docs/EXTENSION_COMPLETION_AUDIT.md)，当前集中 [已有功能收尾](docs/EXTENSION_CLOSEOUT.md)。企业授权自动登录与续期、云工作负载身份适配已按用户决定转入 [后续增强规划](docs/EXTENSION_ROADMAP.md)，不作为本期功能缺项。
+- [扩展管理操作与交互约定](docs/EXTENSION_UI_CONTRACT.md) · [E33 交互重构与边界复审](docs/EXTENSION_UX_REVIEW.md)
+- [E34：技能/MCP 分类、独立容量、操作记录与网络配置](docs/EXTENSION_INFORMATION_ARCHITECTURE.md)
+
+扩展管理导航、搜索故障、输入/上传边界和操作恢复的最新检查见 [Skills / MCP 交付复审](docs/EXTENSION_DELIVERY_REVIEW.md)，其中分别列出已证实的问题、修复和证伪项。
 
 Linux 生产、预发布环境必须使用 `nsjail`，并由部署提供最小 rootfs 与 seccomp-bpf（Kafel）策略文件：
 
@@ -437,7 +465,7 @@ export TC_STUDIO_NSJAIL_SECCOMP_POLICY=/opt/tc-studio/nsjail-python.policy
 uv run --locked --no-dev uvicorn app:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-nsjail worker 只接收工具名和 RPC 代理；云客户端、BotManager、AgentEngine 以及审批回调留在父进程。nsjail profile 应将应用代码与 Python 运行时以只读方式挂载，将 `/tmp` 设为临时文件系统，启用网络、PID/IPC/UTS 命名空间隔离，并设置 CPU、地址空间、文件描述符和墙钟时间上限。`TC_STUDIO_NSJAIL_SECCOMP_POLICY` 是宿主机上的 Kafel 策略文件路径。未安装 nsjail、未配置 rootfs 或缺少 seccomp 策略时，生产请求会 fail-closed；旧的 `TIM_NSJAIL_*` 变量仍可兼容读取。
+nsjail worker 只接收工具名和 RPC 代理；云客户端、BotManager、AgentEngine 以及审批回调留在父进程。nsjail profile 应将应用代码与 Python 运行时以只读方式挂载，将 `/tmp` 设为临时文件系统，启用网络、PID/IPC/UTS 命名空间隔离，并设置 CPU、地址空间、文件描述符和墙钟时间上限。`TC_STUDIO_NSJAIL_SECCOMP_POLICY` 是宿主机上的 Kafel 策略文件路径。nsjail 的 `--time_limit` 与 `RLIMIT_CPU` 限制的是整个常驻 worker 的寿命，由 `TC_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS` 控制（默认 3600 秒，不能小于单步执行上限加 5 秒）；单步代码超时由父进程计时，等待人工审批或回答提问的时间不计入单步上限。worker 到期退出后，下一步会自动重启并重新下发工具代理；若能力已执行但结果未能送回，模型会收到“该调用可能已经执行”的提示。未安装 nsjail、未配置 rootfs 或缺少 seccomp 策略时，生产请求会 fail-closed；旧的 `TIM_NSJAIL_*` 变量仍可兼容读取。
 
 macOS/Windows 生产环境没有本项目支持的 nsjail 部署契约。此时应显式设置 `TC_STUDIO_CODE_EXECUTOR_MODE=spawn`；历史配置 `fork` 也会被强制切换为 spawn + JSON RPC，并在启动时记录安全警告：子进程只拿工具名称和代理，真实工具调用留在父进程，超时、父死通知和进程树回收仍有效。该路径**不提供 nsjail 的操作系统级隔离**，没有 seccomp、namespace 或 rootfs 边界，不能宣称等同于沙箱；面向公网或高风险租户的生产部署应迁移到 Linux `nsjail`。旧的 `TIM_CODE_EXECUTOR_MODE` 仍可兼容读取。
 
@@ -458,7 +486,7 @@ TC Studio 前端为纯静态轻量单页应用（SPA），支持在请求头中�
   升级期间也会兼容读取旧的 `tim_access_token`，并附加到所有同源 `/api/` 请求中；
 * **生产推荐架构**：TC Studio 本身不内置 OAuth 授权码重定向页面。生产环境推荐前置部署 **[oauth2-proxy](https://oauth2-proxy.github.io/oauth2-proxy/)**、API 网关（如 APISIX/Traefik）或企业反向代理：
   ```text
-  [ 浏览器客户端 ] 
+  [ 浏览器客户端 ]
          │
          ▼
   [ oauth2-proxy / SSO 网关 ] ── (未登录跳 Keycloak 登录页，登录后注入 Bearer Token)
@@ -540,16 +568,17 @@ PYTHONPATH=. python scripts/acceptance_http_multiprocess.py --work-dir /var/lib/
 当前阶段不强制引入 Redis。Redis 只在多主机、多 Pod、跨实例队列或实时事件广播成为需求时加入；PostgreSQL 仍是未来事实数据库，Redis 不能替代它。
 
 批处理事实、任务事件、幂等、租约和结果索引可以跨进程从 SQLite 读取。AgentRun、
-审批等待、`/chat` 对话上下文、`/chat/stream` 的实时连接状态以及 sandbox
+审批与提问等待、`/chat` 对话上下文、`/chat/stream` 的实时连接状态以及 sandbox
 运行句柄仍保存在进程内；单机多实例部署时，这些请求必须通过反向代理固定到同一
 实例，不能把批处理的跨进程验收结果解释成 Agent 实时会话已经跨进程共享。
 
 截至 2026-11-09，单机多进程 Linux 验收已覆盖 SQLite WAL/权限、并发幂等、跨进程
 pause/resume/stop、真实 Worker `SIGKILL` 后的 `UNKNOWN` 保护、结果文件故障拒绝、
 只读数据库拒绝写入，以及两个独立 Uvicorn 实例的 HTTP 状态可见性。详细证据见
-[Linux 单机多进程验收记录](docs/operations/linux-single-host-acceptance-2026-11-07.md)；
-本次全量回归为 `332 passed`，并额外完成了 Docker 镜像构建、Compose 健康检查和
+[Linux 单机多进程验收记录](docs/operations/linux-single-host-acceptance-2026-11-07.md)。
+上述持久化阶段的历史全量回归为 `332 passed`，另有当批 Docker 镜像构建、Compose 健康检查和
 UID 1000 降权强故障探针；这不包含 OIDC、真实腾讯云副作用、多主机或多 Pod 验收。
+后续 Skills/MCP 的源码变化、当前测试及未验范围单列于[扩展实施记录](docs/EXTENSION_IMPLEMENTATION.md)，不沿用这批历史通过数或镜像。
 
 ---
 

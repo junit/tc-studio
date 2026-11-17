@@ -1,0 +1,5 @@
+# Additional packages for the official time server; the base image supplies
+# TC Studio's locked mcp, pydantic and tzdata dependencies. prepare.py resolves
+# that local base image to its immutable SHA-256 before building offline.
+mcp-server-time @ https://files.pythonhosted.org/packages/b7/5a/a7044a3406b1e1ed0a80b748f15821e7993553cc9b81ec02e5eb99bd47ce/mcp_server_time-2026.11.11-py3-none-any.whl --hash=sha256:6b1605970a1e326b8a661f505b6a12e60e9292e233d08cad25c1b347f55f65a3
+tzlocal @ https://files.pythonhosted.org/packages/7b/c1/9be4e1a8a30db8729a86628073910e56f85aaf8a659e053f376a2e6ea5a8/tzlocal-5.4.5-py3-none-any.whl --hash=sha256:ecab534f6d65d9deb4c4ea52c121ab6dd5958e9b878e71dcb102578269752454

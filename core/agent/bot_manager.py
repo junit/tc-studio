@@ -165,6 +165,7 @@ class BotManager:
         # Locks are per runtime path; weak values avoid retaining one lock for
         # every short-lived authenticated session forever.
         self._history_locks: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
+        self._history_clear_epochs: dict[str, int] = {}
         self._history_file_lock_state = threading.local()
         os.makedirs(self.data_dir, mode=0o700, exist_ok=True)  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
         os.chmod(self.data_dir, 0o700)
@@ -2093,9 +2094,16 @@ class BotManager:
                     **scope,
                 )
 
+    def history_clear_epoch(self, bot_id: str, user_id: str | None = None) -> int:
+        runtime_dir = self._runtime_dir(bot_id, user_id)
+        with self._lock:
+            return int(self._history_clear_epochs.get(runtime_dir, 0))
+
     def clear_history(self, bot_id: str, delete_files: bool = True, user_id: str | None = None):
         with self._history_storage_lock(bot_id, user_id):
             with self._lock:
+                runtime_dir = self._runtime_dir(bot_id, user_id)
+                self._history_clear_epochs[runtime_dir] = self._history_clear_epochs.get(runtime_dir, 0) + 1
                 self.ensure_legacy_state(bot_id, user_id)
                 scope = self._migrate_legacy_history_if_needed(
                     bot_id,
@@ -2502,72 +2510,74 @@ class BotManager:
         - links: 智能体之间的协同调用拓扑边（频次、最后调用时间、最近任务摘要）
         - recent_events: 最近协同流水
         """
-        with self._lock:
-            bots = self.list_bots()
-            nodes = [
-                {
-                    "id": b["id"],
-                    "name": b.get("name", ""),
-                    "avatar": b.get("avatar", "🤖"),
-                    "description": b.get("description", ""),
-                    "script_skills_count": b.get("script_skills_count", 0),
-                    "runs_count": b.get("stats", {}).get("total_runs", 0) if b.get("stats") else 0,
-                    "is_default": b["id"] == "default_assistant"
-                }
-                for b in bots
-            ]
-            bot_map = {n["id"]: n for n in nodes}
-
-            # 聚合调用关系
-            events = self.get_orchestrations(limit=200, is_admin=True)
-            edge_map: dict[str, dict[str, Any]] = {}
-
-            for ev in events:
-                c_id = ev.get("caller_bot_id")
-                t_id = ev.get("target_bot_id")
-                if not c_id or not t_id or c_id == t_id:
-                    continue
-                edge_key = f"{c_id}->{t_id}"
-                if edge_key not in edge_map:
-                    edge_map[edge_key] = {
-                        "source": c_id,
-                        "target": t_id,
-                        "source_name": ev.get("caller_bot_name") or bot_map.get(c_id, {}).get("name", c_id),
-                        "target_name": ev.get("target_bot_name") or bot_map.get(t_id, {}).get("name", t_id),
-                        "calls_count": 0,
-                        "last_task": ev.get("task", ""),
-                        "last_status": ev.get("status", "success"),
-                        "last_timestamp": ev.get("timestamp", ""),
-                        "elapsed_seconds": ev.get("elapsed_seconds", 0)
-                    }
-                edge_map[edge_key]["calls_count"] += 1
-                if not edge_map[edge_key]["last_task"]:
-                    edge_map[edge_key]["last_task"] = ev.get("task", "")
-
-            # 确保即使尚无历史调用，若有 default_assistant 和其他专业 bot，也展示拓扑待命边
-            default_bot = next((b for b in bots if b["id"] == "default_assistant"), None)
-            if default_bot:
-                for b in bots:
-                    if b["id"] != "default_assistant":
-                        key = f"default_assistant->{b['id']}"
-                        if key not in edge_map:
-                            edge_map[key] = {
-                                "source": "default_assistant",
-                                "target": b["id"],
-                                "source_name": default_bot.get("name", "TIM 全能助手"),
-                                "target_name": b.get("name", ""),
-                                "calls_count": 0,
-                                "last_task": "协同就绪待命",
-                                "last_status": "ready",
-                                "last_timestamp": "",
-                                "elapsed_seconds": 0
-                            }
-
-            return {
-                "nodes": nodes,
-                "links": list(edge_map.values()),
-                "recent_events": events[:20]
+        # list_bots() acquires per-bot history storage locks; fetch snapshots
+        # before combining them so self._lock -> _history_storage_lock cannot
+        # invert append_history()'s _history_storage_lock -> self._lock order.
+        bots = self.list_bots()
+        events = self.get_orchestrations(limit=200, is_admin=True)
+        nodes = [
+            {
+                "id": b["id"],
+                "name": b.get("name", ""),
+                "avatar": b.get("avatar", "🤖"),
+                "description": b.get("description", ""),
+                "script_skills_count": b.get("script_skills_count", 0),
+                "runs_count": b.get("stats", {}).get("total_runs", 0) if b.get("stats") else 0,
+                "is_default": b["id"] == "default_assistant"
             }
+            for b in bots
+        ]
+        bot_map = {n["id"]: n for n in nodes}
+
+        # 聚合调用关系
+        edge_map: dict[str, dict[str, Any]] = {}
+
+        for ev in events:
+            c_id = ev.get("caller_bot_id")
+            t_id = ev.get("target_bot_id")
+            if not c_id or not t_id or c_id == t_id:
+                continue
+            edge_key = f"{c_id}->{t_id}"
+            if edge_key not in edge_map:
+                edge_map[edge_key] = {
+                    "source": c_id,
+                    "target": t_id,
+                    "source_name": ev.get("caller_bot_name") or bot_map.get(c_id, {}).get("name", c_id),
+                    "target_name": ev.get("target_bot_name") or bot_map.get(t_id, {}).get("name", t_id),
+                    "calls_count": 0,
+                    "last_task": ev.get("task", ""),
+                    "last_status": ev.get("status", "success"),
+                    "last_timestamp": ev.get("timestamp", ""),
+                    "elapsed_seconds": ev.get("elapsed_seconds", 0)
+                }
+            edge_map[edge_key]["calls_count"] += 1
+            if not edge_map[edge_key]["last_task"]:
+                edge_map[edge_key]["last_task"] = ev.get("task", "")
+
+        # 确保即使尚无历史调用，若有 default_assistant 和其他专业 bot，也展示拓扑待命边
+        default_bot = next((b for b in bots if b["id"] == "default_assistant"), None)
+        if default_bot:
+            for b in bots:
+                if b["id"] != "default_assistant":
+                    key = f"default_assistant->{b['id']}"
+                    if key not in edge_map:
+                        edge_map[key] = {
+                            "source": "default_assistant",
+                            "target": b["id"],
+                            "source_name": default_bot.get("name", "TIM 全能助手"),
+                            "target_name": b.get("name", ""),
+                            "calls_count": 0,
+                            "last_task": "协同就绪待命",
+                            "last_status": "ready",
+                            "last_timestamp": "",
+                            "elapsed_seconds": 0
+                        }
+
+        return {
+            "nodes": nodes,
+            "links": list(edge_map.values()),
+            "recent_events": events[:20]
+        }
 
 
 

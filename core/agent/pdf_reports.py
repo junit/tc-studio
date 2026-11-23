@@ -235,10 +235,10 @@ def render_pdf_report(title: str, content: str) -> bytes:
 
     def paragraph(text: str, kind: int = 0):
         # Escape first: even link-looking HTML and ReportLab tags remain text.
-        text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", text)
+        text = re.sub(r"\[([^\[\]\n]{1,500})\]\(([^)\s]{1,2000})\)", r"\1 (\2)", text)
         text = escape(text)
-        text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
-        text = re.sub(r"`([^`]+)`", r"\1", text)
+        text = re.sub(r"\*\*([^*]{1,1000})\*\*", r"\1", text)
+        text = re.sub(r"`([^`]{1,1000})`", r"\1", text)
         return Paragraph(text or " ", styles[kind])
 
     story = [paragraph(title, 1)]

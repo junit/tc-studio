@@ -258,6 +258,12 @@ class HierarchicalMemoryManager:
             )
             return existing.get("summary", "") if existing else ""
 
+        start_clear_epoch = (
+            manager.history_clear_epoch(bot_id)
+            if manager is not None and hasattr(manager, "history_clear_epoch")
+            else None
+        )
+
         existing_data = (
             self.get_session_summary(
                 bot_dir,
@@ -329,11 +335,31 @@ class HierarchicalMemoryManager:
                 "updated_at": datetime.now().isoformat()
             }
             store = self._metadata_store(bot_dir, manager)
-            store.upsert_summary(
-                bot_id=bot_id,
-                summary=save_payload,
-                **self._metadata_scope(bot_id, manager),
-            )
+            # If the conversation was cleared concurrently while summary
+            # generation ran outside the commit lock, do not resurrect a
+            # summary for a cleared history.
+            if manager is not None and hasattr(manager, "_history_storage_lock"):
+                with manager._history_storage_lock(bot_id):
+                    current_clear_epoch = (
+                        manager.history_clear_epoch(bot_id)
+                        if hasattr(manager, "history_clear_epoch")
+                        else None
+                    )
+                    if start_clear_epoch is not None and current_clear_epoch != start_clear_epoch:
+                        return ""
+                    if current_clear_epoch and not manager.get_history(bot_id, limit=1):
+                        return ""
+                    store.upsert_summary(
+                        bot_id=bot_id,
+                        summary=save_payload,
+                        **self._metadata_scope(bot_id, manager),
+                    )
+            else:
+                store.upsert_summary(
+                    bot_id=bot_id,
+                    summary=save_payload,
+                    **self._metadata_scope(bot_id, manager),
+                )
             with suppress(OSError):
                 os.remove(self._summary_file_path(bot_dir))
         except Exception as e:

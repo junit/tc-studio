@@ -21,7 +21,15 @@ def encode_message(message: dict[str, Any], max_bytes: int) -> bytes:
         if depth > 32 or budget[0] <= 0:
             raise ValueError("执行器 IPC 数据超过大小或嵌套深度上限")
         budget[0] -= 8
-        if value is None or isinstance(value, (bool, int)):
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            estimated_digits = max(1, (value.bit_length() + 2) // 3)
+            if estimated_digits > 4300:
+                raise ValueError("执行器 IPC 整数位数超过安全上限")
+            budget[0] -= estimated_digits
+            if budget[0] < 0:
+                raise ValueError("执行器 IPC 数据超过大小上限")
             return value
         if isinstance(value, float):
             if not math.isfinite(value):

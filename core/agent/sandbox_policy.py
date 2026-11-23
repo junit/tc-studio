@@ -1,5 +1,6 @@
 """Reviewed Python policies. Dependency defaults must not silently widen them."""
 
+import ast
 from types import MappingProxyType
 
 AGENT_IMPORTS = (
@@ -20,12 +21,42 @@ SKILL_MODULE_ATTRIBUTES = MappingProxyType({
 })
 SKILL_IMPORTS = frozenset(SKILL_MODULE_ATTRIBUTES)
 
+# Frame, generator, coroutine, traceback and function introspection attributes
+# do not use dunder names, so dunder-only filters miss them.
+BLOCKED_INTROSPECTION_ATTRIBUTES = frozenset({
+    "gi_frame", "gi_code", "gi_yieldfrom",
+    "cr_frame", "cr_code", "cr_await",
+    "ag_frame", "ag_code", "ag_await",
+    "tb_frame", "tb_next",
+    "f_back", "f_builtins", "f_code", "f_globals", "f_locals", "f_trace",
+    "co_consts", "func_globals", "func_code", "im_func", "im_self", "im_class",
+})
+
+
+def reject_blocked_introspection(code: str) -> None:
+    """Reject non-dunder frame/code introspection attributes before evaluation."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in BLOCKED_INTROSPECTION_ATTRIBUTES:
+            raise ValueError(f"安全拦截：禁止访问运行时内省属性 '{node.attr}'")
+
 
 def create_local_evaluator(imports, **kwargs):
-    from smolagents.local_python_executor import LocalPythonExecutor
+    from smolagents.local_python_executor import InterpreterError, LocalPythonExecutor
+
+    class _GuardedLocalPythonExecutor(LocalPythonExecutor):
+        def __call__(self, code_action: str):
+            try:
+                reject_blocked_introspection(code_action)
+            except ValueError as exc:
+                raise InterpreterError(str(exc)) from exc
+            return super().__call__(code_action)
 
     # LocalPythonExecutor adds BASE_BUILTIN_MODULES itself. Replace its resolved
     # list as well, so a dependency upgrade cannot add an unreviewed module.
-    evaluator = LocalPythonExecutor(list(imports), **kwargs)
+    evaluator = _GuardedLocalPythonExecutor(list(imports), **kwargs)
     evaluator.authorized_imports = list(dict.fromkeys((*AGENT_BASE_IMPORTS, *imports)))
     return evaluator

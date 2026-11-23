@@ -19,6 +19,7 @@ import weakref
 from collections.abc import Coroutine
 from contextlib import suppress
 from typing import Any, cast
+from urllib.parse import unquote
 
 from smolagents import Tool
 
@@ -29,11 +30,11 @@ from ..runtime_context import (
     runtime_is_operator,
     runtime_user_id,
 )
-from ..tim_client import TimClient
+from ..tim_client import TimClient, validate_tim_path
 from .bot_manager import BotIdConflict, BotManager
 from .constants import HIGH_RISK_API_KEYWORDS
 from .risk import api_identities, is_high_risk_api, resolve_api
-from .sandbox_policy import SKILL_IMPORTS, SKILL_MODULE_ATTRIBUTES
+from .sandbox_policy import BLOCKED_INTROSPECTION_ATTRIBUTES, SKILL_IMPORTS, SKILL_MODULE_ATTRIBUTES
 from .executor_transport import decode_message, encode_message
 from .file_capabilities import FILE_OPERATION, FileCapabilityBroker, RemoteFile
 
@@ -136,7 +137,22 @@ class CloudCallTool(Tool):
             api_meta = None
         bot_manager = _get_tool_dep(self, "bot_manager")
         high_risk_kws = bot_manager.get_high_risk_keywords() if bot_manager else HIGH_RISK_API_KEYWORDS
-        is_high_risk = is_high_risk_api(target_name, api_meta, high_risk_kws)
+        decoded_target = unquote(target_name)
+        normalized_live = decoded_target.removeprefix("live_")
+        risk_candidates = dict.fromkeys((target_name, decoded_target, normalized_live))
+        is_high_risk = any(
+            is_high_risk_api(candidate, api_meta, high_risk_kws)
+            for candidate in risk_candidates
+        )
+        if api_meta is None and any(ch in target_name for ch in ("%", "?", "#", "@", "\\", " ", "\t", "\r", "\n")) or (
+            api_meta is None and ".." in decoded_target
+        ):
+            return {
+                "ActionStatus": "CANCELLED",
+                "ErrorCode": -998,
+                "RequiredApprovalPath": target_name,
+                "ErrorInfo": "非法的未注册云 API 路径或 Action 名称，已拒绝执行。",
+            }
 
         # A destructive name that is absent from the registry has no
         # canonical metadata or payload schema.  Do not let an approval
@@ -250,13 +266,22 @@ class CloudCallTool(Tool):
                 # 智能兜底推断
                 svc = (service or "").lower().strip()
                 if svc == "live" or target_name.startswith("live_") or (len(target_name) > 0 and target_name[0].isupper()):
+                    live_action = target_name.removeprefix("live_")
+                    if not re.fullmatch(r"[A-Za-z0-9_]{1,128}", live_action):
+                        return {
+                            "ActionStatus": "CANCELLED",
+                            "ErrorCode": -998,
+                            "RequiredApprovalPath": target_name,
+                            "ErrorInfo": "非法的云直播 Action 名称，已拒绝执行。",
+                        }
                     res = cloud_client.tc3_client.invoke(
                         service="live",
-                        action=target_name.replace("live_", ""),
+                        action=live_action,
                         version="2018-08-01",
                         payload=clean_payload
                     )
                 else:
+                    validate_tim_path("", target_name)
                     tim_client = _get_tool_dep(self, "tim_client")
                     if tim_client:
                         res = tim_client.invoke("", target_name, clean_payload)
@@ -741,7 +766,7 @@ _SKILL_BLOCKED_ATTRIBUTES = frozenset({
     "__mro__",
     "__subclasses__",
     "__setattr__",
-})
+}) | BLOCKED_INTROSPECTION_ATTRIBUTES
 _SKILL_TIMEOUT_SECONDS = 25.0
 _SKILL_RLIMIT_AS_BYTES = 512 * 1024 * 1024
 _SKILL_RLIMIT_NOFILE = 128
@@ -787,10 +812,14 @@ def _validate_skill_ast(code: str) -> None:
                     raise ValueError(f"技能代码禁止导入模块 '{alias.name}'")
         elif isinstance(node, ast.ImportFrom):
             module = (node.module or "").split(".", 1)[0]
-            if module not in _SKILL_ALLOWED_IMPORTS:
+            if module not in _SKILL_ALLOWED_IMPORTS or node.module != module:
                 raise ValueError(f"技能代码禁止从模块 '{node.module}' 导入")
-            if any(alias.name.startswith("_") for alias in node.names):
-                raise ValueError(f"技能代码禁止从模块 '{node.module}' 导入内省属性")
+            allowed_attrs = _SAFE_MODULE_ATTRS.get(module, set())
+            for alias in node.names:
+                if alias.name == "*" or alias.name.startswith("_"):
+                    raise ValueError(f"技能代码禁止从模块 '{node.module}' 导入内省或通配属性")
+                if alias.name not in allowed_attrs:
+                    raise ValueError(f"技能代码禁止从模块 '{node.module}' 导入属性 '{alias.name}'")
         elif isinstance(node, ast.Name) and (
             node.id in _SKILL_BLOCKED_NAMES
             or (node.id.startswith("_") and node.id != "__name__")
@@ -948,21 +977,16 @@ def _skill_worker_entry(conn, code: str, args: dict, function_names: list, const
     try:
         with suppress(Exception):
             import resource
-            resource.setrlimit(resource.RLIMIT_CPU, (int(_SKILL_TIMEOUT_SECONDS) + 2, int(_SKILL_TIMEOUT_SECONDS) + 2))
-            resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024, 16 * 1024 * 1024))
-            resource.setrlimit(
-                resource.RLIMIT_AS,
-                (_SKILL_RLIMIT_AS_BYTES, _SKILL_RLIMIT_AS_BYTES),
-            )
-            resource.setrlimit(
-                resource.RLIMIT_NOFILE,
-                (_SKILL_RLIMIT_NOFILE, _SKILL_RLIMIT_NOFILE),
-            )
-            if hasattr(resource, "RLIMIT_NPROC"):
-                resource.setrlimit(
-                    resource.RLIMIT_NPROC,
-                    (_SKILL_RLIMIT_NPROC, _SKILL_RLIMIT_NPROC),
-                )
+            for limit_name, values in (
+                ("RLIMIT_CPU", (int(_SKILL_TIMEOUT_SECONDS) + 2, int(_SKILL_TIMEOUT_SECONDS) + 2)),
+                ("RLIMIT_FSIZE", (16 * 1024 * 1024, 16 * 1024 * 1024)),
+                ("RLIMIT_AS", (_SKILL_RLIMIT_AS_BYTES, _SKILL_RLIMIT_AS_BYTES)),
+                ("RLIMIT_NOFILE", (_SKILL_RLIMIT_NOFILE, _SKILL_RLIMIT_NOFILE)),
+                ("RLIMIT_NPROC", (_SKILL_RLIMIT_NPROC, _SKILL_RLIMIT_NPROC)),
+            ):
+                if hasattr(resource, limit_name):
+                    with suppress(Exception):
+                        resource.setrlimit(getattr(resource, limit_name), values)
 
         def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
             module = str(name).split(".", 1)[0]
@@ -1028,6 +1052,9 @@ class PythonScriptRunner:
 
 
     def _dispatch_skill_rpc(self, caller_tool: CloudCallTool, request: dict, *, scope=None, broker=None):
+        cancelled = runtime_capability_cancelled.get()
+        if cancelled and cancelled():
+            raise RuntimeError("任务已取消")
         name = request.get("name", "")
         args = request.get("args", ())
         kwargs = request.get("kwargs", {})
@@ -1787,20 +1814,26 @@ class AskUserTool(Tool):
     name = "ask_user"
     description = (
         "向发起本轮对话的用户提出 1-4 个选择题，并暂停执行直到用户作答（最长等待 5 分钟，每轮最多 3 次）。"
-        "只在以下情况使用：缺少无法自行查询或合理假设的关键信息；存在多个合理方案且选错代价高；需要用户偏好。"
+        "使用场景：缺少无法自行查询或合理假设的关键信息；存在多个合理方案且选错代价高；需要用户偏好；"
+        "用户明确要求访谈、拷问方案或逐轮问答（包括技能包要求提问后等待回答）。"
+        "访谈问题应通过此工具展示并等待回答，不要仅在最终回复里列出问卷。"
         "能通过工具、文档或稳妥默认值解决的问题不要问；不要用它确认高危操作（高危操作有独立审批）；"
         "绝不能用它收集密码、令牌、密钥等凭据。"
         "每题提供 2-4 个互斥且具体的选项，推荐项放在第一位并设 recommended=true；"
+        "question 只写不带题号的简短题干，不要在题干中重复列出选项或选项说明。"
+        "选项名称只放 options[].label，不带①②或1、2等序号；取舍说明只放 options[].description。"
+        "界面会自动显示题号和独立选项。"
         "界面会自动提供“其他”自由输入，不要自行添加“其他”选项。"
         "返回 dict：status 为 answered、skipped、replied、timeout、cancelled 或 unavailable；"
         "answers 为 [{question_id, question, selected: [选项文字], other}]；text 为用户直接回复的文字；message 为后续处理建议。"
-        "收到 skipped、timeout 或 unavailable 时不要重复提问，按最稳妥的默认方案继续，并在最终回复里说明假设。"
+        "收到 skipped、timeout 或 unavailable 时，本次运行停止追问，未回答事项继续待确认；"
+        "只能整理带有明确假设的草案，不能当作用户同意或定案。后续新运行补答后可继续访谈。"
     )
     inputs = {
         "questions": {
             "type": "array",
             "description": (
-                "问题列表，每项为 {'question': 完整问题, 'header': 可选的不超过 12 字短标签, "
+                "问题列表，每项为 {'question': 不含题号和选项列表的简短题干, 'header': 可选的不超过 12 字短标签, "
                 "'options': [{'label': 选项文字, 'description': 可选的取舍说明, 'recommended': 可选布尔}], "
                 "'multi_select': 可选布尔，默认单选}"
             ),

@@ -54,6 +54,9 @@ def _config_file_lock():
         return
 
     lock_path = f"{CONFIG_PATH}.lock"
+    config_dir = os.path.dirname(CONFIG_PATH)
+    if config_dir:
+        os.makedirs(config_dir, mode=0o700, exist_ok=True)
     with _open_config_lock_file(lock_path) as lock_file:
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
@@ -208,10 +211,13 @@ def _write_config_unlocked(new_config: dict) -> dict:
     }
     temp_path = None
     try:
+        config_dir = os.path.dirname(CONFIG_PATH)
+        if config_dir:
+            os.makedirs(config_dir, mode=0o700, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            dir=os.path.dirname(CONFIG_PATH),
+            dir=config_dir or ".",
             prefix=f".{os.path.basename(CONFIG_PATH)}.",
             suffix=".tmp",
             delete=False,

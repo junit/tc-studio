@@ -10,7 +10,7 @@ import json
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 
 
 class TencentCloudApi3Client:
@@ -26,8 +26,12 @@ class TencentCloudApi3Client:
 
     def _get_credentials(self) -> tuple:
         cfg = self.config
-        secret_id = cfg.get("tc_secret_id") or cfg.get("secret_id")
-        secret_key = cfg.get("tc_secret_key") or cfg.get("secret_key")
+        if cfg.get("tc_secret_id"):
+            secret_id = cfg.get("tc_secret_id")
+            secret_key = cfg.get("tc_secret_key")
+        else:
+            secret_id = cfg.get("secret_id")
+            secret_key = cfg.get("tc_secret_key") or cfg.get("secret_key")
         region = cfg.get("tc_region") or cfg.get("region", "ap-guangzhou")
         if not secret_id or not secret_key:
             raise ValueError("腾讯云 API 密钥 (SecretId 或 SecretKey) 未配置，请先在环境配置中填写")
@@ -215,8 +219,12 @@ class TencentCloudApi3Client:
         """
         生成预览模式信息 (包括 cURL 命令、请求头及报文)
         """
-        secret_id = self.config.get("tc_secret_id") or self.config.get("secret_id") or "AKID_PREVIEW_SECRET_ID"
-        secret_key = self.config.get("tc_secret_key") or self.config.get("secret_key") or "PREVIEW_SECRET_KEY"
+        if self.config.get("tc_secret_id"):
+            secret_id = self.config.get("tc_secret_id")
+            secret_key = self.config.get("tc_secret_key") or "PREVIEW_SECRET_KEY"
+        else:
+            secret_id = self.config.get("secret_id") or "AKID_PREVIEW_SECRET_ID"
+            secret_key = self.config.get("tc_secret_key") or self.config.get("secret_key") or "PREVIEW_SECRET_KEY"
         req_region = region or self.config.get("tc_region") or "ap-guangzhou"
         req_endpoint = self.clean_endpoint(endpoint, service=service)
 

@@ -53,6 +53,8 @@ def restore(backup_path: Path, database: str | None, *, force: bool) -> Path:
         temporary.unlink(missing_ok=True)
         raise RuntimeError("恢复后的 SQLite 完整性校验失败")
     os.chmod(temporary, 0o600)
+    for suffix in ("-wal", "-shm"):
+        Path(f"{target}{suffix}").unlink(missing_ok=True)
     os.replace(temporary, target)
     for suffix in ("-wal", "-shm"):
         Path(f"{target}{suffix}").unlink(missing_ok=True)

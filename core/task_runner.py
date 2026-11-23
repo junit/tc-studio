@@ -474,7 +474,14 @@ def _rewrite_legacy_history_unlocked(retained: list[dict]) -> None:
     _atomic_dump_json(HISTORY_PATH, retained, indent=2)
 
 
-def load_history() -> list[dict]:
+def load_history(
+    *,
+    issuer: str | None = None,
+    tenant_id: str | None = None,
+    owner_subject: str | None = None,
+    include_all: bool = True,
+    limit: int = MAX_CACHED_TASKS,
+) -> list[dict]:
     """Return task history from SQLite, importing legacy JSON only once per row.
 
     ``storage/history.json`` is now a migration/compatibility snapshot. It can
@@ -517,7 +524,13 @@ def load_history() -> list[dict]:
             }
         )
 
-    rows = store.list_batch_tasks(include_all=True, limit=MAX_CACHED_TASKS)
+    rows = store.list_batch_tasks(
+        owner_subject=owner_subject,
+        issuer=issuer,
+        tenant_id=tenant_id,
+        include_all=include_all,
+        limit=limit,
+    )
     return [
         _history_summary_from_row(row, legacy_by_id.get(str(row.get("task_id"))))
         for row in rows
@@ -634,10 +647,13 @@ def cleanup_orphan_task_results(max_age_seconds: int = ORPHAN_RESULTS_MAX_AGE_SE
     if not os.path.isdir(RESULTS_DIR):
         return 0
     try:
+        store = SqliteTaskStore(IDEMPOTENCY_DB_PATH)
+        # Ensure any legacy-only records are imported before collecting active IDs.
+        load_history()
         valid_ids = {
-            str(record.get("task_id"))
-            for record in load_history()
-            if isinstance(record, dict) and record.get("task_id")
+            str(row.get("task_id"))
+            for row in store.list_batch_tasks(include_all=True, limit=100_000)
+            if isinstance(row, dict) and row.get("task_id")
         }
         with _history_lock:
             valid_ids.update(
@@ -646,7 +662,8 @@ def cleanup_orphan_task_results(max_age_seconds: int = ORPHAN_RESULTS_MAX_AGE_SE
                 if isinstance(record, dict) and record.get("task_id")
             )
     except Exception:
-        valid_ids = set()
+        # Fail closed on DB read failure: never delete files when valid IDs are unknown.
+        return 0
     cutoff = time.time() - max(0, int(max_age_seconds))
     removed = 0
     try:
@@ -1625,9 +1642,11 @@ class TaskRunner:
                 return False
         if task.status in {"COMPLETED", "FAILED", "CANCELLED"}:
             return True
+        if task.idempotent_replay and task.status in {"RUNNING", "PAUSED"}:
+            return True
         with task._lock:
             if task._started or task._finalized:
-                return False
+                return bool(task.idempotent_replay and task.status in {"RUNNING", "PAUSED"})
             if task.status not in {"PENDING", "RESERVED"}:
                 return False
             task._started = True

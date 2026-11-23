@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import sys
@@ -102,11 +101,13 @@ def _scope_for_partition(
 ) -> tuple[str, str, str] | None:
     relative = runtime_dir.relative_to(data_root / "bots" / bot_id)
     if not relative.parts:
-        return (
-            str(bot.get("issuer") or ""),
-            str(bot.get("tenant_id") or ""),
-            str(bot.get("owner_id") or ""),
-        )
+        issuer = str(bot.get("issuer") or "")
+        tenant_id = str(bot.get("tenant_id") or "")
+        visibility = str(bot.get("visibility") or "private")
+        owner = str(bot.get("owner_id") or "")
+        if visibility != "public" and not issuer and not tenant_id and owner == "local":
+            owner = ""
+        return (issuer, tenant_id, owner)
     if relative.parts[0] != "users" or len(relative.parts) != 2:
         return None
     lookup_key = f"{bot_id}/users/{relative.parts[1]}"
@@ -340,11 +341,14 @@ def migrate(
             if messages:
                 report["conversation_messages"] += len(messages)
                 if apply:
-                    session_key = (
-                        f"{bot_id}|{part_issuer}|{part_tenant}|{part_owner}|"
-                        f"{runtime_dir.relative_to(bot_dir)}"
+                    from core.persistence import SqliteBotMetadataStore
+
+                    session_id = SqliteBotMetadataStore.session_id(
+                        bot_id,
+                        issuer=part_issuer,
+                        tenant_id=part_tenant,
+                        owner_subject=part_owner,
                     )
-                    session_id = hashlib.sha256(session_key.encode("utf-8")).hexdigest()
                     store.replace_conversation(
                         session_id=session_id,
                         bot_id=bot_id,

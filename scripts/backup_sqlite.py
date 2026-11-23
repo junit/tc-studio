@@ -26,6 +26,8 @@ def integrity_check(path: Path) -> str:
 
 def create_backup(database: str | None, output: Path | None) -> Path:
     source_path = Path(database_path(database)).resolve()
+    if not source_path.is_file():
+        raise FileNotFoundError(f"SQLite 数据库文件不存在：{source_path}")
     source = open_database(str(source_path))
     try:
         if output is None:

@@ -5,12 +5,50 @@
 
 import json
 import random
+import re
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from .config import load_config
 from .sig_util import gen_user_sig
+
+_SAFE_TIM_SEGMENT = re.compile(r"^[A-Za-z0-9_.-]+$")
+_SAFE_TIM_DOMAIN = re.compile(r"^[A-Za-z0-9.-]+(?::\d{1,5})?$")
+
+
+def clean_tim_domain(domain: str | None) -> str:
+    value = str(domain or "console.tim.qq.com").strip()
+    for prefix in ("https://", "http://"):
+        if value.lower().startswith(prefix):
+            value = value[len(prefix):]
+            break
+    value = value.strip().rstrip("/")
+    if not value or not _SAFE_TIM_DOMAIN.fullmatch(value):
+        raise ValueError(f"非法的腾讯云 IM 域名配置: {domain!r}")
+    return value
+
+
+def validate_tim_path(service_name: str, command: str) -> tuple[str, str]:
+    cmd = str(command or "").strip()
+    svc = str(service_name or "").strip()
+    if cmd.startswith("v4/"):
+        cmd = cmd[3:]
+    parts = cmd.split("/", 1)
+    if len(parts) == 2:
+        svc = parts[0]
+        cmd = parts[1]
+    if (
+        not svc
+        or not cmd
+        or svc in {".", ".."}
+        or cmd in {".", ".."}
+        or not _SAFE_TIM_SEGMENT.fullmatch(svc)
+        or not _SAFE_TIM_SEGMENT.fullmatch(cmd)
+    ):
+        raise ValueError(f"非法的腾讯云 IM 接口路径: {service_name}/{command}")
+    return svc, cmd
 
 
 class TimClient:
@@ -38,23 +76,17 @@ class TimClient:
         """
         sdkappid = self.config.get("sdkappid")
         admin_user = self.config.get("admin_user", "administrator")
-        domain = self.config.get("domain", "console.tim.qq.com")
+        domain = clean_tim_domain(self.config.get("domain", "console.tim.qq.com"))
         usersig = self.get_usersig()
         rand = random.randint(0, 4294967295)
 
-        # 兼容归一化：若 command 包含 v4/ 或 service_name
-        cmd = command
-        svc = service_name
-        if cmd.startswith("v4/"):
-            cmd = cmd[3:]
-        parts = cmd.split("/", 1)
-        if len(parts) == 2:
-            svc = parts[0]
-            cmd = parts[1]
+        # 兼容归一化并拒绝路径注入/编码绕过
+        svc, cmd = validate_tim_path(service_name, command)
+        encoded_admin = quote(str(admin_user), safe="")
 
         url = (
             f"https://{domain}/v4/{svc}/{cmd}"
-            f"?sdkappid={sdkappid}&identifier={admin_user}&usersig={usersig}&random={rand}&contenttype=json"
+            f"?sdkappid={sdkappid}&identifier={encoded_admin}&usersig={quote(str(usersig), safe='')}&random={rand}&contenttype=json"
         )
 
         data_bytes = json.dumps(payload).encode("utf-8")

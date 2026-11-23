@@ -107,7 +107,7 @@ class AuthSettings:
         self.audience = os.getenv("OIDC_AUDIENCE", "").strip() or self.client_id
         self.jwks_url = os.getenv("OIDC_JWKS_URL", "").strip()
         self.required_role = get_env("AUTH_REQUIRED_ROLE", default="") or ""
-        self.required_role = self.required_role.strip()
+        self.required_role = self.required_role.strip().lower()
         raw_jwks_ttl = get_env("OIDC_JWKS_TTL_SECONDS", default="300") or "300"
         try:
             self.jwks_ttl = max(30, int(raw_jwks_ttl))

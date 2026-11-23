@@ -6,7 +6,7 @@
 
 import json
 import random
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from .config import load_config
 from .tim_client import TimClient
@@ -75,9 +75,12 @@ class UniversalCloudClient:
         service_type = getattr(api_meta, "service_type", "im") or "im"
 
         if service_type == "im":
+            from urllib.parse import quote
+            from .tim_client import clean_tim_domain
+
             sdkappid = self.config.get("sdkappid", 1400000000)
             admin_user = self.config.get("admin_user", "administrator")
-            domain = self.config.get("domain", "console.tim.qq.com")
+            domain = clean_tim_domain(self.config.get("domain", "console.tim.qq.com"))
             rand = random.randint(10000000, 99999999)
             usersig = "eJx1j...mock_usersig_for_preview"
             try:
@@ -92,7 +95,7 @@ class UniversalCloudClient:
             )
             preview_url = (
                 f"https://{domain}/{full_cmd}"
-                f"?sdkappid={sdkappid}&identifier={admin_user}&usersig={usersig}&random={rand}&contenttype=json"
+                f"?sdkappid={sdkappid}&identifier={quote(str(admin_user), safe='')}&usersig={quote(str(usersig), safe='')}&random={rand}&contenttype=json"
             )
 
             curl_cmd = (

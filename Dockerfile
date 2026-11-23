@@ -41,6 +41,7 @@ RUN groupadd --system --gid 10001 tcstudio \
     && chown -R tcstudio:tcstudio /app /var/lib/tc-studio
 
 ENV TC_STUDIO_DATABASE_URL=sqlite:////var/lib/tc-studio/tc_studio.sqlite3 \
+    TC_STUDIO_CONFIG_PATH=/var/lib/tc-studio/config.json \
     TC_STUDIO_DATA_DIR=/var/lib/tc-studio/data \
     TC_STUDIO_STORAGE_DIR=/var/lib/tc-studio/storage \
     TC_STUDIO_RESULTS_DIR=/var/lib/tc-studio/storage/batch_results \

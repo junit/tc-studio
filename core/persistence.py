@@ -820,7 +820,7 @@ def _migrate_embedded_bot_guidelines(connection: sqlite3.Connection) -> None:
     """Copy pre-SQLite guideline arrays into the concurrent child table."""
     rows = connection.execute(
         """
-        SELECT bot_id, issuer, tenant_id, owner_subject, definition_json
+        SELECT bot_id, issuer, tenant_id, owner_subject, visibility, definition_json
         FROM bots
         """
     ).fetchall()
@@ -829,6 +829,12 @@ def _migrate_embedded_bot_guidelines(connection: sqlite3.Connection) -> None:
         guidelines = definition.get("learned_guidelines")
         if not isinstance(guidelines, list):
             continue
+        issuer = str(row["issuer"] or "")
+        tenant_id = str(row["tenant_id"] or "")
+        owner_subject = str(row["owner_subject"] or "")
+        visibility = str(row["visibility"] or "private")
+        if visibility != "public" and not issuer and not tenant_id and owner_subject == "local":
+            owner_subject = ""
         for item in guidelines:
             if not isinstance(item, Mapping) or not item.get("id"):
                 continue
@@ -842,9 +848,9 @@ def _migrate_embedded_bot_guidelines(connection: sqlite3.Connection) -> None:
                 """,
                 (
                     str(row["bot_id"]),
-                    str(row["issuer"] or ""),
-                    str(row["tenant_id"] or ""),
-                    str(row["owner_subject"] or ""),
+                    issuer,
+                    tenant_id,
+                    owner_subject,
                     str(item["id"]),
                     str(item.get("instruction") or ""),
                     str(item.get("reason") or ""),
@@ -1488,6 +1494,12 @@ class SqliteMetadataMigrationStore:
                         guideline.get("created_at")
                         or datetime.now(timezone.utc).isoformat()
                     )
+                    rec_issuer = str(record.get("issuer") or "")
+                    rec_tenant = str(record.get("tenant_id") or "")
+                    rec_owner = str(record.get("owner_subject") or "")
+                    rec_visibility = str(record.get("visibility") or "private")
+                    if rec_visibility != "public" and not rec_issuer and not rec_tenant and rec_owner == "local":
+                        rec_owner = ""
                     connection.execute(
                         """
                         INSERT OR IGNORE INTO bot_guidelines (
@@ -1497,9 +1509,9 @@ class SqliteMetadataMigrationStore:
                         """,
                         (
                             str(record["bot_id"]),
-                            str(record.get("issuer") or ""),
-                            str(record.get("tenant_id") or ""),
-                            str(record.get("owner_subject") or ""),
+                            rec_issuer,
+                            rec_tenant,
+                            rec_owner,
                             str(guideline["id"]),
                             str(guideline.get("instruction") or ""),
                             str(guideline.get("reason") or ""),
@@ -4541,30 +4553,35 @@ class SqliteTaskStore:
         self,
         *,
         owner_subject: str | None = None,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
         include_all: bool = False,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         connection = self._open()
         try:
-            if include_all:
-                rows = connection.execute(
-                    """
-                    SELECT * FROM batch_tasks
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                    """,
-                    (max(1, int(limit)),),
-                ).fetchall()
-            else:
-                rows = connection.execute(
-                    """
-                    SELECT * FROM batch_tasks
-                    WHERE owner_subject = ?
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                    """,
-                    (str(owner_subject or ""), max(1, int(limit))),
-                ).fetchall()
+            predicates: list[str] = []
+            values: list[Any] = []
+            if issuer is not None:
+                predicates.append("issuer = ?")
+                values.append(str(issuer))
+            if tenant_id is not None:
+                predicates.append("tenant_id = ?")
+                values.append(str(tenant_id))
+            if not include_all:
+                predicates.append("owner_subject = ?")
+                values.append(str(owner_subject or ""))
+            where_sql = f"WHERE {' AND '.join(predicates)}" if predicates else ""
+            values.append(max(1, int(limit)))
+            rows = connection.execute(
+                f"""
+                SELECT * FROM batch_tasks
+                {where_sql}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                values,
+            ).fetchall()
             return [dict(row) for row in rows]
         finally:
             connection.close()
@@ -4753,6 +4770,28 @@ class SqliteSyncJobStore:
                         "task_id": replay["task_id"],
                         "row": dict(replay),
                     }
+
+            # Reconcile orphaned PENDING rows whose startup thread died before
+            # claim() (only after checking same-key idempotent recovery above).
+            stale_pending_cutoff = now - SYNC_JOB_LEASE_SECONDS
+            connection.execute(
+                """
+                UPDATE sync_jobs
+                SET status = 'UNKNOWN',
+                    worker_id = NULL,
+                    lease_until = NULL,
+                    error_message = COALESCE(
+                        error_message,
+                        'pending sync job expired before worker claim'
+                    ),
+                    finished_at = COALESCE(finished_at, ?),
+                    updated_at = ?
+                WHERE kind = ?
+                  AND status = 'PENDING'
+                  AND created_at <= ?
+                """,
+                (now, now, str(kind), stale_pending_cutoff),
+            )
 
             active = connection.execute(
                 """

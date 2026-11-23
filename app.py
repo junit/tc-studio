@@ -1623,7 +1623,15 @@ def export_csv(task_id: str, only_failed: bool = False):
 # ---------------- 历史归档 ----------------
 @app.get("/api/history", dependencies=[Depends(require_operator)])
 def get_history_list(user: CurrentUser = Depends(current_user)):
-    all_history = load_history()
+    try:
+        all_history = load_history(
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            owner_subject=None if user.is_admin else user.subject,
+            include_all=user.is_admin,
+        )
+    except TypeError:
+        all_history = load_history()
     scoped_history = [
         item
         for item in all_history

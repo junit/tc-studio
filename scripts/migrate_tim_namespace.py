@@ -75,6 +75,8 @@ def migrate_database(
         if integrity_check(temporary).lower() != "ok":
             raise RuntimeError("迁移后的 SQLite 主库完整性校验失败")
         os.chmod(temporary, 0o600)
+        for suffix in ("-wal", "-shm"):
+            Path(f"{target}{suffix}").unlink(missing_ok=True)
         os.replace(temporary, target)
         replaced = True
         for suffix in ("-wal", "-shm"):

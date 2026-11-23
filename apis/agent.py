@@ -48,7 +48,11 @@ from core.agent.models import BotConfig, LLMConfig
 from core.agent import model_url_guard
 from core.agent.rag_manager import rag_manager
 from core.agent.run_manager import AgentRun, MAX_EVENTS_PER_RUN, agent_run_manager
-from core.agent.questions import MAX_OTHER_CHARS, MAX_QUESTIONS, MAX_REPLY_CHARS, QuestionValidationError
+from core.agent.questions import (
+    MAX_OTHER_CHARS, MAX_QUESTIONS, MAX_REPLY_CHARS, QuestionValidationError, resolve_question_followup,
+)
+from core.agent.commands import CommandInvocation, command_catalog, resolve_command
+from core.extensions.store import ExtensionConflict, ExtensionNotFound, ExtensionPermissionError
 from core.tim_client import TimClient
 
 logger = logging.getLogger(__name__)
@@ -590,13 +594,21 @@ def sanitize_svg(content: bytes, *, max_bytes: int = MAX_SAFE_SVG_BYTES) -> byte
     if not isinstance(content, (bytes, bytearray)) or len(content) > max_bytes:
         raise ValueError("SVG 文件超过安全预览大小限制")
     raw = bytes(content)
-    lowered = raw.lower()
+    # Require valid UTF-8 (with optional UTF-8 BOM). Reject UTF-16/UTF-32 and
+    # binary payloads so alternative XML encodings cannot bypass text checks.
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00")) or b"\x00" in raw:
+        raise ValueError("SVG 文件编码不受支持")
+    try:
+        decoded_text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("SVG 文件必须为 UTF-8 编码") from exc
+    lowered = decoded_text.lower()
     # Do not let an XML entity/stylesheet declaration reach ElementTree.  This
     # also rejects external entities and the common billion-laughs payload.
-    if any(marker in lowered for marker in (b"<!doctype", b"<!entity", b"<?xml-stylesheet")):
+    if any(marker in lowered for marker in ("<!doctype", "<!entity", "<?xml-stylesheet")):
         raise ValueError("SVG 包含不允许的 XML 声明")
     try:
-        root = ET.fromstring(raw)
+        root = ET.fromstring(decoded_text.encode("utf-8"))
     except (ET.ParseError, ValueError, UnicodeError) as exc:
         raise ValueError("SVG XML 结构无效") from exc
     if _svg_local_name(root.tag) != "svg":
@@ -796,10 +808,26 @@ class AttachmentItem(BaseModel):
         return value
 
 
+class QuestionAnswerItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question_id: str = Field(..., max_length=16)
+    selected: List[str] = Field(default_factory=list, max_length=4)
+    other: Optional[str] = Field(default=None, max_length=MAX_OTHER_CHARS)
+
+
+class QuestionFollowupPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message_id: str = Field(..., min_length=1, max_length=200)
+    question_id: str = Field(..., min_length=1, max_length=200)
+    answers: List[QuestionAnswerItem] = Field(..., min_length=1, max_length=MAX_QUESTIONS)
+
+
 class ChatPayload(BaseModel):
     message: str = Field(default="", max_length=1_048_576, description="用户输入的指令或问题")
     client_msg_id: Optional[str] = Field(default=None, description="前端指定的消息ID")
     attachments: Optional[List[AttachmentItem]] = Field(default=None, max_length=20, description="随消息发送的附件列表")
+    command: Optional[CommandInvocation] = None
+    question_followup: Optional[QuestionFollowupPayload] = None
 
 
 class TruncateHistoryPayload(BaseModel):
@@ -854,13 +882,6 @@ class SearchKnowledgePayload(BaseModel):
 
 class ApprovalDecisionPayload(BaseModel):
     decision: str = Field(..., description="决策：'approve' 或 'reject'")
-
-
-class QuestionAnswerItem(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    question_id: str = Field(..., max_length=16)
-    selected: List[str] = Field(default_factory=list, max_length=4)
-    other: Optional[str] = Field(default=None, max_length=MAX_OTHER_CHARS)
 
 
 class QuestionResponsePayload(BaseModel):
@@ -1085,9 +1106,10 @@ def fetch_available_models(payload: Optional[FetchModelsPayload] = None, user: C
 
     # 获取有效 API Key (避免使用带 ... 的脱敏 Key)
     req_key = payload.api_key.strip() if payload and payload.api_key is not None else ""
-    if req_key and "..." not in req_key:
+    has_user_key = bool(req_key and "..." not in req_key)
+    if has_user_key:
         api_key = req_key
-    elif payload and payload.provider and payload.provider != cfg.provider and not req_key:
+    elif payload and payload.provider and payload.provider != cfg.provider:
         api_key = ""
     else:
         api_key = cfg.api_key
@@ -1103,7 +1125,7 @@ def fetch_available_models(payload: Optional[FetchModelsPayload] = None, user: C
 
     is_official_target = not base_url or _is_official_model_base_url(provider, base_url)
     is_official_or_local = is_official_target or _is_local_model_base_url(base_url)
-    if not user.is_admin and base_url and not is_official_or_local and not req_key:
+    if not user.is_admin and base_url and not is_official_or_local and not has_user_key:
         return {
             "success": True,
             "models": PROVIDER_PRESETS.get(provider, []),
@@ -1540,16 +1562,24 @@ def _stream_run_sse(run: AgentRun):
                     if run.status not in terminal_status:
                         yield ": ping\n\n"
                         continue
-                    while True:
-                        try:
-                            event_obj = queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            return
-                        evt_name, payload = render_event(event_obj)
-                        yield payload
-                        if evt_name in terminal_events:
-                            return
+                    # A bounded client queue may have dropped its terminal
+                    # event. Always finish with authoritative state.
+                    snapshot = run.resync_subscriber(sub)
+                    sync_payload = json.dumps({"run": snapshot}, ensure_ascii=False)
+                    yield f"event: sync\ndata: {sync_payload}\n\n"
+                    evt_name = "error" if snapshot["status"] == "error" else "done"
+                    yield f"event: {evt_name}\ndata: {sync_payload}\n\n"
+                    return
                 else:
+                    if sub.needs_sync:
+                        snapshot = run.resync_subscriber(sub)
+                        sync_payload = json.dumps({"run": snapshot}, ensure_ascii=False)
+                        yield f"event: sync\ndata: {sync_payload}\n\n"
+                        if snapshot["status"] in terminal_status:
+                            evt_name = "error" if snapshot["status"] == "error" else "done"
+                            yield f"event: {evt_name}\ndata: {sync_payload}\n\n"
+                            return
+                        continue
                     evt_name, payload = render_event(event_obj)
                     yield payload
                     if evt_name in terminal_events:
@@ -1805,8 +1835,10 @@ def get_bot_file(bot_id: str, filename: str, download: bool = Query(default=Fals
                 for att in msg.get("metadata", {}).get("attachments", []):
                     u = att.get("url", "")
                     sn = att.get("saved_name", "")
-                    # 匹配 url 后缀或者原始文件名
+                    # 匹配 url 后缀或者原始文件名；未发布的 g_ 生成文件绝不绕过元数据校验
                     if (u.endswith(f"/{safe_filename}") or att.get("name") == safe_filename) and sn:
+                        if os.path.basename(str(sn)).startswith("g_"):
+                            continue
                         sp = confined_file_path(sn)
                         if sp:
                             candidate = sp
@@ -1824,7 +1856,8 @@ def get_bot_file(bot_id: str, filename: str, download: bool = Query(default=Fals
             except OSError:
                 directory_entries = []
             for fn in directory_entries:
-
+                if fn.startswith("g_"):
+                    continue
                 if fn == safe_filename or fn.endswith(f"_{safe_filename}"):
                     p = confined_file_path(fn)
                     if p:
@@ -1872,7 +1905,7 @@ def get_bot_file(bot_id: str, filename: str, download: bool = Query(default=Fals
                 media_type="image/svg+xml",
                 headers={
                     "Content-Disposition": f'{disposition}; filename="{safe_ascii_name}"; filename*=UTF-8\'\'{encoded_name}',
-                    "Content-Security-Policy": "default-src 'none'; script-src 'none'; object-src 'none'; img-src 'data:'; base-uri 'none'; frame-ancestors 'none'",
+                    "Content-Security-Policy": "default-src 'none'; script-src 'none'; object-src 'none'; img-src data:; base-uri 'none'; frame-ancestors 'none'",
                     "X-Content-Type-Options": "nosniff",
                     "Cache-Control": "no-store",
                 },
@@ -2098,6 +2131,25 @@ def get_bot_active_run(bot_id: str, user: CurrentUser = Depends(current_user)):
     return {"has_active_run": True, "run": run.to_dict()}
 
 
+def _resolve_chat_command(bot_id, message, selection=None, *, replay=False):
+    try:
+        return resolve_command(bot_manager, bot_id, message, selection, replay=replay)
+    except ExtensionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ExtensionNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except ExtensionPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@router.get("/bots/{bot_id}/commands", dependencies=[Depends(require_bot_access)])
+def available_chat_commands(bot_id: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"commands": command_catalog(bot_manager, bot_id)}
+
+
 @router.post("/bots/{bot_id}/chat", dependencies=[Depends(require_bot_access)])
 async def chat_with_bot_stream(bot_id: str, payload: ChatPayload, user: CurrentUser = Depends(current_user)):
     """
@@ -2107,6 +2159,13 @@ async def chat_with_bot_stream(bot_id: str, payload: ChatPayload, user: CurrentU
     if not bot:
         raise HTTPException(status_code=404, detail="智能体不存在")
 
+    message = payload.message
+    followup = None
+    if payload.question_followup and payload.command:
+        raise HTTPException(status_code=422, detail="补答使用原提问的命令，不能同时选择其他命令")
+    command = None if payload.question_followup else _resolve_chat_command(
+        bot_id, message, payload.command.model_dump() if payload.command else None,
+    )
     # 启动/复用后台执行任务
     raw_attachments = []
     for attachment in payload.attachments or []:
@@ -2118,19 +2177,35 @@ async def chat_with_bot_stream(bot_id: str, payload: ChatPayload, user: CurrentU
         item["meta"] = None
         raw_attachments.append(item)
     raw_attachments = raw_attachments or None
-    run = agent_run_manager.start_run(
-        bot_id=bot_id,
-        user_message=payload.message,
-        engine=agent_engine,
-        bot_manager=bot_manager,
-        client_msg_id=payload.client_msg_id,
-        attachments=raw_attachments,
-        user_id=user.subject,
-        is_admin=user.is_admin,
-        is_operator=user.is_operator,
-        issuer=user.issuer,
-        tenant_id=user.tenant_id,
-    )
+    with bot_manager._history_storage_lock(bot_id, user.subject):
+        if payload.question_followup:
+            if agent_run_manager.get_active_run(bot_id, user.subject, user.issuer, user.tenant_id):
+                raise HTTPException(status_code=409, detail="请等待当前运行结束后补答")
+            try:
+                message, followup, recorded_command = resolve_question_followup(
+                    bot_manager.get_history(bot_id, limit=1, user_id=user.subject),
+                    payload.question_followup.model_dump(),
+                )
+            except QuestionValidationError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            command = _resolve_chat_command(bot_id, message, recorded_command, replay=True) if recorded_command else None
+        run = agent_run_manager.start_run(
+            bot_id=bot_id,
+            user_message=message,
+            engine=agent_engine,
+            bot_manager=bot_manager,
+            client_msg_id=payload.client_msg_id,
+            attachments=raw_attachments,
+            user_id=user.subject,
+            is_admin=user.is_admin,
+            is_operator=user.is_operator,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            **({"command": command} if command else {}),
+            **({"question_followup": followup} if followup else {}),
+        )
     return _stream_run_sse(run)
 
 
@@ -2145,11 +2220,15 @@ async def regenerate_bot_stream(bot_id: str, user: CurrentUser = Depends(current
         raise HTTPException(status_code=404, detail="智能体不存在")
 
     with bot_manager._history_storage_lock(bot_id, user.subject):
-        agent_run_manager.stop_run(bot_id, user.subject, user.issuer, user.tenant_id)
         last_user = bot_manager.get_last_user_message(bot_id, user_id=user.subject)
         if not last_user:
             raise HTTPException(status_code=400, detail="当前暂无用户历史消息，无法重新生成")
 
+        recorded_command = last_user.get("metadata", {}).get("command")
+        command = _resolve_chat_command(
+            bot_id, last_user.get("content", ""), recorded_command, replay=True,
+        ) if recorded_command else None
+        agent_run_manager.stop_run(bot_id, user.subject, user.issuer, user.tenant_id)
         # 弹出上一次的助手回答
         bot_manager.pop_last_assistant_message(bot_id, user_id=user.subject)
 
@@ -2166,6 +2245,9 @@ async def regenerate_bot_stream(bot_id: str, user: CurrentUser = Depends(current
             is_operator=user.is_operator,
             issuer=user.issuer,
             tenant_id=user.tenant_id,
+            **({"command": command} if command else {}),
+            **({"question_followup": last_user["metadata"]["question_followup"]}
+               if last_user.get("metadata", {}).get("question_followup") else {}),
         )
     return _stream_run_sse(run)
 

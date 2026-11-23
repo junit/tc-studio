@@ -21,10 +21,11 @@ import time
 import uuid
 import ctypes
 import weakref
+import httpx
 from collections import OrderedDict
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from functools import wraps
 from pathlib import Path
 from typing import Any, cast
@@ -35,10 +36,13 @@ from smolagents.agents import ActionOutput
 import smolagents.local_python_executor as local_python_executor
 from smolagents.local_python_executor import CodeOutput, PythonExecutor
 from smolagents.memory import ActionStep, FinalAnswerStep, PlanningStep, ToolCall
+from core.agent.questions import QUESTION_FOLLOWUP_PROMPT, check_interview_answer, missing_interview_context
 from smolagents.models import (
+    ChatMessage,
     ChatMessageStreamDelta,
     ChatMessageToolCallStreamDelta,
     TokenUsage,
+    remove_content_after_stop_sequences,
 )
 
 from ..cloud_client import UniversalCloudClient
@@ -59,6 +63,7 @@ from .constants import (
     PROVIDER_DEFAULTS,
 )
 from .executor_transport import decode_message, encode_message
+from .execution_guard import RepeatedActionGuard
 from .pdf_reports import render_pdf_report
 from .generated_files import encode_generated_file, safe_generated_name, validate_generated_file
 from .file_capabilities import FILE_OPERATION, FileCapabilityBroker, RemoteFile
@@ -72,6 +77,7 @@ MAX_GENERATED_FILES = 1000
 MAX_GENERATED_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_SANDBOX_FOR_ITERATIONS = 100_000
 DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS = 30.0
+DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS = 60.0
 MAX_EXECUTOR_IPC_BYTES = 8 * 1024 * 1024
 MAX_EXECUTOR_STATE_BYTES = 512 * 1024
 
@@ -506,6 +512,11 @@ def _killable_executor_worker(
             conn.close()
 
 
+def _executor_cancelled(executor) -> bool:
+    cancelled = runtime_capability_cancelled.get()
+    return executor._closed or bool(cancelled and cancelled())
+
+
 class _ProcessApprovalRequester:
     """Tool callback proxy that routes approval requests to the parent."""
 
@@ -513,7 +524,7 @@ class _ProcessApprovalRequester:
         self._executor = executor
 
     def __call__(self, request: dict[str, Any]) -> str:
-        if self._executor._handling_child_tool_request:
+        if not self._executor._in_worker or self._executor._handling_child_tool_request:
             callback = self._executor._approval_callback
             if callback is None:
                 return "reject"
@@ -581,6 +592,7 @@ class KillablePythonExecutor(PythonExecutor):
         self._spawn_worker = False
         self._child_tool_names: list[str] = []
         self._child_function_names: list[str] = []
+        self._lifecycle_lock = threading.RLock()
         self._closed = False
         self._approval_callback: Any | None = None
         self._orchestration_callback: Any | None = None
@@ -616,7 +628,17 @@ class KillablePythonExecutor(PythonExecutor):
         self._ensure_worker()
 
     def _ensure_worker(self) -> None:
-        if self._closed:
+        # Starting and tearing down a worker share one lock. Cancellation is
+        # latched before teardown waits for startup, so it cannot be undone by
+        # a late call or by publishing a newly started process.
+        with self._lifecycle_lock:
+            self._start_worker()
+            if _executor_cancelled(self):
+                self._terminate_process()
+                raise RuntimeError("Python 执行器已关闭或任务已取消")
+
+    def _start_worker(self) -> None:
+        if _executor_cancelled(self):
             raise RuntimeError("Python 执行器已关闭")
         if self._process is not None and self._process.is_alive():
             return
@@ -764,7 +786,10 @@ class KillablePythonExecutor(PythonExecutor):
         self._handling_child_tool_request = True
         active_process = self._process
         try:
-            with capability_cancellation(lambda: self._closed or self._process is not active_process):
+            with capability_cancellation(lambda: self._closed or active_process is None
+                                         or self._process is not active_process):
+                if _executor_cancelled(self):
+                    raise RuntimeError("Python 执行器已关闭或任务已取消")
                 result = target(*args, **kwargs)
             if name == "open":
                 result = self._file_broker.register(result)
@@ -783,6 +808,10 @@ class KillablePythonExecutor(PythonExecutor):
             self._handling_child_tool_request = False
 
     def _terminate_process(self) -> None:
+        with self._lifecycle_lock:
+            self._stop_worker()
+
+    def _stop_worker(self) -> None:
         self._file_broker.close_all()
         process = self._process
         self._process = None
@@ -830,11 +859,13 @@ class KillablePythonExecutor(PythonExecutor):
             process.join(timeout=0.1)
 
     def terminate(self) -> None:
-        """Interrupt the current code call, used by AgentRun.stop_run."""
-        self._terminate_process()
+        """Permanently cancel this run's executor, including future calls."""
+        self.close()
 
     def __call__(self, code_action: str) -> CodeOutput:
         self._ensure_worker()
+        if _executor_cancelled(self):
+            raise RuntimeError("Python 执行器已关闭或任务已取消")
         conn = self._conn
         if conn is None:
             raise RuntimeError("Python 执行器 IPC 未初始化")
@@ -921,10 +952,17 @@ def _nsjail_send(sock: socket.socket, message: dict[str, Any]) -> None:
     sock.sendall(struct.pack("!I", len(payload)) + payload)
 
 
-def _nsjail_read_exact(sock: socket.socket, size: int) -> bytes:
+def _nsjail_read_exact(sock: socket.socket, size: int, deadline: float | None = None) -> bytes:
     chunks: list[bytes] = []
     remaining = size
     while remaining:
+        if deadline is not None:
+            wait = deadline - time.monotonic()
+            if wait <= 0:
+                raise TimeoutError("nsjail worker RPC 读取超时")
+            readable, _, _ = select.select([sock], [], [], wait)
+            if not readable:
+                raise TimeoutError("nsjail worker RPC 读取超时")
         chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("nsjail worker 已断开 RPC")
@@ -934,15 +972,20 @@ def _nsjail_read_exact(sock: socket.socket, size: int) -> bytes:
 
 
 def _nsjail_recv(sock: socket.socket, timeout: float | None = None) -> dict[str, Any] | None:
+    deadline = None
     if timeout is not None:
-        readable, _, _ = select.select([sock], [], [], max(0.0, timeout))
+        wait = max(0.0, timeout)
+        readable, _, _ = select.select([sock], [], [], wait)
         if not readable:
             return None
-    header = _nsjail_read_exact(sock, 4)
+        # Once the first byte is readable, bound the remainder of the frame so
+        # a partial write from a wedged worker cannot hang indefinitely.
+        deadline = time.monotonic() + max(wait, 5.0)
+    header = _nsjail_read_exact(sock, 4, deadline=deadline)
     size = struct.unpack("!I", header)[0]
     if size > MAX_EXECUTOR_IPC_BYTES:
         raise RuntimeError("nsjail worker IPC 消息超过安全上限")
-    return decode_message(_nsjail_read_exact(sock, size), MAX_EXECUTOR_IPC_BYTES)
+    return decode_message(_nsjail_read_exact(sock, size, deadline=deadline), MAX_EXECUTOR_IPC_BYTES)
 
 
 DEFAULT_NSJAIL_MAX_LIFETIME_SECONDS = 3600
@@ -1004,6 +1047,7 @@ class NsJailPythonExecutor(PythonExecutor):
         self._tools: dict[str, Any] = {}
         self._process: subprocess.Popen[bytes] | None = None
         self._socket: socket.socket | None = None
+        self._lifecycle_lock = threading.RLock()
         self._closed = False
         self._approval_callback: Any | None = None
         self._orchestration_callback: Any | None = None
@@ -1100,7 +1144,14 @@ class NsJailPythonExecutor(PythonExecutor):
         ]
 
     def _ensure_worker(self) -> None:
-        if self._closed:
+        with self._lifecycle_lock:
+            self._start_worker()
+            if _executor_cancelled(self):
+                self._terminate_process()
+                raise RuntimeError("nsjail Python 执行器已关闭或任务已取消")
+
+    def _start_worker(self) -> None:
+        if _executor_cancelled(self):
             raise RuntimeError("nsjail Python 执行器已关闭")
         if self._process is not None and self._process.poll() is None:
             return
@@ -1131,15 +1182,17 @@ class NsJailPythonExecutor(PythonExecutor):
             ready = _nsjail_recv(parent, timeout=5.0)
             if not ready or ready.get("kind") != "ready":
                 raise RuntimeError("nsjail worker 未就绪")
+            # smolagents sends tools once per run; a worker restarted after a
+            # timeout or lifetime expiry must receive the same proxies again.
+            if self.static_tools is not None:
+                self._send_init()
         except Exception:
             self._terminate_process()
             raise
-        # smolagents sends tools once per run; a worker restarted after a
-        # timeout or lifetime expiry must receive the same proxies again.
-        if self.static_tools is not None:
-            self._send_init()
 
     def _dispatch_capability(self, message: dict[str, Any]) -> Any:
+        if _executor_cancelled(self):
+            raise RuntimeError("nsjail Python 执行器已关闭或任务已取消")
         name = str(message.get("name") or "")
         args = message.get("args") or []
         kwargs = message.get("kwargs") or {}
@@ -1163,6 +1216,10 @@ class NsJailPythonExecutor(PythonExecutor):
         raise RuntimeError(f"nsjail worker 请求了未注册能力或类型不匹配: {name}")
 
     def _terminate_process(self) -> None:
+        with self._lifecycle_lock:
+            self._stop_worker()
+
+    def _stop_worker(self) -> None:
         self._file_broker.close_all()
         process = self._process
         self._process = None
@@ -1192,10 +1249,12 @@ class NsJailPythonExecutor(PythonExecutor):
                 process.wait(timeout=0.1)
 
     def terminate(self) -> None:
-        self._terminate_process()
+        self.close()
 
     def __call__(self, code_action: str) -> CodeOutput:
         self._ensure_worker()
+        if _executor_cancelled(self):
+            raise RuntimeError("nsjail Python 执行器已关闭或任务已取消")
         if self._socket is None:
             raise RuntimeError("nsjail worker RPC 未初始化")
         _nsjail_send(self._socket, {"kind": "execute", "code": code_action})
@@ -1210,7 +1269,15 @@ class NsJailPythonExecutor(PythonExecutor):
                     raise local_python_executor.ExecutionTimeoutError(
                         f"Code execution exceeded the maximum execution time of {self.timeout_seconds} seconds"
                     )
-            message = _nsjail_recv(self._socket, timeout=wait)
+            try:
+                message = _nsjail_recv(self._socket, timeout=wait)
+            except (EOFError, OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                self._terminate_process()
+                if isinstance(exc, TimeoutError):
+                    raise local_python_executor.ExecutionTimeoutError(
+                        f"Code execution exceeded the maximum execution time of {self.timeout_seconds} seconds"
+                    ) from exc
+                raise RuntimeError("nsjail worker 进程通信异常或意外退出") from exc
             if message is None:
                 if self._process is None or self._process.poll() is not None:
                     self._terminate_process()
@@ -1233,8 +1300,13 @@ class NsJailPythonExecutor(PythonExecutor):
                 try:
                     if sock is None:
                         raise BrokenPipeError("nsjail worker RPC 已关闭")
-                    _nsjail_send(sock, response)
-                except OSError as exc:
+                    try:
+                        _nsjail_send(sock, response)
+                    except ValueError as exc:
+                        # Capability returned a non-wireable or oversized object;
+                        # deliver a bounded error reply instead of wedging the worker.
+                        _nsjail_send(sock, {"kind": "response", "ok": False, "error": str(exc)})
+                except (OSError, ValueError) as exc:
                     # The parent already ran the capability; only delivering
                     # its result failed.  Tell the model so it does not blindly
                     # repeat a write.
@@ -1801,8 +1873,83 @@ def _confined_open(root_dir: str, file, mode="r", *args, **kwargs):
         raise OSError(f"无法访问沙箱文件: {candidate}") from exc
 
 
+def _check_model_cancellation() -> None:
+    cancelled = runtime_capability_cancelled.get()
+    if cancelled and cancelled():
+        raise RuntimeError("模型请求已取消")
+
+
+def _close_agent_stream(stream) -> None:
+    try:
+        stream.close()
+    except RuntimeError as exc:
+        if str(exc) != "generator ignored GeneratorExit":
+            raise
+        # smolagents yields its final ActionStep in a finally block. The first
+        # close reaches that yield; a second close unwinds the suspended frame.
+        stream.close()
+
+
 class RobustStreamingOpenAIServerModel(OpenAIServerModel):
     """支持 DeepSeek-R1 思考链流式输出、优雅降级与真正 Token 级 SSE 推送的大模型包装器"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._response_lock = threading.Lock()
+        self._active_responses: dict[int, Any] = {}
+        self._cancelled = threading.Event()
+
+    def _check_cancelled(self) -> None:
+        if self._cancelled.is_set():
+            raise RuntimeError("模型请求已取消")
+        _check_model_cancellation()
+
+    @staticmethod
+    def _close_response(response) -> None:
+        close = getattr(response, "close", None)
+        if close:
+            with suppress(Exception):
+                close()
+
+    def cancel(self) -> None:
+        """Close registered HTTP responses without waiting for provider reads."""
+        with self._response_lock:
+            self._cancelled.set()
+            responses = list(self._active_responses.values())
+            self._active_responses.clear()
+        # Never hold a lifecycle/run lock while asking the transport to close.
+        for response in responses:
+            self._close_response(response)
+
+    def _request_completion(self, **kwargs):
+        # The retry controller can sleep before calling us. Check on every
+        # attempt, immediately before handing the request to the SDK.
+        self._check_cancelled()
+        return self.client.chat.completions.create(**kwargs)
+
+    def generate(self, messages, stop_sequences=None, response_format=None, tools_to_call_from=None, **kwargs):
+        # smolagents uses this synchronous entry for its max-step fallback.
+        # Route it through the same cancellable attempt boundary as streaming.
+        self._check_cancelled()
+        completion_kwargs = self._prepare_completion_kwargs(
+            messages=messages, stop_sequences=stop_sequences, response_format=response_format,
+            tools_to_call_from=tools_to_call_from, model=self.model_id,
+            custom_role_conversions=self.custom_role_conversions, convert_images_to_image_urls=True,
+            **kwargs,
+        )
+        self._apply_rate_limit()
+        response = self.retryer(self._request_completion, **completion_kwargs)
+        self._check_cancelled()
+        content = response.choices[0].message.content
+        if stop_sequences is not None and not self.supports_stop_parameter:
+            content = remove_content_after_stop_sequences(content, stop_sequences)
+        return ChatMessage(
+            role=response.choices[0].message.role, content=content,
+            tool_calls=response.choices[0].message.tool_calls, raw=response,
+            token_usage=TokenUsage(
+                input_tokens=response.usage.prompt_tokens, output_tokens=response.usage.completion_tokens,
+            ),
+        )
 
     def generate_stream(
         self,
@@ -1812,6 +1959,7 @@ class RobustStreamingOpenAIServerModel(OpenAIServerModel):
         tools_to_call_from=None,
         **kwargs,
     ):
+        self._check_cancelled()
         completion_kwargs = self._prepare_completion_kwargs(
             messages=messages,
             stop_sequences=stop_sequences,
@@ -1826,62 +1974,76 @@ class RobustStreamingOpenAIServerModel(OpenAIServerModel):
 
         try:
             stream_response = self.retryer(
-                self.client.chat.completions.create,
+                self._request_completion,
                 **completion_kwargs,
                 stream=True,
                 stream_options={"include_usage": True},
             )
         except Exception:
+            self._check_cancelled()
             # 兼容不支持 stream_options 的提供商 (如 DashScope / 本地 Ollama / 某些转发中转)
             stream_response = self.retryer(
-                self.client.chat.completions.create,
+                self._request_completion,
                 **completion_kwargs,
                 stream=True,
             )
 
-        in_reasoning = False
-        for event in stream_response:
-            if getattr(event, "usage", None):
-                yield ChatMessageStreamDelta(
-                    content="",
-                    token_usage=TokenUsage(
-                        input_tokens=event.usage.prompt_tokens,
-                        output_tokens=event.usage.completion_tokens,
-                    ),
-                )
-            if getattr(event, "choices", None) and len(event.choices) > 0:
-                choice = event.choices[0]
-                if choice.delta:
-                    # 识别 DeepSeek Reasoner / QwQ 等模型的原生 reasoning_content
-                    reasoning = getattr(choice.delta, "reasoning_content", None)
-                    content = choice.delta.content
+        try:
+            with self._response_lock:
+                # cancel can win while create() is waiting for headers. Such
+                # a response is closed by finally before any body is consumed.
+                self._check_cancelled()
+                self._active_responses[id(stream_response)] = stream_response
+            in_reasoning = False
+            for event in stream_response:
+                self._check_cancelled()
+                if getattr(event, "usage", None):
+                    yield ChatMessageStreamDelta(
+                        content="",
+                        token_usage=TokenUsage(
+                            input_tokens=event.usage.prompt_tokens,
+                            output_tokens=event.usage.completion_tokens,
+                        ),
+                    )
+                if getattr(event, "choices", None) and len(event.choices) > 0:
+                    choice = event.choices[0]
+                    if choice.delta:
+                        # 识别 DeepSeek Reasoner / QwQ 等模型的原生 reasoning_content
+                        reasoning = getattr(choice.delta, "reasoning_content", None)
+                        content = choice.delta.content
 
-                    if reasoning:
-                        if not in_reasoning:
-                            yield ChatMessageStreamDelta(content="<think>")
-                            in_reasoning = True
-                        yield ChatMessageStreamDelta(content=reasoning)
+                        if reasoning:
+                            if not in_reasoning:
+                                yield ChatMessageStreamDelta(content="<think>")
+                                in_reasoning = True
+                            yield ChatMessageStreamDelta(content=reasoning)
 
-                    if content:
-                        if in_reasoning:
-                            yield ChatMessageStreamDelta(content="</think>")
-                            in_reasoning = False
-                        yield ChatMessageStreamDelta(
-                            content=content,
-                            tool_calls=[
-                                ChatMessageToolCallStreamDelta(
-                                    index=delta.index,
-                                    id=delta.id,
-                                    type=delta.type,
-                                    function=delta.function,
-                                )
-                                for delta in choice.delta.tool_calls
-                            ]
-                            if choice.delta.tool_calls
-                            else None,
-                        )
-        if in_reasoning:
-            yield ChatMessageStreamDelta(content="</think>")
+                        if content:
+                            if in_reasoning:
+                                yield ChatMessageStreamDelta(content="</think>")
+                                in_reasoning = False
+                            yield ChatMessageStreamDelta(
+                                content=content,
+                                tool_calls=[
+                                    ChatMessageToolCallStreamDelta(
+                                        index=delta.index,
+                                        id=delta.id,
+                                        type=delta.type,
+                                        function=delta.function,
+                                    )
+                                    for delta in choice.delta.tool_calls
+                                ]
+                                if choice.delta.tool_calls
+                                else None,
+                            )
+            if in_reasoning:
+                yield ChatMessageStreamDelta(content="</think>")
+        finally:
+            # Closing this generator or its owning agent must release the HTTP
+            # response now, rather than waiting for the SDK's reference cycle GC.
+            with self._response_lock:
+                self._active_responses.pop(id(stream_response), None)
+            self._close_response(stream_response)
 
 
 def extract_clean_thought(raw_text: str) -> str:
@@ -2138,6 +2300,13 @@ class AgentEngine:
             api_base=base_url,
             api_key=api_key,
             temperature=llm_cfg.temperature,
+            # A request whose response has not arrived cannot be closed yet.
+            # Bound transport inactivity and leave retries to the cancellable
+            # model wrapper instead of hidden SDK retries.
+            client_kwargs={
+                "timeout": httpx.Timeout(DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS, connect=5.0),
+                "max_retries": 0,
+            },
         )
 
     def assemble_system_prompt(
@@ -2509,19 +2678,26 @@ class AgentEngine:
             parent_invocation[0] if parent_invocation else f"delegate_{uuid.uuid4().hex}",
             target_bot_id,
         ))
+        commit_guard = getattr(self._local, "active_commit_guard", None) or (lambda: nullcontext(True))
         user_recorded = False
         try:
             # 记录到目标智能体历史中
-            self.manager.append_history(
-                target_bot_id,
-                "user",
-                f"【来自智能体 @{caller_name} 的协同委派任务】: {task}",
-            )
+            with self.manager._history_storage_lock(target_bot_id), commit_guard() as can_commit:
+                _check_model_cancellation()
+                if not can_commit:
+                    raise RuntimeError("协同任务已取消")
+                self.manager.append_history(
+                    target_bot_id,
+                    "user",
+                    f"【来自智能体 @{caller_name} 的协同委派任务】: {task}",
+                )
 
             user_recorded = True
 
             llm_cfg = self.get_effective_llm_config(target_bot)
             model = self.create_model(llm_cfg)
+            if isinstance(model, RobustStreamingOpenAIServerModel):
+                resources.callback(model.cancel)
             new_chain = chain + (target_bot_id,)
             delegated_approval_requester = approval_requester
             if approval_requester:
@@ -2549,6 +2725,27 @@ class AgentEngine:
                 timeout_seconds=DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS,
             )
             resources.callback(executor.close)
+            child_terminators = getattr(self._local, "active_child_terminators", None)
+            if child_terminators is not None:
+                def terminate_subtask():
+                    try:
+                        if isinstance(model, RobustStreamingOpenAIServerModel):
+                            model.cancel()
+                    finally:
+                        executor.terminate()
+
+                with child_terminators[0]:
+                    if child_terminators[2].is_set():
+                        terminate_subtask()
+                        raise RuntimeError("协同任务已取消")
+                    child_terminators[1].append(terminate_subtask)
+
+                def _detach_subtask_terminator():
+                    with child_terminators[0]:
+                        with suppress(ValueError):
+                            child_terminators[1].remove(terminate_subtask)
+
+                resources.callback(_detach_subtask_terminator)
             delegated_tool_approval_requester = executor.approval_requester(
                 delegated_approval_requester
             )
@@ -2591,21 +2788,27 @@ class AgentEngine:
             cleaned_ans, _ = clean_final_answer(final_answer)
 
             # 存入目标智能体历史
-            self.manager.append_history(
-                target_bot_id,
-                "assistant",
-                cleaned_ans or "协同任务已执行完毕。",
-                metadata={"delegated_by": caller_bot_id, "attachments": capabilities.files, "artifacts": capabilities.files},
-            )
+            with self.manager._history_storage_lock(target_bot_id), commit_guard() as can_commit:
+                _check_model_cancellation()
+                if not can_commit:
+                    raise RuntimeError("协同任务已取消")
+                self.manager.append_history(
+                    target_bot_id,
+                    "assistant",
+                    cleaned_ans or "协同任务已执行完毕。",
+                    metadata={"delegated_by": caller_bot_id, "attachments": capabilities.files, "artifacts": capabilities.files},
+                )
 
             return cleaned_ans or "协同任务已完成。"
         except Exception:
-            cancelled = runtime_capability_cancelled.get()
-            if user_recorded and not (cancelled and cancelled()):
-                self.manager.append_history(
-                    target_bot_id, "assistant", "[异常] 协同任务执行失败。",
-                    metadata={"delegated_by": caller_bot_id},
-                )
+            if user_recorded:
+                with self.manager._history_storage_lock(target_bot_id), commit_guard() as can_commit:
+                    cancelled = runtime_capability_cancelled.get()
+                    if can_commit and not (cancelled and cancelled()):
+                        self.manager.append_history(
+                            target_bot_id, "assistant", "[异常] 协同任务执行失败。",
+                            metadata={"delegated_by": caller_bot_id},
+                        )
             raise
         finally:
             runtime_agent_invocation.reset(invocation_token)
@@ -2618,24 +2821,35 @@ class AgentEngine:
         skip_user_append: bool = False, stop_checker: Any | None = None,
         approval_requester: Any | None = None, execution_controller: Any | None = None,
         question_requester: Any | None = None,
+        command: dict[str, Any] | None = None,
+        question_followup: dict[str, Any] | None = None,
+        commit_guard: Any | None = None,
     ):
         # The resource scope includes setup and every generator suspension point.
         # Even a CodeAgent constructor error or disconnected SSE closes files.
+        commit_guard = commit_guard or (lambda: nullcontext(True))
+        previous_commit_guard = getattr(self._local, "active_commit_guard", None)
+        self._local.active_commit_guard = commit_guard
         try:
-            with ExitStack() as resources:
+            with capability_cancellation(stop_checker or (lambda: False)), ExitStack() as resources:
                 yield from self._run_agent_stream(
                     bot_id, user_message, attachments, skip_user_append, stop_checker,
                     approval_requester, execution_controller, resources,
                     question_requester=question_requester,
+                    command=command,
+                    question_followup=question_followup,
+                    commit_guard=commit_guard,
                 )
         except Exception as exc:
             logger.exception("Agent initialization failed")
             error = f"智能体初始化失败: {exc}"
-            with self.manager._history_storage_lock(bot_id):
-                if stop_checker and stop_checker():
+            with self.manager._history_storage_lock(bot_id), commit_guard() as can_commit:
+                if not can_commit or (stop_checker and stop_checker()):
                     return
                 self.manager.append_history(bot_id, "assistant", f"[异常] {error}")
             yield {"event": "error", "data": {"error": error}}
+        finally:
+            self._local.active_commit_guard = previous_commit_guard
 
     def _run_agent_stream(
         self,
@@ -2648,21 +2862,29 @@ class AgentEngine:
         execution_controller: Any | None = None,
         resources=None,
         question_requester: Any | None = None,
+        command: dict[str, Any] | None = None,
+        question_followup: dict[str, Any] | None = None,
+        commit_guard: Any | None = None,
     ):
         """
         生成器：执行 CodeAgent 并按结构流式产生事件 (Thought, Code, Output, Message)
         """
+        commit_guard = commit_guard or (lambda: nullcontext(True))
         bot = self.manager.get_bot(bot_id)
         if not bot:
             yield {"event": "error", "data": {"error": f"智能体 '{bot_id}' 不存在"}}
             return
 
-        with self.manager._history_storage_lock(bot_id):
-            if stop_checker and stop_checker():
+        with self.manager._history_storage_lock(bot_id), commit_guard() as can_commit:
+            if not can_commit or (stop_checker and stop_checker()):
                 return
             # 1. 保存用户提问与附件元数据到历史 (如果是重新生成，则复用原有用户提问，跳过追加)
             if not skip_user_append:
                 user_meta = {}
+                if command:
+                    user_meta["command"] = command
+                if question_followup:
+                    user_meta["question_followup"] = question_followup
                 if attachments:
                     clean_attachments = []
                     for att in attachments:
@@ -2683,12 +2905,16 @@ class AgentEngine:
             model = self.create_model(llm_cfg)
         except Exception as e:
             err_msg = str(e)
-            with self.manager._history_storage_lock(bot_id):
-                if stop_checker and stop_checker():
+            with self.manager._history_storage_lock(bot_id), commit_guard() as can_commit:
+                if not can_commit or (stop_checker and stop_checker()):
                     return
                 self.manager.append_history(bot_id, "assistant", f"[配置错误] {err_msg}")
             yield {"event": "error", "data": {"error": err_msg}}
             return
+
+        cancel_model = model.cancel if isinstance(model, RobustStreamingOpenAIServerModel) else None
+        if cancel_model:
+            resources.callback(cancel_model)
 
         # 3. 组装 Tools & Agent.  Code execution is delegated to a killable
         # process; the approval callback is proxied back to this process.
@@ -2736,6 +2962,7 @@ class AgentEngine:
                 "attachments_count": len(attachments or []),
                 "capability_version": snapshot.version,
                 "capability_catalog": snapshot.catalog_version,
+                "command": command,
             },
         }
 
@@ -2745,6 +2972,14 @@ class AgentEngine:
             or DEFAULT_STREAM_MAX_STEPS
         )
 
+        enforce_question_cards = bool(
+            question_requester and any(tool.name == "ask_user" for tool in tools)
+            and (question_followup or (command and command.get("kind") == "skill" and command.get("name") == "grilling"))
+        )
+
+        def require_question_cards(answer, memory, agent=None):
+            return check_interview_answer(answer, accumulated_interactions)
+
         agent = CodeAgent(
             tools=tools,
             model=model,
@@ -2753,17 +2988,39 @@ class AgentEngine:
             max_steps=effective_max_steps,
             stream_outputs=True,
             executor=executor,
+            final_answer_checks=[require_question_cards] if enforce_question_cards else [],
         )
 
+        child_terminators = (threading.Lock(), [], threading.Event())
+        previous_child_terminators = getattr(self._local, "active_child_terminators", None)
+        self._local.active_child_terminators = child_terminators
+        resources.callback(setattr, self._local, "active_child_terminators", previous_child_terminators)
         if execution_controller:
-            execution_controller(executor.terminate)
+            def terminate_run():
+                with child_terminators[0]:
+                    child_terminators[2].set()
+                    children = list(child_terminators[1])
+                for child_term in children:
+                    with suppress(Exception):
+                        child_term()
+                try:
+                    if cancel_model:
+                        cancel_model()
+                finally:
+                    executor.terminate()
+
+            execution_controller(terminate_run)
             resources.callback(execution_controller, None)
         if stop_checker and stop_checker():
             executor.close()
             return
 
         # 挂载跨轮已留存的沙箱变量环境
-        saved_state = self._get_sandbox(self._sandbox_key(bot_id))
+        all_history = self.manager.get_history(bot_id, limit=500)
+        needs_interview_context = not question_followup and missing_interview_context(
+            user_message, command, all_history, has_attachments=bool(attachments),
+        )
+        saved_state = {} if needs_interview_context else self._get_sandbox(self._sandbox_key(bot_id))
         if saved_state:
             try:
                 blocked = snapshot.reserved_state_names | set(capabilities.scope)
@@ -2816,8 +3073,7 @@ class AgentEngine:
             or DEFAULT_WORKING_MEMORY_TURNS
         )
 
-        all_history = self.manager.get_history(bot_id, limit=500)
-        hierarchical_ctx = memory_manager.build_hierarchical_context(
+        hierarchical_ctx = None if needs_interview_context else memory_manager.build_hierarchical_context(
             bot_id=bot_id,
             bot=bot,
             user_message=user_message,
@@ -2831,9 +3087,28 @@ class AgentEngine:
             max_context_turns=effective_context_turns,
             capability_snapshot=snapshot,
         )
-        task_prompt = hierarchical_ctx.task_prompt
+        task_prompt = hierarchical_ctx.task_prompt if hierarchical_ctx else user_message
+        if command:
+            with capability_cancellation(stop_checker or (lambda: False)):
+                task_prompt += capabilities.load_command(command)
+        if question_followup:
+            task_prompt += QUESTION_FOLLOWUP_PROMPT
+        task_prompt += (
+            "\n\n【本轮任务边界】当前用户需求是本轮唯一任务。历史报告、记忆和沙箱变量仅供参考，"
+            "不能据此重新执行旧任务。用户要求继续访谈而找不到原问题或补答时，应明确说明缺失的上下文，"
+            "通过 ask_user 澄清或请用户提供访谈背景；不要猜测主题后调用无关业务接口。"
+        )
 
         final_answer = ""
+        execution_guard = None
+        if needs_interview_context:
+            execution_guard = {"reason": "missing_interview_context"}
+            final_answer = (
+                f"当前智能体「{bot.name}」的最近会话中找不到可续接的原访谈和补答，无法直接继续第二轮。"
+                "请切回原访谈所在的智能体，使用原问题卡片的“补答并继续访谈”；"
+                "或在当前会话提供访谈主题、原问题及补答内容，重新开始。"
+                "本次已停止，未执行云接口查询。"
+            )
         accumulated_thoughts = []
         accumulated_code_blocks = []
         accumulated_execution_logs = []
@@ -2843,10 +3118,15 @@ class AgentEngine:
         thought_buffer = ""
         in_think_tag = False
         is_in_code = False
+        progress_guard = RepeatedActionGuard()
+        seen_action_steps: set[int] = set()
 
         try:
             # 采用 agent.run(task, stream=True) 触发真正的 Token 与事件级全流式输出
-            for step in cast(Iterable[Any], agent.run(task_prompt, stream=True)):
+            agent_stream = iter(()) if needs_interview_context else agent.run(task_prompt, stream=True)
+            if hasattr(agent_stream, "close"):
+                resources.callback(_close_agent_stream, agent_stream)
+            for step in cast(Iterable[Any], agent_stream):
                 if stop_checker and stop_checker():
                     logger.info("Agent run %s was stopped by user request.", bot_id)
                     return
@@ -2956,6 +3236,12 @@ class AgentEngine:
 
                 # 5. 代码执行完成步 (ActionStep)
                 elif isinstance(step, ActionStep):
+                    # smolagents' MultiStepAgent._run_stream yields the final
+                    # ActionStep a second time when max_steps is reached.
+                    step_identity = id(step)
+                    if step_identity in seen_action_steps:
+                        continue
+                    seen_action_steps.add(step_identity)
                     sync_generated_artifacts()
                     current_step = step.step_number + 1
 
@@ -3000,6 +3286,18 @@ class AgentEngine:
                             ):
                                 c["status"] = "success"
                         yield {"event": "execution_result", "data": log_item}
+
+                    if progress_guard.observe(step):
+                        execution_guard = {"reason": "repeated_action", "step": step.step_number}
+                        final_answer = (
+                            "本次执行已停止：连续三步重复同一动作且结果没有变化，或持续遇到同一错误。"
+                            "继续重试无法推进当前任务，因此已提前终止，未等待耗尽步数上限。"
+                            "任务尚未完成，请根据执行记录补充所缺信息或修正错误后再发起。"
+                        )
+                        # ActionStep is yielded after execution in the agent's
+                        # finalizer. Breaking here prevents the next model/tool
+                        # call and skips the model-generated max-step fallback.
+                        break
 
                 # 6. 最终答案步 (FinalAnswerStep)
                 elif isinstance(step, FinalAnswerStep):
@@ -3047,6 +3345,18 @@ class AgentEngine:
                 final_answer = cleaned_ans or "任务已执行完毕。"
             else:
                 final_answer = "任务已执行完毕。"
+
+            # smolagents' max-step fallback bypasses final_answer_checks. Do
+            # not present an unsubmitted interview questionnaire as completion.
+            if enforce_question_cards:
+                try:
+                    check_interview_answer(final_answer, accumulated_interactions)
+                except ValueError:
+                    final_answer = (
+                        "访谈尚未完成：本次未能将下一批问题提交为选项卡片。"
+                        "已收到的回答仍保存在会话中，未回答事项继续保持待确认；"
+                        "本次没有据此完成定案。请继续访谈以重新发起下一批问题。"
+                    )
 
             # Final answers are display content, including example code. Only
             # the agent's normal action path may execute code within its budget.
@@ -3137,7 +3447,7 @@ class AgentEngine:
                 except Exception as usage_error:
                     logger.debug("Failed to collect token usage: %s", usage_error)
 
-            if input_tokens == 0 and output_tokens == 0:
+            if input_tokens == 0 and output_tokens == 0 and not needs_interview_context:
                 # 兼容未回传 token usage 的提供商的保底估算
                 input_tokens = max(10, len(task_prompt) // 2)
                 output_tokens = max(10, (len(final_answer) + len(thought_buffer)) // 2)
@@ -3151,9 +3461,9 @@ class AgentEngine:
                 "code_executions": len(accumulated_code_blocks),
                 "model": llm_cfg.model_name,
             }
-            with self.manager._history_storage_lock(bot_id):
+            with self.manager._history_storage_lock(bot_id), commit_guard() as can_commit:
                 # 检查若已被用户中止，跳过历史持久化与指标记录
-                if stop_checker and stop_checker():
+                if not can_commit or (stop_checker and stop_checker()):
                     logger.info("Agent run %s was stopped, skipping history save.", bot_id)
                     return
 
@@ -3171,6 +3481,9 @@ class AgentEngine:
                         "tool_calls": accumulated_tool_calls,
                         "orchestrations": accumulated_orchestrations,
                         "interactions": accumulated_interactions,
+                        **({"command": command} if command else {}),
+                        **({"question_followup": question_followup} if question_followup else {}),
+                        **({"execution_guard": execution_guard} if execution_guard else {}),
                         "code_count": len(accumulated_code_blocks),
                         "model": llm_cfg.model_name,
                         "metrics": metrics,
@@ -3178,9 +3491,11 @@ class AgentEngine:
                         "artifacts": tracked_output_files,
                     },
                 )
+                saved_messages = self.manager.get_history(bot_id, limit=1)
+                persisted_message_id = saved_messages[-1]["id"] if saved_messages else None
 
                 # 保存沙箱环境供后续跨轮交互直接复用
-                if hasattr(agent, "python_executor") and hasattr(
+                if not needs_interview_context and hasattr(agent, "python_executor") and hasattr(
                     agent.python_executor, "state"
                 ):
                     persistent_vars = {}
@@ -3205,10 +3520,12 @@ class AgentEngine:
                         persistent_vars[k] = v
                     self._remember_sandbox(self._sandbox_key(bot_id), persistent_vars)
 
-                # 触发四层分级记忆演化归档与增量滚动摘要更新
-                try:
-                    from .memory import memory_manager
+            # Summary work is outside the stop/commit critical section. It may
+            # contact a provider and must never delay stop acknowledgement.
+            try:
+                from .memory import memory_manager
 
+                if not needs_interview_context and not (stop_checker and stop_checker()):
                     memory_manager.on_turn_completed(
                         bot_id=bot_id,
                         bot_dir=self.manager._runtime_dir(bot_id),
@@ -3217,13 +3534,13 @@ class AgentEngine:
                         max_context_turns=effective_context_turns,
                         manager=self.manager,
                     )
-                except Exception as mex:
-                    logger.warning("Memory manager on_turn_completed error: %s", str(mex))
+            except Exception as mex:
+                logger.warning("Memory manager on_turn_completed error: %s", str(mex))
 
             yield {
                 "event": "done",
                 "data": {
-                    "status": "max_steps_reached"
+                    "status": "guard_stopped" if execution_guard else "max_steps_reached"
                     if is_max_steps_reached
                     else "success",
                     "code_blocks": len(accumulated_code_blocks),
@@ -3232,14 +3549,15 @@ class AgentEngine:
                     "timestamp": time.time(),
                     "attachments": tracked_output_files,
                     "files": tracked_output_files,
+                    "message_id": persisted_message_id,
                 },
             }
 
         except Exception as e:
             err_text = f"智能体执行遇到异常: {e!s}"
             logger.exception("Agent run error: %s", err_text)
-            with self.manager._history_storage_lock(bot_id):
-                if stop_checker and stop_checker():
+            with self.manager._history_storage_lock(bot_id), commit_guard() as can_commit:
+                if not can_commit or (stop_checker and stop_checker()):
                     return
                 self.manager.append_history(bot_id, "assistant", f"[异常] {err_text}")
             yield {"event": "error", "data": {"error": err_text}}

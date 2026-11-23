@@ -10,10 +10,13 @@ Agent 异步执行与流式会话恢复管理器 (AgentRunManager)
 
 import asyncio
 import json
+import logging
 import threading
 import time
 import uuid
-from contextlib import nullcontext, suppress
+from collections import deque
+from contextlib import contextmanager, nullcontext, suppress
+from copy import deepcopy
 from typing import Any, Dict, List, Optional
 
 from .constants import MAX_CACHED_RUNS, RUN_TTL_SECONDS
@@ -43,20 +46,57 @@ class AgentRunSubscriber:
     def __init__(self, queue: asyncio.Queue, loop: asyncio.AbstractEventLoop):
         self.queue = queue
         self.loop = loop
+        self.needs_sync = False
+        self.generation = 0
+        self._lock = threading.Lock()
+        self._pending_events: deque[tuple[dict, int]] = deque()
+        self._flush_scheduled = False
 
-    def _enqueue(self, event: dict):
+    def _flush(self):
+        with self._lock:
+            while self._pending_events:
+                event, generation = self._pending_events.popleft()
+                self._enqueue(event, generation)
+            self._flush_scheduled = False
+
+    def reset_backlog(self):
+        """Called synchronously on the consumer loop at the run snapshot boundary."""
+        with self._lock:
+            self.generation += 1
+            self.needs_sync = False
+            self._pending_events.clear()
+            while True:
+                try:
+                    self.queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+    def _enqueue(self, event: dict, generation: int):
+        if generation != self.generation:
+            return
         try:
             self.queue.put_nowait(event)
         except asyncio.QueueFull:
             # A slow client must not be able to grow memory without bound.
-            pass
+            # Its next read replaces dropped deltas with a fresh snapshot.
+            self.needs_sync = True
 
     def put_event(self, event_name: str, data: Dict[str, Any]):
         evt = {"event": event_name, "data": data, "timestamp": time.time()}
-        try:
-            self.loop.call_soon_threadsafe(self._enqueue, evt)
-        except Exception:
-            pass
+        with self._lock:
+            # Queue capacity only applies after the event loop runs. Bound
+            # the producer backlog too, and schedule a single drain callback.
+            if len(self._pending_events) >= (self.queue.maxsize or MAX_EVENTS_PER_RUN):
+                self.needs_sync = True
+            else:
+                self._pending_events.append((evt, self.generation))
+            if not self._flush_scheduled:
+                self._flush_scheduled = True
+                try:
+                    self.loop.call_soon_threadsafe(self._flush)
+                except Exception:
+                    self._flush_scheduled = False
+                    self._pending_events.clear()
 
 
 class AgentRun:
@@ -74,12 +114,16 @@ class AgentRun:
         is_operator: bool = True,
         issuer: str = "",
         tenant_id: str = "",
+        command: Optional[Dict[str, Any]] = None,
+        question_followup: Optional[Dict[str, Any]] = None,
     ):
         self.run_id = run_id
         self.bot_id = bot_id
         self.user_message = user_message
         self.attachments = attachments or []
         self.skip_user_append = skip_user_append
+        self.command = json.loads(json.dumps(command)) if command else None
+        self.question_followup = json.loads(json.dumps(question_followup)) if question_followup else None
         self.user_id = user_id
         self.issuer = str(issuer or "")
         self.tenant_id = str(tenant_id or "")
@@ -100,6 +144,8 @@ class AgentRun:
         self.code_blocks: List[Dict[str, Any]] = []
         self.execution_logs: List[Dict[str, Any]] = []
         self.content = ""
+        self.message_id: Optional[str] = None
+        self.interactions: List[Dict[str, Any]] = []
         self.error: Optional[str] = None
         self.current_step = 1
 
@@ -115,19 +161,30 @@ class AgentRun:
         self._question_event: Optional[threading.Event] = None
         self._question_response: Optional[Dict[str, Any]] = None
         self._question_consumed = False
+        self._questions_closed = False
         self.question_count = 0
+        self._commit_lock = threading.Lock()
         self._lock = threading.Lock()
+
+    @contextmanager
+    def commit_guard(self):
+        """Serialize local persistence with stop; never enclose provider work."""
+        with self._commit_lock:
+            with self._lock:
+                allowed = not self._stop_requested and self.status == "running"
+            yield allowed
 
     def request_stop(self):
         """请求中断执行"""
         terminator = None
-        with self._lock:
+        with self._commit_lock, self._lock:
             if self.status != "running":
                 return
             self._stop_requested = True
-            self.status = "stopped"
-            self.stream_status = "done"
-            self.end_time = time.time()
+            # Close cards and unfinished code in the same critical section
+            # as the stop flag. Executor teardown may take time, and a
+            # reconnect during that wait must already see a terminal snapshot.
+            self._update_internal_state("done", {"status": "stopped"})
             approval_event = self._approval_event
             self._approval_decision = "rejected"
             self._approval_consumed = True
@@ -159,10 +216,15 @@ class AgentRun:
     def request_approval(self, approval_data: Dict[str, Any]) -> str:
         """挂起当前执行线程，向订阅者分发 approval_required 事件，等待用户授权或拒绝"""
         with self._lock:
+            if self._stop_requested or self.status != "running":
+                return "rejected"
+            if self.pending_approval is not None or self.pending_question is not None:
+                return "rejected"
+            event = threading.Event()
             self.pending_approval = approval_data
             self._approval_decision = None
             self._approval_consumed = False
-            self._approval_event = threading.Event()
+            self._approval_event = event
             self.stream_status = "waiting_approval"
 
         # 分发 approval_required 事件给前端
@@ -170,18 +232,22 @@ class AgentRun:
 
         # 阻塞等待用户决策（最长等待 300 秒 = 5 分钟）
         timeout_sec = approval_data.get("timeout_seconds", 300)
-        signaled = self._approval_event.wait(timeout=timeout_sec)
+        signaled = event.wait(timeout=timeout_sec)
 
         with self._lock:
             decision = self._approval_decision
-            self.pending_approval = None
-            self._approval_consumed = True
-            self._approval_event = None
-            if not signaled:
-                decision = "timeout"
-            elif not decision:
+            if self._approval_event is event:
+                self.pending_approval = None
+                self._approval_consumed = True
+                self._approval_event = None
+            if self._stop_requested or self.status != "running":
                 decision = "rejected"
-            self.stream_status = "executing"
+            elif decision is None:
+                # A decision accepted before we reacquire the lock wins over
+                # an expired wait, just as it does for question responses.
+                decision = "rejected" if signaled else "timeout"
+            if self.status == "running":
+                self.stream_status = "executing"
 
         self.dispatch_event("approval_resolved", {
             "approval_id": approval_data.get("approval_id"),
@@ -193,7 +259,9 @@ class AgentRun:
         """接收用户在前端提交的决策 (approve 或 reject) 并唤醒工作线程"""
         with self._lock:
             if (
-                self._approval_consumed
+                self._stop_requested
+                or self.status != "running"
+                or self._approval_consumed
                 or not self.pending_approval
                 or self.pending_approval.get("approval_id") != approval_id
             ):
@@ -220,14 +288,19 @@ class AgentRun:
         with self._lock:
             if self._stop_requested or self.status != "running":
                 return {"status": "cancelled"}
+            if self._questions_closed:
+                return {
+                    "status": "unavailable",
+                    "message": "本轮提问已超时或被跳过，不能重复追问；未回答事项仍待确认，用户在后续新运行补答后可继续访谈。",
+                }
             if self.pending_question is not None or self.pending_approval is not None:
-                return {"status": "unavailable", "message": "已有待处理的提问或审批，请采用最稳妥的默认方案继续。"}
+                return {"status": "unavailable", "message": "已有待处理的提问或审批，请先处理待办；未回答事项仍待确认，不能据此定案。"}
             if self.question_count >= MAX_QUESTIONS_PER_RUN:
                 return {
                     "status": "unavailable",
                     "message": (
                         f"本轮提问次数已达上限（{MAX_QUESTIONS_PER_RUN} 次）。"
-                        "请采用最稳妥的默认方案继续，并在最终回复里说明假设。"
+                        "未回答事项仍待确认，本次只能汇总事实与带有明确假设的草案，不能据此定案；后续新运行补答后可继续访谈。"
                     ),
                 }
             self.question_count += 1
@@ -262,6 +335,8 @@ class AgentRun:
                 # An answer accepted just as the wait expired still wins: the
                 # browser has already been told the submission succeeded.
                 response = {"status": "timeout"}
+            if response["status"] in {"timeout", "skipped"}:
+                self._questions_closed = True
             if self.status == "running":
                 self.stream_status = "executing"
 
@@ -340,21 +415,60 @@ class AgentRun:
             if sub in self.subscribers:
                 self.subscribers.remove(sub)
 
+    def resync_subscriber(self, sub: AgentRunSubscriber) -> Dict[str, Any]:
+        """Replace an overflowed reader's backlog at an atomic snapshot boundary."""
+        with self._lock:
+            sub.reset_backlog()
+            # The scheduled drain holds no old payloads after the reset;
+            # future dispatches cannot interleave with this snapshot.
+            return self._to_dict_unlocked()
+
     def dispatch_event(self, event_name: str, data: Dict[str, Any]):
         """分发事件给所有活跃订阅者并同步更新内存状态"""
         evt = {"event": event_name, "data": data, "timestamp": time.time()}
         with self._lock:
+            # The worker's stop check and its dispatch are separate calls.
+            # Reject late progress at the mutation boundary as well, so it
+            # cannot restore executing/answering after stop was acknowledged.
+            if self._stop_requested and not (
+                event_name in {"question_resolved", "approval_resolved"}
+                or (event_name == "done" and data.get("status") == "stopped")
+            ):
+                return
+            # A request can be stopped after reserving its wait slot but
+            # before reaching this dispatch. Never publish a new pending
+            # interaction on a terminal stream; resolved cleanup may follow.
+            if event_name in {"question_required", "approval_required"} and (
+                self._stop_requested or self.status != "running"
+            ):
+                return
             self.events.append(evt)
             if len(self.events) > MAX_EVENTS_PER_RUN:
                 del self.events[:-MAX_EVENTS_PER_RUN]
             self._update_internal_state(event_name, data)
-            current_subs = list(self.subscribers)
-
-        for sub in current_subs:
-            sub.put_event(event_name, data)
+            # put_event only schedules a nonblocking queue write. Keep that
+            # scheduling in event-log order so a concurrent done cannot reach
+            # subscribers before an already accepted required event.
+            for sub in self.subscribers:
+                sub.put_event(event_name, data)
 
     def _update_internal_state(self, event_name: str, data: Dict[str, Any]):
-        if event_name == "thought_chunk":
+        if event_name == "question_required":
+            question_id = data.get("question_id")
+            if question_id and not any(item["question_id"] == question_id for item in self.interactions):
+                self.interactions.append({
+                    "kind": "question", "question_id": question_id,
+                    "questions": deepcopy(data.get("questions", [])),
+                    "status": "pending", "answers": [], "text": None,
+                })
+                del self.interactions[:-MAX_QUESTIONS_PER_RUN]
+        elif event_name == "question_resolved":
+            for item in self.interactions:
+                if item["question_id"] == data.get("question_id"):
+                    item.update(status=data.get("status", "closed"),
+                                answers=deepcopy(data.get("answers") or []), text=data.get("text"))
+                    break
+        elif event_name == "thought_chunk":
             delta = data.get("delta", "")
             self.thought += delta
             self.stream_status = "thinking"
@@ -374,7 +488,8 @@ class AgentRun:
                 self.code_blocks.append(item)
         elif event_name == "execution_result":
             step = data.get("step", 1)
-            log_item = {"step": step, "output": data.get("output", ""), "status": "success"}
+            status = "error" if data.get("status") == "error" else "success"
+            log_item = {"step": step, "output": data.get("output", ""), "status": status}
             idx = next((i for i, l in enumerate(self.execution_logs) if l.get("step") == step), -1)
             if idx >= 0:
                 self.execution_logs[idx] = log_item
@@ -382,7 +497,7 @@ class AgentRun:
                 self.execution_logs.append(log_item)
             for b in self.code_blocks:
                 if b.get("step") == step and b.get("status") == "running":
-                    b["status"] = "success"
+                    b["status"] = status
         elif event_name == "answer_start":
             self.stream_status = "answering"
             for b in self.code_blocks:
@@ -395,6 +510,8 @@ class AgentRun:
             self.stream_status = "answering"
             self.content = data.get("content", "") or self.content
         elif event_name == "done":
+            if isinstance(data.get("message_id"), str):
+                self.message_id = data["message_id"]
             terminal_status = data.get("status")
             if terminal_status == "stopped":
                 self.status = "stopped"
@@ -412,12 +529,19 @@ class AgentRun:
                 self.attachments = data.get("files")
             for b in self.code_blocks:
                 if b.get("status") == "running":
-                    b["status"] = "failed" if self.status in ("error", "stopped") else "success"
+                    b["status"] = "error" if self.status in ("error", "stopped") else "success"
         elif event_name == "error":
             self.status = "error"
             self.stream_status = "error"
             self.end_time = time.time()
             self.error = data.get("error", "未知错误")
+            for b in self.code_blocks:
+                if b.get("status") == "running":
+                    b["status"] = "error"
+        if event_name in ("done", "error"):
+            for item in self.interactions:
+                if item["status"] == "pending":
+                    item["status"] = "cancelled" if self.status == "stopped" else "closed"
 
     def _to_dict_unlocked(self) -> Dict[str, Any]:
         elapsed = (self.end_time or time.time()) - self.start_time
@@ -426,8 +550,11 @@ class AgentRun:
             "bot_id": self.bot_id,
             "user_msg_id": self.user_msg_id,
             "assistant_msg_id": self.assistant_msg_id,
+            "message_id": self.message_id,
             "user_message": self.user_message,
             "attachments": self.attachments,
+            "command": self.command,
+            "question_followup": self.question_followup,
             "status": self.status,
             "stream_status": self.stream_status,
             "start_time": self.start_time,
@@ -439,6 +566,7 @@ class AgentRun:
             "current_step": self.current_step,
             "pending_approval": self.pending_approval,
             "pending_question": self._question_view_unlocked(self.pending_question),
+            "interactions": deepcopy(self.interactions),
             "error": self.error
         }
 
@@ -598,11 +726,15 @@ class AgentRunManager:
         issuer: str | None = None,
         tenant_id: str | None = None,
     ) -> bool:
-        """为指定智能体当前的挂起操作提交决策"""
+        """为指定智能体当前的挂起操作提交决策；仅运行发起人可以审批。"""
         run = self.get_active_run(bot_id, user_id, issuer, tenant_id)
-        if run:
-            return run.resolve_approval(approval_id, decision)
-        return False
+        if not run:
+            return False
+        if user_id is not None and (run.user_id, run.issuer, run.tenant_id) != (
+            str(user_id or ""), str(issuer or ""), str(tenant_id or ""),
+        ):
+            return False
+        return run.resolve_approval(approval_id, decision)
 
     def resolve_question(
         self,
@@ -682,6 +814,8 @@ class AgentRunManager:
         is_operator: bool = True,
         issuer: str = "",
         tenant_id: str = "",
+        command: Optional[Dict[str, Any]] = None,
+        question_followup: Optional[Dict[str, Any]] = None,
     ) -> AgentRun:
         """启动新的后台执行任务（若已有运行中的任务先中止旧任务）"""
         self._bot_manager = bot_manager
@@ -709,6 +843,8 @@ class AgentRunManager:
                 is_operator=is_operator,
                 issuer=issuer,
                 tenant_id=tenant_id,
+                command=command,
+                question_followup=question_followup,
             )
             self.runs[run_id] = run
             run.conversation_key = self._run_key(bot_id, user_id, issuer, tenant_id)
@@ -738,6 +874,7 @@ class AgentRunManager:
         operator_token = runtime_is_operator.set(run.is_operator)
         invocation_token = runtime_agent_invocation.set((run.run_id, run.bot_id))
         root_bot_token = runtime_root_bot_id.set(run.bot_id)
+        stream_gen = None
         try:
             stream_gen = engine.run_agent_stream(
                 run.bot_id, run.user_message, attachments=run.attachments,
@@ -746,6 +883,9 @@ class AgentRunManager:
                 approval_requester=run.request_approval,
                 question_requester=run.request_question,
                 execution_controller=run.set_execution_terminator,
+                commit_guard=run.commit_guard,
+                **({"command": run.command} if run.command else {}),
+                **({"question_followup": run.question_followup} if run.question_followup else {}),
             )
             for event_obj in stream_gen:
                 if run.is_stopped:
@@ -759,15 +899,21 @@ class AgentRunManager:
                 run.dispatch_event("error", {"error": str(e)})
                 run.dispatch_event("done", {"status": "error"})
         finally:
+            close_stream = getattr(stream_gen, "close", None)
+            if close_stream:
+                try:
+                    close_stream()
+                except Exception:
+                    logging.getLogger(__name__).exception("Agent stream cleanup failed for %s", run.run_id)
             runtime_root_bot_id.reset(root_bot_token)
             runtime_agent_invocation.reset(invocation_token)
             runtime_is_admin.reset(admin_token)
             runtime_is_operator.reset(operator_token)
             runtime_user_id.reset(token)
             runtime_auth_scope.reset(scope_token)
-            if run.status == "running":
-                run.status = "done"
-                run.stream_status = "done"
+            with run._lock:
+                needs_done = run.status == "running"
+            if needs_done:
                 run.dispatch_event("done", {"status": "done"})
             with self._lock:
                 run_key = run.conversation_key

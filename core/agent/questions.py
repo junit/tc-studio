@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import secrets
 from typing import Any
+import unicodedata
 
 MAX_QUESTIONS = 4
 MIN_OPTIONS = 2
@@ -27,13 +28,19 @@ DEFAULT_QUESTION_TIMEOUT_SECONDS = 300.0
 QUESTION_STATUSES = ("answered", "skipped", "replied", "timeout", "cancelled", "unavailable")
 QUESTION_ACTIONS = ("answer", "skip", "reply")
 
+# Rate-limiting algorithms are not credentials. Exempt only these complete
+# terms in agent question prose; MCP elicitation forms keep their strict rule.
+_TOKEN_BUCKET_TERM = re.compile(r"令牌桶|(?<![A-Za-z0-9_])token[ _-]?bucket(?![A-Za-z0-9])", re.I)
+
 _STATUS_MESSAGES = {
     "answered": "用户已作答，请按答案继续，不要重复询问同一问题。",
     "skipped": "用户跳过了提问。请采用最稳妥的默认方案继续，并在最终回复里说明你的假设。",
     "replied": "用户没有选择选项，而是直接回复了一段文字（见 text），请据此继续。",
     "timeout": (
-        "用户在等待时间内没有作答。不要再次提问；请采用最稳妥的默认方案继续，"
-        "或说明需要用户在下一条消息中补充的信息后结束本轮。"
+        "用户在等待时间内没有作答。本次运行内不要再次提问；访谈暂停，"
+        "只总结已确认事实与未确认事项。如需给出方案，只能作为待确认的假设草案，"
+        "不能称为定案、不能当作用户同意，也不能据此执行需要用户决策的操作。"
+        "用户补答后，新一轮运行可以修正假设并通过 ask_user 继续访谈。"
     ),
     "cancelled": "运行已停止，提问已取消。",
     "unavailable": "当前会话无法向用户提问。请采用最稳妥的默认方案继续，并在最终回复里说明你的假设。",
@@ -99,7 +106,7 @@ def normalize_questions(raw: Any) -> list[dict[str, Any]]:
         if question in seen_questions:
             raise QuestionValidationError("问题不能重复")
         seen_questions.add(question)
-        if sensitive.search(question) or sensitive.search(header):
+        if any(sensitive.search(_TOKEN_BUCKET_TERM.sub("", unicodedata.normalize("NFKC", text))) for text in (question, header)):
             raise QuestionValidationError(
                 "不能通过提问收集密码、令牌、密钥或其他凭据；请让用户通过平台的授权或凭据配置完成"
             )
@@ -123,6 +130,10 @@ def normalize_questions(raw: Any) -> list[dict[str, Any]]:
                 option.get("description"), MAX_DESCRIPTION_CHARS,
                 f"第 {index} 个问题的选项 description", required=False,
             )
+            if any(sensitive.search(_TOKEN_BUCKET_TERM.sub("", unicodedata.normalize("NFKC", text))) for text in (label, description)):
+                raise QuestionValidationError(
+                    "不能通过提问收集密码、令牌、密钥或其他凭据；请让用户通过平台的授权或凭据配置完成"
+                )
             recommended = _flag(option.get("recommended"), "recommended", False)
             recommended_count += int(recommended)
             options.append({"label": label, "description": description, "recommended": recommended})
@@ -188,6 +199,108 @@ def validate_answers(questions: list[dict[str, Any]], answers: Any) -> list[dict
 
 def validate_reply_text(text: Any) -> str:
     return _clean_text(text, MAX_REPLY_CHARS, "回复内容")
+
+
+def resolve_question_followup(
+    history: list[dict[str, Any]], payload: dict[str, Any],
+) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    """Resolve a late answer against the caller's latest persisted assistant turn.
+
+    Keep the original timeout immutable. The new user turn records an explicit
+    reference so display, memory and regeneration can distinguish a late answer
+    from an answer that arrived while the original run was still waiting.
+    """
+    source = history[-1] if history else {}
+    if source.get("role") != "assistant" or source.get("id") != payload.get("message_id"):
+        raise ValueError("原提问已不是当前会话的最新结果，请刷新后继续")
+    metadata = source.get("metadata") or {}
+    question = next((item for item in metadata.get("interactions", [])
+                     if item.get("kind") == "question" and item.get("question_id") == payload.get("question_id")), None)
+    if question is None or question.get("status") != "timeout":
+        raise ValueError("原提问不存在或不再接受超时补答，请刷新会话")
+    answers = validate_answers(question["questions"], payload.get("answers"))
+    followup = {"message_id": source["id"], "question_id": question["question_id"], "answers": answers}
+    lines = []
+    for index, answer in enumerate(answers, 1):
+        parts = list(answer["selected"])
+        if answer.get("other"):
+            parts.append(f"其他：{answer['other']}")
+        lines.append(f"{index}. {answer['question']}\n   → {'、'.join(parts)}")
+    message = "补充回答你刚才的问题：\n" + "\n".join(lines)
+    return message, followup, metadata.get("command")
+
+
+QUESTION_FOLLOWUP_PROMPT = (
+    "\n\n## 超时补答续接\n"
+    "用户已补答原来的超时问题。本次是新的运行：此前的 timeout 和不要再次提问只适用于原运行，"
+    "不禁止本次继续访谈。将这次真实回答作为依据，明确修正或替代此前不一致的假设；"
+    "未回答的其他事项仍未确认。若还有待决策问题，必须调用 ask_user 展示下一批 1-4 个选项题，"
+    "等待作答后再继续，不能只在 final_answer 正文中列题或把推荐项当作定案。"
+    "问题有依赖时先问前提；没有待决策问题时才汇总结论。"
+)
+
+
+def missing_interview_context(
+    user_message: str, command: dict[str, Any] | None, history: list[dict[str, Any]],
+    *, has_attachments: bool = False,
+) -> bool:
+    """Recognize a context-only continuation, scoped to this bot's history.
+
+    A slash skill selects instructions, not a conversation in another bot.
+    This narrow preflight does not infer interview subjects from old business
+    reports, sandbox variables, long-term memory, or another bot's history.
+    """
+    if command is None:
+        # An unbound /grilling falls back to plain chat during resolution.
+        # Keep context-only continuations on the same bot boundary without
+        # activating a skill or treating ordinary paths as commands.
+        if not re.match(r"^\s*/grilling(?::\S+)?(?=\s|$)", user_message, re.I):
+            return False
+    elif command.get("kind") != "skill" or command.get("name") != "grilling":
+        return False
+    text = re.sub(r"^\s*/grilling(?::\S+)?(?=\s|$)", "", user_message, flags=re.I).strip()
+    continuation = re.search(r"继续|接着|续接|\b(?:continue|resume)\b", text, re.I)
+    reference = re.search(r"刚才|补答|上[一轮次]|第[二三四五六七八九十\d]+轮|\b(?:interview|round)\b", text, re.I)
+    reference = reference or re.fullmatch(r"(?:请)?(?:继续|接着|续接)(?:访谈|采访)[。！!\s]*", text)
+    if not continuation or not reference or has_attachments:
+        return False
+    # Explicitly supplied replacement context can start an interview here.
+    if re.search(r"(?:背景|方案|主题|补答如下|我的回答|已确认)\s*[:：]\s*\S", text):
+        return False
+    prior = list(history)
+    if prior and prior[-1].get("role") == "user" and prior[-1].get("content") == user_message:
+        prior.pop()
+    latest = next((item for item in reversed(prior) if item.get("role") == "assistant"), None)
+    metadata = (latest or {}).get("metadata") or {}
+    has_questions = any(
+        item.get("kind") == "question" and item.get("questions")
+        for item in metadata.get("interactions") or [] if isinstance(item, dict)
+    )
+    return not (
+        has_questions
+        and (metadata.get("execution_guard") or {}).get("reason") != "missing_interview_context"
+    )
+
+
+def check_interview_answer(answer: Any, interactions: list[dict[str, Any]]) -> bool:
+    """Reject the grilling template's pending questions as a final answer.
+
+    This is a narrow check of the skill's explicit question format, not a
+    parser that turns arbitrary model prose into executable question payloads.
+    A terminal wait outcome or an exhausted budget may legitimately summarize
+    unresolved questions instead of asking again in the same run.
+    """
+    questions = [item for item in interactions if item.get("kind") == "question"]
+    if len(questions) >= MAX_QUESTIONS_PER_RUN or any(
+        item.get("status") in {"timeout", "skipped", "unavailable", "cancelled"} for item in questions
+    ):
+        return True
+    if re.search(r"(?m)^\s*❓\s*\*{0,2}Q\d+\b", str(answer)):
+        raise ValueError(
+            "访谈中的待回答问题必须通过 ask_user 展示选项并等待用户回答，不能仅在 final_answer 中列题。"
+            "请按依赖拆成每批 1-4 题调用 ask_user；若访谈已完成，最终只总结已确认结论。"
+        )
+    return True
 
 
 def build_tool_result(

@@ -48,6 +48,7 @@ export function mountComponent(t, compiled, name, initialProps, extraModules = [
       }]
     },
     useRef(initial) { return hook('ref', () => ({ current: initial })) },
+    useMemo(factory) { hook('memo', () => ({})); return factory() },
     useEffect(effect, dependencies) {
       const slot = hook('effect', () => ({ dependencies: undefined, cleanup: undefined }))
       slot.effect = effect
@@ -80,6 +81,7 @@ export function mountComponent(t, compiled, name, initialProps, extraModules = [
   const exports = {}
   compiled.runInNewContext({
     exports, module: { exports }, AbortController, URL, URLSearchParams, TextEncoder,
+    HTMLInputElement: class HTMLInputElement {}, HTMLTextAreaElement: class HTMLTextAreaElement {},
     require(id) { assert.ok(modules.has(id), `Unexpected runtime import: ${id}`); return modules.get(id) },
     document: { activeElement: null }, window: { confirm: () => true },
     setTimeout(callback, delay) {

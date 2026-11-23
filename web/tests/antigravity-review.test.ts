@@ -8,6 +8,7 @@ import { build } from 'vite'
 import { Marked, marked } from 'marked'
 import hljs from 'highlight.js'
 import { compileComponent } from '../scripts/test-mcp-observation.mjs'
+import * as questionHelpers from '../src/lib/agent-questions.ts'
 
 const compiled = Object.fromEntries(await Promise.all([
   'McpInputInbox', 'McpActivityInbox', 'McpObservationPanel', 'ExtensionManagerDialog',
@@ -430,17 +431,24 @@ async function compileActualSSEConsumer() {
   const moduleSource = `
     let activeRuns = {}
     let messages = []
-    const calls = { refreshes: 0 }
+    const calls = { refreshes: 0, recoveries: 0 }
     const activeBotIdRef = { current: 'bot-1' }
     const botRequestEpochRef = { current: 1 }
     const abortControllerRef = { current: null }
+    const lastTerminalRunRef = { current: {} }
+    const getAccessToken = () => 'synthetic-identity'
+    const isCurrentBotRequest = (botId, epoch) => activeBotIdRef.current === botId && botRequestEpochRef.current === epoch
+    const markActiveRunChange = () => {}
     const setActiveRunsMap = update => { activeRuns = typeof update === 'function' ? update(activeRuns) : update }
     const setMessages = update => { messages = typeof update === 'function' ? update(messages) : update }
     const setIsGenerating = () => {}
     const fetchActiveRuns = async () => { calls.refreshes++ }
+    const scheduleStreamRecovery = () => { calls.recoveries++ }
+    const cancelStreamRecovery = () => {}
     const fetchBotFiles = async () => {}
     const loadBotDetails = async () => {}
     const fetchBots = async () => {}
+    const { closePendingQuestions, receiveQuestion, upsertQuestion, resolveQuestionInList, interactionsFromMetadata } = globalThis.__questionHelpers
     const readSSEEvents = async function* () {
       for (const event of globalThis.__reviewSseEvents || []) yield event
       if (globalThis.__reviewSseFailure) throw new Error('simulated reader failure')
@@ -454,18 +462,20 @@ async function compileActualSSEConsumer() {
       messages = [{ id: 'assistant-1', role: 'assistant', content: '', isStreaming: true,
         streamStatus: 'thinking', codeBlocks: [], startTime: 1 }]
       calls.refreshes = 0
+      calls.recoveries = 0
       activeBotIdRef.current = 'bot-1'
       const controller = { signal: { aborted: Boolean(mode.aborted) } }
       abortControllerRef.current = controller
       globalThis.__reviewSseEvents = mode.events || []
       globalThis.__reviewSseFailure = Boolean(mode.failure)
+      globalThis.__parseWarnings.length = 0
       let error = null
       try {
         await consumeSSEStream({ body: {} }, 'assistant-1', 'bot-1', controller)
       } catch (cause) {
         error = cause instanceof Error ? cause.message : String(cause)
       }
-      return { activeRuns, messages, refreshes: calls.refreshes, error }
+      return { activeRuns, messages, refreshes: calls.refreshes, recoveries: calls.recoveries, error, warnings: [...globalThis.__parseWarnings] }
     }
   `
   const built = await build({
@@ -479,7 +489,9 @@ async function compileActualSSEConsumer() {
   })
   const chunks = (Array.isArray(built) ? built : [built]).flatMap(bundle => bundle.output)
   assert.equal(chunks.length, 1)
-  const context = { exports: {}, module: { exports: {} }, console }
+  const warnings = []
+  const context = { exports: {}, module: { exports: {} }, __questionHelpers: questionHelpers,
+    __parseWarnings: warnings, console: { ...console, warn: (...args) => warnings.push(args.map(String).join(' ')) } }
   new vm.Script(chunks[0].code).runInNewContext(context)
   return context.exports.exercise
 }
@@ -497,9 +509,17 @@ test('D-16 nonterminal SSE loss preserves the running inbox until authoritative 
     const result = await exercise(mode)
     assert.equal(result.activeRuns['bot-1']?.status, 'running', name)
     assert.equal(result.refreshes, 1, name)
+    assert.equal(result.recoveries, 1, name)
+    assert.equal(result.warnings.length, 0, name)
+    if (mode.failure) assert.match(result.error, /simulated reader failure/)
+    else assert.equal(result.error, null)
   }
   const terminal = await exercise({ events: [{ event: 'done', data: '{}' }] })
   assert.equal(terminal.activeRuns['bot-1'], undefined)
+  assert.equal(terminal.error, null)
+  assert.equal(terminal.warnings.length, 0)
+  assert.equal(terminal.messages[0].isStreaming, false)
+  assert.equal(terminal.recoveries, 0)
 })
 
 test('invalid synthetic-case JSON gets an actionable Chinese error without a write', async t => {

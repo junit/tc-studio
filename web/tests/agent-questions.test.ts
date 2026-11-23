@@ -1,12 +1,28 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  activateOther, activeQuestionIndex, applyQuestionResolution, buildAnswerPayload, canSubmitAnswers,
+  activateOther, activeQuestionIndex, applyQuestionFollowups, applyQuestionResolution, buildAnswerPayload, canSubmitAnswers,
   closePendingQuestions, emptyDrafts, findPendingQuestion, formatRemaining, interactionsFromMetadata,
   lateAnswerMessage, optionForShortcut, receiveQuestion, remainingSeconds, resolveQuestionInList,
   setOtherText, toggleOption, upsertQuestion,
 } from '../src/lib/agent-questions.ts'
 import type { AgentQuestionData } from '../src/lib/agent-questions.ts'
+
+test('accepted late answers remain linked after history reload and leave the timeout record unchanged', () => {
+  const cards: AgentQuestionData[] = [{ question_id: 'ask-late', status: 'timeout', questions: [{
+    id: 'q1', question: '采用哪种方式？', options: [{ label: 'CSS' }, { label: '图文' }],
+  }] }]
+  const original = structuredClone(cards)
+  const messages = [{ role: 'user', metadata: { question_followup: {
+    message_id: 'msg-original', question_id: 'ask-late', answers: [{ question_id: 'q1', selected: ['CSS'] }],
+  } } }]
+  const overlaid = applyQuestionFollowups(cards, 'msg-original', messages)
+  assert.equal(overlaid[0].status, 'answered_late')
+  assert.deepEqual(overlaid[0].answers?.[0].selected, ['CSS'])
+  assert.deepEqual(cards, original)
+  assert.deepEqual(applyQuestionFollowups(cards, 'msg-unrelated', messages), cards)
+  assert.deepEqual(applyQuestionFollowups(cards, 'msg-original', []), cards)
+})
 
 function event(overrides: Record<string, unknown> = {}) {
   return {

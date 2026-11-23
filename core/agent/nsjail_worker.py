@@ -12,6 +12,7 @@ import math
 import socket
 import struct
 import sys
+from types import ModuleType
 from typing import Any
 
 from .executor_transport import decode_message, encode_message
@@ -64,7 +65,7 @@ def _state_snapshot(state: dict[str, Any]) -> dict[str, Any]:
     budget = [MAX_STATE_BYTES]
     for key, value in state.items():
         key = str(key)
-        if key.startswith("_") or callable(value) or budget[0] <= 0:
+        if key.startswith("_") or callable(value) or isinstance(value, ModuleType) or budget[0] <= 0:
             continue
         snapshot[key] = _wire_value(value, budget=budget)
     return snapshot

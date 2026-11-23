@@ -37,21 +37,29 @@ export interface ParsedExecutionResult {
   isTraceback: boolean
   errorSnippet?: string
   isEmptyOutput: boolean
+  isFormatRetry: boolean
 }
 
 export function parseExecutionOutput(rawOutput: string): ParsedExecutionResult {
   const clean = (rawOutput || '').trim()
 
-  const isEmptyOutput =
-    !clean ||
-    clean.includes('无输出') ||
-    clean.includes('无标准输出') ||
-    clean === 'None' ||
-    clean === '```bash\n```' ||
-    clean === '```bash\n\n```'
+  const isFormatRetry =
+    clean.startsWith('> ℹ️ **模型输出格式纠错重试**') ||
+    (/Error in code parsing/i.test(clean) && /regex pattern|code snippet is invalid/i.test(clean))
 
-  // 1. 检查异常与 Traceback
-  const isTraceback = /Traceback \(most recent call last\)|Exception:|Error:|SyntaxError:|ImportError:|NameError:|FAIL/i.test(clean)
+  const isEmptyOutput =
+    !isFormatRetry &&
+    (!clean ||
+      clean.includes('无输出') ||
+      clean.includes('无标准输出') ||
+      clean === 'None' ||
+      clean === '```bash\n```' ||
+      clean === '```bash\n\n```')
+
+  // 1. 检查异常与 Traceback（模型格式重试不按沙箱代码崩溃处理）
+  const isTraceback =
+    !isFormatRetry &&
+    /Traceback \(most recent call last\)|Exception:|Error:|SyntaxError:|ImportError:|NameError:|FAIL/i.test(clean)
   let errorSnippet = ''
   if (isTraceback) {
     const lines = clean.split('\n')
@@ -183,7 +191,8 @@ export function parseExecutionOutput(rawOutput: string): ParsedExecutionResult {
     arrayItems,
     isTraceback,
     errorSnippet,
-    isEmptyOutput: isEmptyOutput || unquoted === '' || unquoted === 'None',
+    isEmptyOutput: isEmptyOutput || (!isFormatRetry && (unquoted === '' || unquoted === 'None')),
+    isFormatRetry,
   }
 }
 
@@ -270,6 +279,7 @@ export function analyzePythonScript(code: string) {
 export interface AgentStep {
   step: number
   status: 'running' | 'success' | 'error'
+  kind?: 'format_retry'
   title: string
   thoughtSummary?: string
   code?: string
@@ -408,6 +418,8 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
                   className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10px] font-mono whitespace-nowrap shrink-0 ${
                     st.status === 'running'
                       ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 animate-pulse'
+                      : st.kind === 'format_retry'
+                      ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
                       : st.status === 'error'
                       ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
                       : 'bg-slate-200/70 dark:bg-slate-700/60 text-slate-600 dark:text-slate-300'
@@ -501,6 +513,10 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
                       <span className="inline-flex items-center gap-1 text-[10px] text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/60 px-1.5 py-0.2 rounded font-mono animate-pulse shrink-0">
                         <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-ping" />
                         <span>执行中...</span>
+                      </span>
+                    ) : st.kind === 'format_retry' || parsedOutput?.isFormatRetry ? (
+                      <span className="inline-flex items-center gap-1 text-[10px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 px-1.5 py-0.2 rounded font-mono font-medium shrink-0">
+                        <span>格式重试</span>
                       </span>
                     ) : st.status === 'error' || parsedOutput?.isError ? (
                       <span className="inline-flex items-center gap-1 text-[10px] text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/60 px-1.5 py-0.2 rounded font-mono font-medium shrink-0">
@@ -649,7 +665,17 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
 
                         {/* 产物全文输出：限制 max-w-full box-border 防止水平溢出 */}
                         {isOutputExpanded && (
-                          parsedOutput?.isEmptyOutput ? (
+                          parsedOutput?.isFormatRetry ? (
+                            <div className="w-full p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/70 text-xs text-slate-600 dark:text-slate-300">
+                              <span className="font-semibold text-amber-800 dark:text-amber-200 flex items-center gap-1.5 text-xs">
+                                <Info className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+                                <span>模型输出格式纠错重试</span>
+                              </span>
+                              <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                                模型本步未按代码块格式输出，系统已自动提示模型修正格式并继续重试。
+                              </p>
+                            </div>
+                          ) : parsedOutput?.isEmptyOutput ? (
                             <div className="w-full p-2.5 rounded-xl bg-slate-100/70 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
                               <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5 text-xs">
                                 <Info className="h-3.5 w-3.5 text-blue-500 shrink-0" />
@@ -701,7 +727,7 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
 export function buildAgentRunFromMessage(msg: {
   thought?: string
   codeBlocks?: Array<{ step: number; code: string; status?: 'running' | 'success' | 'error' }>
-  executionLogs?: Array<{ step: number; output: string; status?: 'running' | 'success' | 'error' }>
+  executionLogs?: Array<{ step: number; output: string; status?: 'running' | 'success' | 'error'; kind?: string }>
   toolCalls?: Array<{ step: number; output: string }>
   metadata?: Record<string, any>
   orchestrations?: OrchestrationEvent[]
@@ -775,6 +801,10 @@ export function buildAgentRunFromMessage(msg: {
       thought = clean
     }
 
+    const isFormatRetry =
+      (logItem as any)?.kind === 'format_retry' ||
+      Boolean(logItem?.output && parseExecutionOutput(logItem.output).isFormatRetry)
+
     const isError =
       codeItem?.status === 'error' ||
       (logItem as any)?.status === 'error'
@@ -795,7 +825,7 @@ export function buildAgentRunFromMessage(msg: {
     }
 
     const analysis = codeItem?.code ? analyzePythonScript(codeItem.code) : null
-    let title = analysis?.stepTitle || `步骤 ${s} 推理分析`
+    let title = analysis?.stepTitle || (isFormatRetry ? '输出格式纠错重试' : `步骤 ${s} 推理分析`)
 
     // 1. 优先提取：如果代码第一行带有中文意图注释 (例如 "# 1. 查询指定群组资料" -> "查询指定群组资料")
     if (codeItem?.code) {
@@ -822,6 +852,7 @@ export function buildAgentRunFromMessage(msg: {
     return {
       step: s,
       status,
+      kind: isFormatRetry ? ('format_retry' as const) : undefined,
       title,
       thoughtSummary: thought || undefined,
       code: codeItem?.code,
@@ -831,7 +862,14 @@ export function buildAgentRunFromMessage(msg: {
   }).filter((st) => Boolean(st.thoughtSummary || st.code || st.output || st.status === 'running'))
 
   const isCompleted = !msg.isStreaming
-  const hasError = steps.some((s) => s.status === 'error')
+  const hasError = steps.some((s) => {
+    if (s.status !== 'error') return false
+    if (s.kind === 'format_retry') {
+      const recoveredLater = steps.some((later) => later.step > s.step && later.status === 'success')
+      return !recoveredLater
+    }
+    return true
+  })
 
   return {
     status: isCompleted ? (hasError ? 'failed' : 'completed') : 'running',

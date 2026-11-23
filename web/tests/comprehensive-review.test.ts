@@ -71,3 +71,56 @@ test('AgentTopologyViewer guards self-loop geometry and modal fetch lifecycle', 
   assert.ok(source.includes("mode === 'full' || (mode === 'modal' && isOpen)"))
   assert.ok(source.includes('dist < 1e-6'))
 })
+
+test('AgentMessageCards treats self-healed code parsing retries as non-fatal and detects legacy English text', async () => {
+  const script = await compileComponent('AgentMessageCards')
+  const jsx = (type: unknown, props: Record<string, unknown> | null, key?: unknown) => ({ type, props: props || {}, key })
+  const react = {
+    useState: (initial: unknown) => [typeof initial === 'function' ? (initial as () => unknown)() : initial, () => {}],
+    useMemo: (factory: () => unknown) => factory(),
+    useEffect: () => {},
+  }
+  const modules: Record<string, unknown> = {
+    react: { default: react, ...react },
+    'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+    'lucide-react': new Proxy({}, { get: (_t, name) => String(name) }),
+    '@/components/common/MarkdownView': { MarkdownView: 'MarkdownView' },
+    '@/components/agent/AgentTopologyViewer': { AgentTopologyViewer: 'AgentTopologyViewer' },
+  }
+  const mod = { exports: {} as Record<string, (...args: unknown[]) => any> }
+  script.runInNewContext({
+    module: mod,
+    exports: mod.exports,
+    require: (id: string) => {
+      if (!(id in modules)) throw new Error(`unexpected module: ${id}`)
+      return modules[id]
+    },
+    console,
+  })
+  const { parseExecutionOutput, buildAgentRunFromMessage } = mod.exports
+
+  const legacyRaw = 'Error in code parsing:\nYour code snippet is invalid, because the regex pattern <code>(.*?)</code> was not found in it.\n你好！'
+  const parsedLegacy = parseExecutionOutput(legacyRaw)
+  assert.equal(parsedLegacy.isFormatRetry, true)
+  assert.equal(parsedLegacy.isError, false)
+
+  const friendlyRaw = '> ℹ️ **模型输出格式纠错重试**\n\n模型本步未按 `<code>` 代码块格式输出，系统已自动提示模型修正格式并重试。'
+  const parsedFriendly = parseExecutionOutput(friendlyRaw)
+  assert.equal(parsedFriendly.isFormatRetry, true)
+  assert.equal(parsedFriendly.isError, false)
+
+  const recoveredRun = buildAgentRunFromMessage({
+    isStreaming: false,
+    executionLogs: [{ step: 1, output: friendlyRaw, status: 'error', kind: 'format_retry' }],
+    codeBlocks: [{ step: 2, code: 'final_answer("你好！")', status: 'success' }],
+  })
+  assert.equal(recoveredRun.status, 'completed')
+  assert.equal(recoveredRun.steps[0].kind, 'format_retry')
+  assert.equal(recoveredRun.steps[0].title, '输出格式纠错重试')
+
+  const failedRun = buildAgentRunFromMessage({
+    isStreaming: false,
+    executionLogs: [{ step: 1, output: friendlyRaw, status: 'error', kind: 'format_retry' }],
+  })
+  assert.equal(failedRun.status, 'failed')
+})

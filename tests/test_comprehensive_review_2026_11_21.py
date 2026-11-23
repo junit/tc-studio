@@ -532,3 +532,64 @@ def test_build_require_runtime_survives_candidate_discard_when_another_asset_use
     # M2 still references art2; public_assets and require_runtime must continue succeeding.
     assert builds.runtime(scope, art2)["command"] == ["/bin/true"]
     assert len(service.public_assets(scope)) == 2
+
+
+def test_code_parsing_error_prompt_and_friendly_observation(tmp_path):
+    from types import SimpleNamespace
+    from smolagents.utils import AgentParsingError
+    from core.agent.engine import AgentEngine, format_execution_observation
+
+    manager = BotManager(data_dir=str(tmp_path / "data"))
+    engine = AgentEngine(manager)
+    bot = manager.get_bot("default_assistant")
+    assert bot is not None
+    prompt = engine.assemble_system_prompt(bot)
+    assert "<code>" in prompt and "final_answer(" in prompt
+
+    dummy_logger = SimpleNamespace(log_error=lambda _msg: None)
+    err = AgentParsingError(
+        "Error in code parsing:\nYour code snippet is invalid, because the regex pattern <code>(.*?)</code> was not found in it.\n你好！",
+        dummy_logger,
+    )
+    rendered = format_execution_observation(err, 1)
+    assert "模型输出格式纠错重试" in rendered
+    assert "regex pattern" not in rendered
+
+    run = AgentRun("parse-retry-run", "default_assistant", "你好")
+    run.dispatch_event("execution_result", {"step": 1, "output": rendered, "status": "error", "kind": "format_retry"})
+    snapshot = run.to_dict()
+    assert snapshot["execution_logs"][0]["kind"] == "format_retry"
+    assert snapshot["execution_logs"][0]["status"] == "error"
+    assert "严禁导入 `os`" in prompt
+
+
+def test_sandbox_preloads_authorized_safe_modules_without_widening_or_leaking_state():
+    from core.agent.constants import AUTHORIZED_IMPORTS
+    from core.agent.engine import KillablePythonExecutor
+
+    # Authorized evaluator preloads json and still blocks os and allows variable rebinding.
+    ev = create_local_evaluator(AUTHORIZED_IMPORTS)
+    ev.send_tools({})
+    assert ev('json.dumps({"ok": True})').output == '{"ok": true}'
+    assert ev('time = "10:00"\ntime').output == "10:00"
+    with pytest.raises(Exception, match="not allowed"):
+        ev("import os")
+
+    # Low-level evaluator without json authorization does not preload json.
+    restricted = create_local_evaluator([])
+    restricted.send_tools({})
+    with pytest.raises(Exception, match="not defined"):
+        restricted('json.dumps({"ok": True})')
+
+    # KillablePythonExecutor works across steps and never serializes modules as strings into state.
+    executor = KillablePythonExecutor(AUTHORIZED_IMPORTS, force_spawn=True, timeout_seconds=5)
+    try:
+        executor.send_tools({})
+        out1 = executor('res = {"k": "中文"}\njson.dumps(res, ensure_ascii=False)')
+        assert out1.output == '{"k": "中文"}'
+        assert "json" not in executor.state
+        assert executor.state["res"] == {"k": "中文"}
+        out2 = executor('print(json.dumps(res, ensure_ascii=False))')
+        assert '{"k": "中文"}' in out2.logs
+    finally:
+        executor.close()

@@ -490,6 +490,8 @@ class AgentRun:
             step = data.get("step", 1)
             status = "error" if data.get("status") == "error" else "success"
             log_item = {"step": step, "output": data.get("output", ""), "status": status}
+            if isinstance(data.get("kind"), str) and data["kind"]:
+                log_item["kind"] = data["kind"]
             idx = next((i for i, l in enumerate(self.execution_logs) if l.get("step") == step), -1)
             if idx >= 0:
                 self.execution_logs[idx] = log_item

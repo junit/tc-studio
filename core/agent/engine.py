@@ -28,11 +28,13 @@ from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as Futur
 from contextlib import ExitStack, nullcontext, suppress
 from functools import wraps
 from pathlib import Path
+from types import ModuleType
 from typing import Any, cast
 
 import smolagents.agents as saa
 from smolagents import AgentMaxStepsError, CodeAgent, OpenAIServerModel
 from smolagents.agents import ActionOutput
+from smolagents.utils import AgentParsingError
 import smolagents.local_python_executor as local_python_executor
 from smolagents.local_python_executor import CodeOutput, PythonExecutor
 from smolagents.memory import ActionStep, FinalAnswerStep, PlanningStep, ToolCall
@@ -154,7 +156,7 @@ def _executor_state_snapshot(state: dict[str, Any]) -> dict[str, Any]:
     budget = [MAX_EXECUTOR_STATE_BYTES]
     for key, value in state.items():
         key = str(key)
-        if key.startswith("_") or callable(value) or budget[0] <= 0:
+        if key.startswith("_") or callable(value) or isinstance(value, ModuleType) or budget[0] <= 0:
             continue
         snapshot[key] = _executor_wire_value(value, budget=budget)
     return snapshot
@@ -2113,12 +2115,29 @@ def clean_final_answer(raw_answer: str) -> tuple[str, str]:
     return text.strip(), extracted_thought
 
 
+def _is_code_parsing_error(raw_obs: Any) -> bool:
+    """识别 smolagents.CodeAgent 因模型未输出代码块标签触发的格式解析重试错误。"""
+    if isinstance(raw_obs, AgentParsingError):
+        return True
+    lowered = str(raw_obs or "").lower()
+    return (
+        "error in code parsing" in lowered
+        and ("regex pattern" in lowered or "code snippet is invalid" in lowered)
+    )
+
+
 def format_execution_observation(raw_obs: Any, step_num: int = 1) -> str:
     """将沙箱执行输出格式化为排版优美的结构化 Markdown"""
     empty_notice = "> ℹ️ **脚本执行成功，无标准输出**\n\n*(代码已在沙箱中正常执行完成。若需在卡片中查看接口返回或计算结果，可在脚本中调用 `print(...)` 输出)*"
 
     if raw_obs is None:
         return empty_notice
+
+    if _is_code_parsing_error(raw_obs):
+        return (
+            "> ℹ️ **模型输出格式纠错重试**\n\n"
+            "模型本步未按 `<code>` 代码块格式输出，系统已自动提示模型修正格式并重试。"
+        )
 
     text = str(raw_obs).strip()
 
@@ -2327,6 +2346,22 @@ class AgentEngine:
 
         # 1. 基础人设
         prompt_parts.append(f"# 角色设定\n{bot.base_prompt}\n")
+
+        # 1.5 CodeAgent 统一输出协议与沙箱编码约束
+        allowed_imports_text = ", ".join(AUTHORIZED_IMPORTS)
+        prompt_parts.append(
+            "## 输出协议与沙箱编码规范（必遵）\n"
+            "1. 你在 CodeAgent 沙箱环境中运行。每一轮回答（包括简单问候、纯文本解释或无需调用工具的直接答复）"
+            "都**必须**通过 `<code>...</code>` 代码块调用 `final_answer(...)` 输出最终内容，禁止不带代码块直接输出纯文本。\n"
+            "   直接答复示例：\n"
+            "   <code>\n"
+            '   final_answer("你好！请问需要处理哪项腾讯云业务？")\n'
+            "   </code>\n"
+            f"2. **沙箱允许导入的标准库仅限**：`{allowed_imports_text}`（常用 `json`/`re`/`math`/`datetime`/`time`/`csv` 已按白名单预置，使用其他白名单模块请显式 `import`）。\n"
+            "3. **严禁导入 `os`、`sys`、`subprocess`、`pathlib`、`shutil`、`requests`、`urllib`、`socket` 等受限模块**：\n"
+            "   - 读取/保存/发布文件请直接调用内置 `read_file(...)`、`save_file(..., publish=True)`、`publish_file(...)`，不要使用 `os.listdir` 或 `os.path`；\n"
+            "   - 调用腾讯云或外部接口请直接调用内置 `cloud_call` / `im_call` / `live_call` 或已授权工具，不要自行发起网络请求或读取环境变量。\n"
+        )
 
         # 2. 腾讯云多业务架构与 API 调度原则（动态自适应：从 registry SSoT 自动提取，彻底拒绝硬编码）
         from ..registry import registry
@@ -3249,10 +3284,12 @@ class AgentEngine:
                         if code.get("step") == step.step_number and code.get("status") == "running":
                             code["status"] = "error" if step.error else "success"
                     if step.error:
+                        is_format_retry = _is_code_parsing_error(step.error)
                         log_item = {
                             "step": step.step_number,
-                            "output": format_execution_observation(str(step.error), step.step_number),
+                            "output": format_execution_observation(step.error, step.step_number),
                             "status": "error",
+                            **({"kind": "format_retry"} if is_format_retry else {}),
                         }
                         accumulated_execution_logs.append(log_item)
                         yield {"event": "execution_result", "data": log_item}
@@ -3289,11 +3326,17 @@ class AgentEngine:
 
                     if progress_guard.observe(step):
                         execution_guard = {"reason": "repeated_action", "step": step.step_number}
-                        final_answer = (
-                            "本次执行已停止：连续三步重复同一动作且结果没有变化，或持续遇到同一错误。"
-                            "继续重试无法推进当前任务，因此已提前终止，未等待耗尽步数上限。"
-                            "任务尚未完成，请根据执行记录补充所缺信息或修正错误后再发起。"
-                        )
+                        if _is_code_parsing_error(step.error):
+                            final_answer = (
+                                "本次执行已停止：当前模型连续三步重复出现未按 CodeAgent 代码块格式输出的问题，系统自动纠错重试未能恢复。"
+                                "请重新发送消息，或在智能体设置中切换指令遵循能力更强的模型。"
+                            )
+                        else:
+                            final_answer = (
+                                "本次执行已停止：连续三步重复同一动作且结果没有变化，或持续遇到同一错误。"
+                                "继续重试无法推进当前任务，因此已提前终止，未等待耗尽步数上限。"
+                                "任务尚未完成，请根据执行记录补充所缺信息或修正错误后再发起。"
+                            )
                         # ActionStep is yielded after execution in the agent's
                         # finalizer. Breaking here prevents the next model/tool
                         # call and skips the model-generated max-step fallback.

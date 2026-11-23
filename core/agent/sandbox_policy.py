@@ -1,6 +1,7 @@
 """Reviewed Python policies. Dependency defaults must not silently widen them."""
 
 import ast
+import importlib
 from types import MappingProxyType
 
 AGENT_IMPORTS = (
@@ -10,6 +11,9 @@ AGENT_IMPORTS = (
 # Preserve the locked evaluator's historical baseline for low-level callers
 # passing [], but do not inherit new defaults from future dependency versions.
 AGENT_BASE_IMPORTS = tuple(name for name in AGENT_IMPORTS if name not in {"csv", "json"})
+# Pure standard-library modules preloaded into evaluator state ONLY when also
+# present in evaluator.authorized_imports. Never widens the import allowlist.
+PRELOADED_SAFE_MODULES = ("json", "re", "math", "datetime", "time", "csv")
 SKILL_MODULE_ATTRIBUTES = MappingProxyType({
     "csv": frozenset({"reader", "writer", "DictReader", "DictWriter", "QUOTE_ALL", "QUOTE_MINIMAL"}),
     "datetime": frozenset({"datetime", "date", "time", "timedelta", "timezone"}),
@@ -53,6 +57,9 @@ def create_local_evaluator(imports, **kwargs):
                 reject_blocked_introspection(code_action)
             except ValueError as exc:
                 raise InterpreterError(str(exc)) from exc
+            for mod_name in PRELOADED_SAFE_MODULES:
+                if mod_name in self.authorized_imports and mod_name not in self.state:
+                    self.state[mod_name] = importlib.import_module(mod_name)
             return super().__call__(code_action)
 
     # LocalPythonExecutor adds BASE_BUILTIN_MODULES itself. Replace its resolved

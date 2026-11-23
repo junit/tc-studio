@@ -98,10 +98,13 @@ class PackageAccounting:
                         continue
                     if not re.fullmatch(r"[0-9a-f]{64}", entry.name) and not entry.name.startswith(".stage-"):
                         continue
-                    # A modern stage is the physical representation of a digest
-                    # reservation. Legacy random stages remain separate objects.
+                    # Merge a modern .stage-<digest> into its canonical digest
+                    # only when a published version or live import job already
+                    # established the authoritative manifest size. Orphan
+                    # stages stay under their literal directory name so partial
+                    # bytes never poison a later valid import of that digest.
                     match = re.fullmatch(r"\.stage-([0-9a-f]{64})", entry.name)
-                    key = match[1] if match and not (self.blobs.root / match[1]).exists() else entry.name
+                    key = match[1] if match and match[1] in objects and not (self.blobs.root / match[1]).exists() else entry.name
                     objects[key] = max(objects.get(key, 0), directory_size(Path(entry.path)))
             now = time.time()
             with self.store.connection(write=True, accounting_only=True) as connection:

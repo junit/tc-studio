@@ -553,13 +553,16 @@ class McpRuntime:
                 # every RPC keeps the same origin guard without auth replay.
                 if cancelled and cancelled():
                     raise ExtensionPermissionError("任务已取消")
+                fenced_error = None
                 async def watch_revocation(cancel_scope):
+                    nonlocal fenced_error
                     while True:
                         await anyio.sleep(0.25)
                         try:
                             check_current()
                             revoked = False
-                        except (ExtensionConflict, ExtensionPermissionError, ValueError):
+                        except (ExtensionConflict, ExtensionPermissionError, ValueError) as exc:
+                            fenced_error = exc
                             revoked = True
                         if revoked or cancelled and cancelled():
                             cancel_scope.cancel()
@@ -590,6 +593,8 @@ class McpRuntime:
                                 await close()
                     finally:
                         tasks.cancel_scope.cancel()
+                if fenced_error:
+                    raise fenced_error
                 if value is None:
                     raise ExtensionPermissionError("任务已取消或连接权限已撤销；远端副作用请核对服务端结果")
                 if definition.get("outputSchema") and value.get("structuredContent") is not None:
@@ -597,24 +602,30 @@ class McpRuntime:
                         definition["outputSchema"], "json-schema-2020-12", value["structuredContent"],
                         max_bytes=2 * 1024 * 1024, label="MCP 工具输出",
                     ))
+                # RPC completion and local validation can outlast the watcher.
+                # Accept the result only under the original, still-current grant.
+                check_current()
                 with self.store.connection(write=True) as connection:
                     self.store._audit(connection, scope, asset_id, "tool.call:" + hashlib.sha256(name.encode()).hexdigest()[:16])
                 return value
 
     async def read(self, scope: AuthScope, asset_id: str, kind: str, name: str, arguments: dict[str, str] | None = None, *,
                    input_context: dict | None = None, guard: Callable[[], None] | None = None,
-                   cancelled: Callable[[], bool] | None = None, sampler_factory=None) -> dict[str, Any]:
+                   cancelled: Callable[[], bool] | None = None, sampler_factory=None,
+                   expected_command_digest: str | None = None) -> dict[str, Any]:
         async with tracked_activity(self.store, scope, asset_id, kind, name, input_context) as (progress, activity_check, _status):
             def check():
                 activity_check()
                 if guard:
                     guard()
             return await self._read(scope, asset_id, kind, name, arguments, input_context=input_context, guard=check,
-                                    cancelled=cancelled, progress=progress, sampler_factory=sampler_factory)
+                                    cancelled=cancelled, progress=progress, sampler_factory=sampler_factory,
+                                    expected_command_digest=expected_command_digest)
 
     async def _read(self, scope: AuthScope, asset_id: str, kind: str, name: str, arguments: dict[str, str] | None = None, *,
                     input_context: dict | None = None, guard: Callable[[], None] | None = None,
-                    cancelled: Callable[[], bool] | None = None, progress=None, sampler_factory=None) -> dict[str, Any]:
+                    cancelled: Callable[[], bool] | None = None, progress=None, sampler_factory=None,
+                    expected_command_digest: str | None = None) -> dict[str, Any]:
         snapshot = self.store.get_catalog(scope, asset_id)
         if snapshot["stale"]:
             raise ExtensionConflict("请先同步资源和提示目录")
@@ -626,10 +637,22 @@ class McpRuntime:
             raise ExtensionPermissionError("此资源或提示不在已批准连接目录中")
         asset, _config = self.asset(scope, asset_id)
 
+        def check_command_pin(active, catalog=None):
+            if expected_command_digest is None:
+                return
+            current = catalog if catalog is not None else self.store.get_catalog(scope, asset_id)
+            selected = next((item for item in (current["catalog"] or {}).get("prompts", []) if item["name"] == name), None)
+            if (kind != "prompt" or current["stale"] or selected is None
+                    or definition_digest({"connection_version": active["version"], "prompt": selected}) != expected_command_digest):
+                raise ExtensionConflict("命令版本已变更，请重新选择后发送")
+
+        check_command_pin(asset, snapshot)
+
         def queued_guard():
             active, _ = self.asset(scope, asset_id)
             if active["version"] != asset["version"]:
                 raise ExtensionConflict("等待期间连接已变更")
+            check_command_pin(active)
             if guard:
                 guard()
 
@@ -640,6 +663,7 @@ class McpRuntime:
             # keeps its frozen token. Explicit edits/revocation bump version.
             if active["version"] != asset["version"] or _config.auth_type not in OAUTH_TYPES and active["credential_version"] != credential_version:
                 raise ExtensionConflict("等待期间连接或授权已变更")
+            check_command_pin(active)
             if cancelled and cancelled():
                 raise ExtensionPermissionError("任务已取消")
             if guard:
@@ -688,13 +712,16 @@ class McpRuntime:
                     return result
 
                 value = None
+                fenced_error = None
                 async with anyio.create_task_group() as tasks:
                     async def watch():
+                        nonlocal fenced_error
                         while True:
                             await anyio.sleep(0.25)
                             try:
                                 check_current()
-                            except (ValueError, PermissionError):
+                            except (ValueError, PermissionError) as exc:
+                                fenced_error = exc
                                 tasks.cancel_scope.cancel()
                                 return
                     tasks.start_soon(watch)
@@ -702,6 +729,8 @@ class McpRuntime:
                         value = await interaction.drive(operation) if interaction else await operation()
                     finally:
                         tasks.cancel_scope.cancel()
+                if fenced_error:
+                    raise fenced_error
                 if value is None:
                     raise ExtensionPermissionError("任务已取消或连接权限已撤销")
                 check_current()

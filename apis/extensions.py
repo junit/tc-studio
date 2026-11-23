@@ -11,7 +11,6 @@ import sqlite3
 import zipfile
 from typing import Any, Literal
 
-import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, Response
 from fastapi.routing import APIRoute
@@ -40,7 +39,7 @@ from core.extensions.store import ExtensionConflict, ExtensionNotFound, Extensio
 from core.extensions.sources import SkillSource, parse_source, fetch_source, token_headers
 from core.extensions.source_access import source_snapshot
 from core.extensions.marketplace import AddMcp, MarketNetworkError, ResolveSkill, discovery_slot, search_skills, search_mcp, resolve_skill, resolve_mcp
-from core.extensions.market_install import add_mcp, decorate_mcp, install_known_skill, skill_state, skill_states
+from core.extensions.market_install import add_mcp, decorate_mcp, install_known_skill, skill_states
 from core.extensions.script_runtime import runtime_catalog
 from core.extensions.work_limits import work_slot
 from core.extensions.skill_review import check_validation_capability, script_skill_diff, script_skill_target, skill_package_target, review_identity
@@ -919,7 +918,10 @@ def resolve_validation_target(target: dict, user: CurrentUser, extensions: Exten
     if target["kind"] == "skill_package":
         resolved = skill_package_target(extensions, user.auth_scope, target["asset_id"], target["version_id"], target["script"])
     else:
-        require_bot(target["bot_id"], user)
+        try:
+            require_bot(target["bot_id"], user)
+        except HTTPException as exc:
+            raise ExtensionPermissionError(str(exc.detail or "BOT 不存在或无权访问")) from None
         resolved = script_skill_target(bot_manager, target["bot_id"], target["name"], target["revision"])
     if resolved[0] != target:
         raise ExtensionConflict("技能版本或契约已经变更")
@@ -1329,21 +1331,28 @@ async def market_import(payload: MarketSkillPayload, response: Response, user: C
                 # Retry the exact reviewed immutable publication after a lost
                 # HTTP response, without creating another asset or overwriting
                 # an unrelated package with the same display name.
-                for asset in extensions.store.list_assets(user.auth_scope, "skill_package"):
-                    if asset["visibility"] != "personal" or not asset.get("owned", asset["owner_subject"] == user.subject):
-                        continue
-                    for version in extensions.store.list_versions(user.auth_scope, asset["id"]):
-                        source = version["manifest"].get("source", {})
-                        if (version["digest"] == payload.bundle_digest
-                                and version["manifest"]["files"]["SKILL.md"]["sha256"] == payload.instructions_digest
-                                and source.get("import_channel") == "market"
-                                and source.get("repository") == payload.source.repository
-                                and source.get("subdirectory", "") == payload.source.subdirectory
-                                and source.get("commit") == payload.source.commit):
-                            value = {"asset": extensions.public_asset(user.auth_scope, asset), "version": version, "state": "inspected"}
-                            if payload.install:
-                                value.update(install_known_skill(extensions, user.auth_scope, {"asset_id": asset["id"], "version_id": version["id"]}))
-                            return value
+                def find_existing_market_import():
+                    for asset in extensions.store.list_assets(user.auth_scope, "skill_package"):
+                        if asset["visibility"] != "personal" or not asset.get("owned", asset["owner_subject"] == user.subject):
+                            continue
+                        for version in extensions.store.list_versions(user.auth_scope, asset["id"]):
+                            source = version["manifest"].get("source", {})
+                            if (version["digest"] == payload.bundle_digest
+                                    and version["manifest"]["files"]["SKILL.md"]["sha256"] == payload.instructions_digest
+                                    and source.get("import_channel") == "market"
+                                    and source.get("repository") == payload.source.repository
+                                    and source.get("subdirectory", "") == payload.source.subdirectory
+                                    and source.get("commit") == payload.source.commit):
+                                public_version = {key: value for key, value in version.items() if key != "blob_uri"}
+                                value = {"asset": extensions.public_asset(user.auth_scope, asset), "version": public_version, "state": "inspected"}
+                                if payload.install:
+                                    value.update(install_known_skill(extensions, user.auth_scope, {"asset_id": asset["id"], "version_id": version["id"]}))
+                                return value
+                    return None
+
+                existing = await run_in_threadpool(find_existing_market_import)
+                if existing is not None:
+                    return existing
             data, provenance = await fetch_source(payload.source)
             from core.extensions.bundles import inspect_zip
             _manifest, files = await run_in_threadpool(inspect_zip, data)

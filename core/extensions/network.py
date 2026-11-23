@@ -138,11 +138,14 @@ class _BoundedStream(httpx2.AsyncByteStream):
                     raise ValueError("扩展服务响应超过大小限制")
                 yield chunk
         finally:
-            if pending is not None:
-                pending.cancel()
-                with suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
-                    await pending
-            await self.source.aclose()
+            import anyio
+            with anyio.CancelScope(shield=True):
+                if pending is not None:
+                    pending.cancel()
+                    with suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
+                        await pending
+                with suppress(Exception):
+                    await self.source.aclose()
 
     async def aclose(self):
         await self.source.aclose()

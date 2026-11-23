@@ -42,13 +42,16 @@ class PackageRunPin:
                     raise ExtensionConflict("技能包版本已归档，请启动新任务")
                 connection.execute("INSERT INTO extension_package_run_pins VALUES(?,?,?,?,?,?)",
                                    (self.run_id, version, *values, time.time() + LEASE_SECONDS))
-        self.finalizer = weakref.finalize(self, _release, store, self.run_id, self.stopped)
+        # GC may run inside schema initialization or an active write. Never
+        # open a database on that thread: wake the existing lease thread so
+        # its finalizer can release the row after the owner drops its locks.
+        self.finalizer = weakref.finalize(self, self.stopped.set)
         # The thread retains only lease data, never the run or its tool objects.
         stopped, failed, run_id = self.stopped, self.failed, self.run_id
 
         def heartbeat():
-            while not stopped.wait(LEASE_SECONDS / 3):
-                try:
+            try:
+                while not stopped.wait(LEASE_SECONDS / 3):
                     with store.connection(write=True, accounting_only=True) as connection:
                         now = time.time()
                         count = connection.execute(
@@ -58,9 +61,10 @@ class PackageRunPin:
                     if count != len(versions):
                         failed.set()
                         return
-                except Exception:
-                    failed.set()
-                    return
+            except Exception:
+                failed.set()
+            finally:
+                _release(store, run_id, stopped)
 
         threading.Thread(target=heartbeat, name="skill-package-lease", daemon=True).start()
 
@@ -75,4 +79,7 @@ class PackageRunPin:
                 raise ExtensionConflict("技能包版本固定已过期，请启动新任务")
 
     def close(self):
-        self.finalizer()
+        # Explicit run cleanup remains synchronous, so callers may archive a
+        # version immediately after closing it. GC uses the lease thread.
+        if self.finalizer.detach() is not None:
+            _release(self.store, self.run_id, self.stopped)

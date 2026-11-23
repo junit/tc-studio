@@ -16,6 +16,7 @@ import math
 import re
 import time
 from typing import Any
+import unicodedata
 import uuid
 from urllib.parse import urlsplit
 
@@ -64,7 +65,10 @@ def checked_form(schema: Any) -> dict:
     for name, field in fields.items():
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", name) or name in _DANGEROUS_NAMES or not isinstance(field, dict):
             raise ValueError("MCP 输入字段名无效")
-        if _SENSITIVE.search(name) or any(_SENSITIVE.search(str(field.get(key, ""))) for key in ("title", "description")):
+        if _SENSITIVE.search(unicodedata.normalize("NFKC", name)) or any(
+            _SENSITIVE.search(unicodedata.normalize("NFKC", str(field.get(key) or "")))
+            for key in ("title", "description")
+        ):
             raise ValueError("MCP 表单不能收集密码、令牌或其他凭据，请使用外部授权流程")
         for key in ("title", "description"):
             if key in field:

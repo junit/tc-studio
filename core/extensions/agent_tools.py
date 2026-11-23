@@ -85,17 +85,40 @@ class BoundAssetRun:
         self.check(required_capability="skill_packages" if kind == "skill_package" else "mcp" if kind == "mcp" else None)
         runtime = runtime_catalog()
         supported = {suffix for profile in runtime["profiles"] for suffix in profile["suffixes"]}
+        current_bindings = {
+            item["id"]: item for item in self.service.store.list_bindings(self.scope, self.context.bot_id)
+        }
+        if kind == "mcp":
+            current_bindings.update({
+                item["id"]: item for item in self.service.store.list_bot_templates(self.scope, self.context.bot_id)
+            })
         values = []
         for asset_id, asset in self.assets.items():
             if asset_id in self.template_origins.values():
                 continue
             if kind is not None and asset["kind"] != kind:
                 continue
-            item = {"id": asset_id, "kind": asset["kind"], "name": asset["name"], "enabled": asset["enabled"]}
+            current_asset = current_bindings.get(asset_id)
+            if not current_asset or not current_asset["enabled"]:
+                continue
+            if asset["kind"] == "mcp":
+                try:
+                    self.check(asset_id)
+                except (ExtensionNotFound, ExtensionPermissionError, ExtensionConflict):
+                    continue
+            item = {"id": asset_id, "kind": asset["kind"], "name": current_asset["name"], "enabled": current_asset["enabled"]}
             if asset["kind"] == "skill_package":
                 install = self.skill_packages.get(asset_id)
                 if not install or not install["enabled"]:
                     continue
+                try:
+                    current_install = self.service.store.get_install(self.scope, asset_id)
+                except ExtensionNotFound:
+                    continue
+                if not current_install["enabled"]:
+                    continue
+                # Authorization follows the live install; metadata stays on
+                # this run's leased version, even after a newer installation.
                 requirements = install["manifest"]["runtime"]
                 external = requirements.get("external_script_types", requirements.get("unsupported_script_types", []))
                 item.update(description=install["manifest"]["description"], version_id=install["version_id"], runtime={
@@ -128,6 +151,28 @@ class BoundAssetRun:
 
 class SkillPackageRun(BoundAssetRun):
     asset_kind = "skill_package"
+
+    def select_version(self, asset_id: str, version_id: str):
+        """Keep explicit/replayed skill selection pinned for every later tool call."""
+        self.check(asset_id)
+        install = self.skill_packages.get(asset_id)
+        if not install:
+            raise ExtensionPermissionError("本次任务没有可用的技能安装")
+        if install["version_id"] == version_id:
+            return
+        version = next((item for item in self.service.store.list_versions(self.scope, asset_id)
+                        if item["id"] == version_id), None)
+        if version is None:
+            raise ExtensionConflict("任务固定的技能版本已归档")
+        from .package_pins import PackageRunPin
+
+        installs = {**self.skill_packages, asset_id: {**version, "version_id": version_id, "enabled": True}}
+        pin = PackageRunPin(self.service.store, self.scope, installs)
+        previous = self.pin
+        self.skill_packages, self.pin = installs, pin
+        self.activated.discard(asset_id)
+        if previous:
+            previous.close()
 
     def use(self, action: str, extension_id: str, resource: str | None, arguments: dict | None):
         self.check(extension_id)
@@ -307,7 +352,12 @@ class McpConnectionRun(BoundAssetRun):
             return call()
 
 
-    def use(self, action: str, extension_id: str, resource: str | None, arguments: dict | None):
+    def use(self, action: str, extension_id: str, resource: str | None, arguments: dict | None, *,
+            expected_command_digest: str | None = None):
+        # Only the host command loader supplies this pin; model tools keep
+        # their existing inputs and cannot select or override it in arguments.
+        if expected_command_digest is not None and action != "get-prompt":
+            raise ValueError("命令版本固定只适用于 MCP 提示")
         self.check(extension_id)
         asset = self.assets[extension_id]
         if asset["visibility"] == "shared":
@@ -379,7 +429,7 @@ class McpConnectionRun(BoundAssetRun):
             return self.authorized_call(extension_id, lambda: self.service.mcp.read(
                 self.scope, extension_id, "resource" if action == "read-resource" else "prompt", resource or "", arguments,
                 input_context=self.input_context, guard=lambda: self.check(extension_id), cancelled=runtime_capability_cancelled.get(),
-                sampler_factory=self.sampler,
+                sampler_factory=self.sampler, expected_command_digest=expected_command_digest,
             ))
         raise ValueError("此 MCP 连接不支持请求的动作")
 

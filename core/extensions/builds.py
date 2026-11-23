@@ -679,6 +679,25 @@ class PackageBuilds:
             (encode(config), now, target["id"], row["target_version"]),
         )
         connection.execute(
+            "UPDATE extension_runtime_versions SET state='retained',updated_at=? WHERE asset_id=? AND state='active'",
+            (now, target["id"]),
+        )
+        existing_rv = connection.execute(
+            "SELECT id FROM extension_runtime_versions WHERE asset_id=? AND artifact_id=? AND state!='discarded' LIMIT 1",
+            (target["id"], artifact_id),
+        ).fetchone()
+        if existing_rv is not None:
+            connection.execute(
+                "UPDATE extension_runtime_versions SET state='active',updated_at=? WHERE id=?",
+                (now, existing_rv[0]),
+            )
+        else:
+            connection.execute(
+                "INSERT INTO extension_runtime_versions(id,issuer,tenant_id,owner_subject,asset_id,artifact_id,source_version,state,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,'active',?,?)",
+                (uuid.uuid4().hex, *scope_values(scope), target["id"], artifact_id, row["target_version"] + 1, now, now),
+            )
+        connection.execute(
             "UPDATE extension_build_intents SET state='installed',asset_id=?,updated_at=? WHERE id=? AND state='queued'",
             (target["id"], now, row["id"]),
         )
@@ -730,9 +749,16 @@ class PackageBuilds:
                 "AND json_extract(config_json,'$.stdio_template_version')=?",
                 (scope.issuer, scope.tenant_id, template["id"], target_version),
             ).fetchall()
+            repaired_templates: dict[str, tuple[int, int]] = {}
+            for item in rows:
+                if item["visibility"] == "shared":
+                    repaired_templates[item["id"]] = (item["version"], item["version"] + 1)
             for item in rows:
                 config = json.loads(item["config_json"])
                 config["stdio_template_version"] = new_version
+                parent_id = config.get("template_id")
+                if parent_id in repaired_templates and config.get("template_version") == repaired_templates[parent_id][0]:
+                    config["template_version"] = repaired_templates[parent_id][1]
                 connection.execute(
                     "UPDATE extension_assets SET config_json=?,version=version+1,updated_at=? WHERE id=?",
                     (encode(config), now, item["id"]),
@@ -777,9 +803,17 @@ class PackageBuilds:
 
     @staticmethod
     def require_runtime(connection, scope, artifact_id):
+        values = scope_values(scope)
         row = connection.execute(
-            "SELECT a.runtime_json FROM extension_build_artifacts a JOIN extension_build_intents i ON i.build_id=a.build_id JOIN extension_package_builds b ON b.id=a.build_id WHERE a.id=? AND i.issuer=? AND i.tenant_id=? AND i.owner_subject=? AND i.state='installed' AND b.state='succeeded' LIMIT 1",
-            (artifact_id, *scope_values(scope)),
+            "SELECT a.runtime_json FROM extension_build_artifacts a "
+            "JOIN extension_package_builds b ON b.id=a.build_id "
+            "WHERE a.id=? AND b.state='succeeded' AND ("
+            "EXISTS(SELECT 1 FROM extension_build_intents i WHERE i.build_id=a.build_id "
+            "AND i.issuer=? AND i.tenant_id=? AND i.owner_subject=? AND i.state='installed') "
+            "OR EXISTS(SELECT 1 FROM extension_assets x WHERE x.issuer=? AND x.tenant_id=? AND x.owner_subject=? "
+            "AND x.kind='mcp' AND x.deleted=0 AND json_extract(x.config_json,'$.build_artifact_id')=a.id)"
+            ") LIMIT 1",
+            (artifact_id, *values, *values),
         ).fetchone()
         if not row:
             raise ExtensionNotFound("构建产物不存在或无权使用，请先安装此包")

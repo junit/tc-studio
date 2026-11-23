@@ -14,7 +14,9 @@ from .store import ExtensionConflict, ExtensionPermissionError, ExtensionStore, 
 
 WATCH_SECONDS = 900
 OWNER_TTL = 20
-WATCH_RESERVATION = 24 * 1024
+# begin() allows up to 12 KiB of resource_uris; observation results store both
+# honored resource_subscriptions and per-URI resource_snapshots plus metadata.
+WATCH_RESERVATION = 32 * 1024
 ACTIVE_STATES = {"queued", "running", "reconnecting"}
 
 

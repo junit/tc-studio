@@ -162,5 +162,11 @@ class RuntimeVersions:
             if version["artifact_id"] == asset["config"]["build_artifact_id"]:
                 raise ExtensionConflict("不能移除当前使用的运行版本")
             connection.execute("UPDATE extension_runtime_versions SET state='discarded',catalog_json=NULL,updated_at=? WHERE id=?", (time.time(), version_id))
-            connection.execute("UPDATE extension_build_intents SET state='cancelled',updated_at=? WHERE id=? AND intent_kind='candidate'", (time.time(), version_id))
+            still_referenced = connection.execute(
+                "SELECT 1 FROM extension_assets WHERE issuer=? AND tenant_id=? AND owner_subject=? "
+                "AND kind='mcp' AND deleted=0 AND id!=? AND json_extract(config_json,'$.build_artifact_id')=? LIMIT 1",
+                (*scope_values(scope), asset_id, version["artifact_id"]),
+            ).fetchone()
+            if not still_referenced:
+                connection.execute("UPDATE extension_build_intents SET state='cancelled',updated_at=? WHERE id=? AND intent_kind='candidate'", (time.time(), version_id))
             self.store._audit(connection, scope, asset_id, "runtime.discard")

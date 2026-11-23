@@ -1,10 +1,11 @@
 from pathlib import Path
 import socket
 import threading
+from types import SimpleNamespace
 
 import pytest
 
-from core.agent.file_capabilities import FILE_OPERATION, FileCapabilityBroker, RemoteFile
+from core.agent.file_capabilities import FileCapabilityBroker, RemoteFile
 
 
 def test_nsjail_file_proxy_uses_bounded_socket_rpc_without_host_objects(tmp_path):
@@ -13,6 +14,10 @@ def test_nsjail_file_proxy_uses_bounded_socket_rpc_without_host_objects(tmp_path
 
     left, right = socket.socketpair()
     owner = NsJailPythonExecutor.__new__(NsJailPythonExecutor)
+    # This socket-only protocol probe bypasses the platform-specific constructor.
+    # Model an open executor without weakening its production cancellation checks.
+    owner._closed = False
+    owner._process = SimpleNamespace(is_alive=lambda: True)
     owner.additional_functions = {"open": lambda *args, **kwargs: _confined_open(str(tmp_path), *args, **kwargs)}
     owner._file_broker = FileCapabilityBroker()
     owner._tools = {}

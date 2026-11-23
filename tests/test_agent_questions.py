@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import os
 import socket
 import threading
@@ -96,6 +95,68 @@ def test_normalize_questions_assigns_ids_and_defaults():
 def test_normalize_questions_rejects_malformed_or_sensitive_questions(raw, message):
     with pytest.raises(QuestionValidationError, match=message):
         normalize_questions(raw)
+
+
+def test_normalize_questions_accepts_grilling_rate_limit_question():
+    question = {
+        "question": "Q15 限速与配额：①按 IM 官方频率限制自适应（令牌桶+429/错误码退避）②固定 QPS 硬限 ③不限速靠重试兜底？",
+        "header": "限速配额",
+        "options": [
+            {"label": "①令牌桶 + 官方错误码自适应退避", "recommended": True},
+            {"label": "②固定 QPS 硬限"},
+            {"label": "③不限速靠重试兜底"},
+        ],
+    }
+    normalized = normalize_questions([question])
+    assert normalized[0]["question"] == question["question"]
+    assert normalized[0]["options"][0]["label"] == question["options"][0]["label"]
+
+
+@pytest.mark.parametrize("field", ["question", "header"])
+@pytest.mark.parametrize("term", ["令牌桶", "token bucket", "Token-Bucket", "TokenBucket"])
+def test_normalize_questions_accepts_token_bucket_terminology(field, term):
+    question = _question(**{field: term}) if field == "header" else _question(term)
+    assert normalize_questions([question])[0][field] == term
+
+
+@pytest.mark.parametrize("text", [
+    "请提供令牌桶服务的访问令牌",
+    "令牌桶限速服务的数据库密码是什么？",
+    "请在其他选项填写令牌桶服务的 API key",
+    "Which API key should the token bucket service use?",
+    "Provide the token bucket service's access token.",
+    "Paste the private key for the TokenBucket service.",
+    "Token-Bucket password?",
+])
+def test_token_bucket_terminology_does_not_hide_credential_requests(text):
+    with pytest.raises(QuestionValidationError, match="凭据"):
+        normalize_questions([_question(text)])
+
+
+def test_token_bucket_terminology_does_not_hide_sensitive_headers():
+    with pytest.raises(QuestionValidationError, match="凭据"):
+        normalize_questions([_question(header="令牌桶 密钥")])
+
+
+@pytest.mark.parametrize("field", ["label", "description"])
+def test_ask_user_rejects_credential_requests_in_options_before_display(field):
+    from core.agent.tools import AskUserTool
+
+    displayed = []
+    tool = AskUserTool(question_requester=lambda request: displayed.append(request))
+    option = {"label": "继续", "description": "使用当前授权"}
+    option[field] = "请在其他输入框粘贴生产 API token 和 secret key"
+    with pytest.raises(QuestionValidationError, match="凭据"):
+        tool.forward([_question("下一步如何继续？", options=[option, {"label": "取消"}])])
+    assert displayed == []
+
+
+@pytest.mark.parametrize("field", ["label", "description"])
+def test_question_options_accept_token_bucket_without_credentials(field):
+    option = {"label": "自适应限速", "description": "按官方错误码退避"}
+    option[field] = "令牌桶 / Token-Bucket 自适应限速"
+    question = normalize_questions([_question(options=[option, {"label": "固定速率"}])])[0]
+    assert question["options"][0][field] == option[field]
 
 
 def test_multi_select_question_may_recommend_several_options():
@@ -209,6 +270,7 @@ def test_skip_and_timeout_resolve_without_answers():
     thread.join(timeout=5)
     assert result["value"] == {"status": "skipped"}
 
+    run = AgentRun("run-timeout", "default_assistant", "next task")
     started = time.monotonic()
     timed_out = run.request_question({
         "question_id": "ask_timeout", "questions": normalize_questions([_question()]), "timeout_seconds": 0.2,
@@ -252,13 +314,43 @@ def test_stop_wakes_pending_question_as_cancelled():
     assert run.request_question({"question_id": "after-stop", "questions": [], "timeout_seconds": 1}) == {"status": "cancelled"}
 
 
+@pytest.mark.parametrize("outcome", ["timeout", "skipped"])
+def test_terminal_question_outcome_closes_only_this_runs_question_channel(monkeypatch, outcome):
+    from core.agent.tools import AskUserTool
+
+    def make_tool(run):
+        dispatch = run.dispatch_event
+
+        def observe(name, data):
+            dispatch(name, data)
+            if name == "question_required" and outcome == "skipped":
+                assert run.resolve_question(data["question_id"], "skip")
+
+        monkeypatch.setattr(run, "dispatch_event", observe)
+        return AskUserTool(question_requester=lambda request: run.request_question({
+            **request, "timeout_seconds": 0.001,
+        }))
+
+    run = AgentRun("closed-questions", "default_assistant", "task")
+    tool = make_tool(run)
+    assert tool.forward([_question()])["status"] == outcome
+    assert tool.forward([_question("需要哪些报告？")])["status"] == "unavailable"
+    assert len([event for event in run.events if event["event"] == "question_required"]) == 1
+    assert run.pending_question is None
+
+    # A later follow-up is a fresh run and can ask its own questions.
+    next_run = AgentRun("new-questions", "default_assistant", "follow-up")
+    assert make_tool(next_run).forward([_question()])["status"] == outcome
+    assert len([event for event in next_run.events if event["event"] == "question_required"]) == 1
+
+
 def test_question_budget_and_concurrent_approval_make_asking_unavailable():
     run = AgentRun("run-q", "default_assistant", "task")
     for index in range(MAX_QUESTIONS_PER_RUN):
         thread, result = _ask_in_thread(run)
-        assert run.resolve_question("ask_test", "skip")
+        assert run.resolve_question("ask_test", "answer", answers=[{"question_id": "q1", "selected": ["测试环境"]}])
         thread.join(timeout=5)
-        assert result["value"]["status"] == "skipped", index
+        assert result["value"]["status"] == "answered", index
     events_before = len(run.events)
     over_budget = run.request_question({"question_id": "ask_extra", "questions": [], "timeout_seconds": 1})
     assert over_budget["status"] == "unavailable" and "上限" in over_budget["message"]
@@ -374,6 +466,41 @@ def test_catalog_exposes_ask_user_only_to_interactive_agent_runs(bot_manager):
     for kind, expected in (("agent", True), ("delegate", False)):
         tools = build_capability_tools(CapabilityContext("default_assistant", bot_manager, TimClient(), kind=kind))
         assert ("ask_user" in {tool.name for tool in tools}) is expected, kind
+
+
+@pytest.mark.parametrize("kind, has_requester, disabled, interactive", [
+    ("agent", True, False, True),
+    ("agent", False, False, False),
+    ("agent", True, True, False),
+    ("delegate", True, False, False),
+])
+def test_skill_interview_guidance_requires_an_available_question_channel(
+    bot_manager, kind, has_requester, disabled, interactive,
+):
+    from core.agent.capabilities import (
+        CapabilityContext, CapabilitySession, load_capability_snapshot, update_capability_policy,
+    )
+    from core.tim_client import TimClient
+
+    if disabled:
+        snapshot = load_capability_snapshot(bot_manager)
+        update_capability_policy(
+            bot_manager, ["ask_user"], expected_version=snapshot.version,
+            catalog_version=snapshot.catalog_version,
+        )
+    context = CapabilityContext(
+        "default_assistant", bot_manager, TimClient(), kind=kind,
+        question_requester=(lambda request: {"status": "skipped"}) if has_requester else None,
+    )
+    with CapabilitySession(context) as session:
+        prompt = session.prompt_description()
+        if interactive:
+            assert "## 用户交互" in prompt
+            assert "技能包" in prompt and "ask_user" in prompt
+            assert "final_answer" in prompt
+            assert "1-4" in prompt and "未回答" in prompt
+        else:
+            assert "## 用户交互" not in prompt
 
 
 def test_ask_user_tool_without_requester_is_unavailable_and_validates_first():
@@ -503,6 +630,7 @@ def _bare_nsjail_executor(**overrides):
         additional_authorized_imports=[], max_print_outputs_length=None, timeout_seconds=30,
         lifetime_seconds=3600, state={"__name__": "__main__"}, static_tools=None, custom_tools={},
         additional_functions={}, _tools={}, _process=None, _socket=None, _closed=False,
+        _lifecycle_lock=threading.RLock(),
         _approval_callback=None, _orchestration_callback=None, _file_broker=FileCapabilityBroker(),
     )
     values.update(overrides)
@@ -581,6 +709,31 @@ def test_nsjail_restarted_worker_receives_tool_proxies_again(monkeypatch):
         executor.close()
         for _process, _received, thread in workers:
             thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("cancel_source", ["terminate", "inherited"])
+def test_cancelled_nsjail_executor_cannot_restart_or_dispatch(monkeypatch, cancel_source):
+    import core.agent.engine as module
+    from core.runtime_context import capability_cancellation
+
+    def must_not_start(*args, **kwargs):
+        pytest.fail("A cancelled jail attempted to start a new worker")
+
+    monkeypatch.setattr(module.subprocess, "Popen", must_not_start)
+    calls = []
+    executor = _bare_nsjail_executor(_tools={"cloud_call": lambda: calls.append("called")})
+    if cancel_source == "terminate":
+        executor.terminate()
+    try:
+        with capability_cancellation(lambda: cancel_source == "inherited"):
+            with capability_cancellation(lambda: False):
+                with pytest.raises(RuntimeError, match="已关闭|已取消"):
+                    executor("cloud_call()")
+                with pytest.raises(RuntimeError, match="已关闭|已取消"):
+                    executor._dispatch_capability({"kind": "tool_call", "name": "cloud_call"})
+    finally:
+        executor.close()
+    assert calls == []
 
 
 def test_nsjail_reports_lost_capability_result_without_hiding_the_side_effect():
@@ -681,3 +834,22 @@ def test_real_code_agent_question_round_trip_persists_interaction(bot_manager, m
     assert interactions[0]["question_id"] == pending["question_id"]
     assert interactions[0]["status"] == "answered"
     assert interactions[0]["answers"][0]["selected"] == ["测试环境"]
+
+
+def test_timeout_preserves_unconfirmed_decisions_and_limits_no_reask_to_current_run():
+    message = build_tool_result("timeout")["message"]
+    assert "本次运行" in message and "草案" in message and "不能" in message
+    assert "定案" in message and "补答" in message
+
+
+def test_interview_check_rejects_markdown_questions_but_allows_terminal_summaries():
+    from core.agent.questions import check_interview_answer
+
+    pending = "第 2 轮：\n❓ **Q5** - **鉴权**：①入会票据；②仅靠群号？\n➡️ 推荐①\n请回复你的选择。"
+    with pytest.raises(ValueError, match="ask_user"):
+        check_interview_answer(pending, [])
+    assert check_interview_answer("已确认采用 CSS，访谈完成。", []) is True
+    assert check_interview_answer(pending, [{"kind": "question", "status": "timeout"}]) is True
+    assert check_interview_answer(pending, [{"kind": "question", "status": "skipped"}]) is True
+    with pytest.raises(ValueError, match="ask_user"):
+        check_interview_answer(pending, [{"kind": "question", "status": "answered"}])

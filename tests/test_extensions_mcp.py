@@ -269,6 +269,61 @@ async def test_remote_definition_drift_denies_call(peer, extensions, identity):
 
 
 @pytest.mark.asyncio
+async def test_slash_prompt_uses_real_mcp_runtime_and_honors_stop(peer, extensions, identity, tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from core.agent.bot_manager import BotManager
+    from core.agent.commands import command_catalog, load_command, resolve_command
+    from core.extensions.agent_tools import McpConnectionRun
+    from core.runtime_context import capability_cancellation, runtime_auth_scope, runtime_is_operator
+
+    base, server, events = peer
+
+    @server.prompt()
+    async def slow_prompt(topic: str) -> str:
+        events["prompt_started"] = True
+        await anyio.sleep(10)
+        return topic
+
+    saved = connection(extensions, identity, base)
+    await extensions.mcp.discover(identity, saved["id"])
+    monkeypatch.setattr(ExtensionService, "for_manager", classmethod(lambda cls, manager: extensions))
+    token, operator = runtime_auth_scope.set(identity), runtime_is_operator.set(True)
+    try:
+        manager = BotManager(data_dir=str(tmp_path / "bots"))
+        context = SimpleNamespace(manager=manager, bot_id="default_assistant", kind="agent", approval_requester=None)
+        extensions.store.replace_bindings(identity, context.bot_id, [saved["id"]])
+        catalog = command_catalog(manager, context.bot_id)
+        greeting = next(entry for entry in catalog if entry["prompt_name"] == "greeting")
+        selected = resolve_command(manager, context.bot_id, greeting["token"] + ' {"name":"Alice"}')
+        run = McpConnectionRun(context)
+        try:
+            content = await anyio.to_thread.run_sync(lambda: load_command(context, {"mcp": run}, selected))
+            assert "Hello Alice" in content
+            assert events["writes"] == 0
+            slow = next(entry for entry in catalog if entry["prompt_name"] == "slow_prompt")
+            selected = resolve_command(manager, context.bot_id, slow["token"] + ' {"topic":"design"}')
+            cancelled = threading.Event()
+
+            async def stop_when_started():
+                with anyio.fail_after(5):
+                    while not events.get("prompt_started"):
+                        await anyio.sleep(0.01)
+                cancelled.set()
+
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(stop_when_started)
+                with capability_cancellation(cancelled.is_set), pytest.raises(ExtensionPermissionError, match="任务已取消"):
+                    with anyio.fail_after(5):
+                        await anyio.to_thread.run_sync(lambda: load_command(context, {"mcp": run}, selected))
+        finally:
+            run.close()
+    finally:
+        runtime_is_operator.reset(operator)
+        runtime_auth_scope.reset(token)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("auth,field,header", [("bearer", "token", b"authorization"), ("api-key", "api_key", b"x-api-key"), ("headers", "header.X-Synthetic", b"x-synthetic")])
 async def test_static_credentials_are_injected_only_by_host(peer, extensions, identity, auth, field, header):
     base, _server, events = peer

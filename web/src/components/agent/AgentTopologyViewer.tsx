@@ -109,24 +109,27 @@ export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
   }, [])
 
   // 获取全局拓扑结构
-  const fetchTopology = async () => {
+  const fetchTopology = async (signal?: AbortSignal) => {
     try {
       setLoading(true)
-      const res = await fetch('/api/agent/topology')
+      const res = await fetch('/api/agent/topology', { signal })
+      if (signal?.aborted) return
       if (res.ok) {
         const data = await res.json()
-        setTopologyData(data)
+        if (!signal?.aborted) setTopologyData(data)
       }
-    } catch (e) {
-      console.error('Failed to fetch topology:', e)
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') console.error('Failed to fetch topology:', e)
     } finally {
-      setLoading(false)
+      if (!signal?.aborted) setLoading(false)
     }
   }
 
   useEffect(() => {
-    if (mode === 'full' || mode === 'modal') {
-      fetchTopology()
+    if (mode === 'full' || (mode === 'modal' && isOpen)) {
+      const controller = new AbortController()
+      void fetchTopology(controller.signal)
+      return () => controller.abort()
     }
   }, [mode, isOpen])
 
@@ -323,7 +326,7 @@ export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
           <Button
             size="sm"
             variant="outline"
-            onClick={fetchTopology}
+            onClick={() => void fetchTopology()}
             disabled={loading}
             className="h-8 text-xs border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
           >
@@ -392,6 +395,7 @@ export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
                 const dx = tPos.x - sPos.x
                 const dy = tPos.y - sPos.y
                 const dist = Math.sqrt(dx * dx + dy * dy)
+                if (dist < 1e-6) return null
                 const cx = (sPos.x + tPos.x) / 2 - (dy / dist) * 25
                 const cy = (sPos.y + tPos.y) / 2 + (dx / dist) * 25
 

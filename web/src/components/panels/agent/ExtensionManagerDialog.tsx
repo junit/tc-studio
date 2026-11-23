@@ -323,8 +323,13 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
         if (assetsChanged) {
           const data = await request<{ assets: Asset[] }>('', { cache: 'no-store' })
           if (!active || !current() || at !== epoch.current) return
-          // Do not choose/reload the selection: a background import must preserve drafts.
+          // Keep drafts intact, while refreshing the selected asset's version/install metadata.
           setAssets(data.assets)
+          setSelected(prev => {
+            if (!prev) return prev
+            const updated = data.assets.find(item => item.id === prev.id)
+            return updated && updated.version !== prev.version ? updated : prev
+          })
           assetsChanged = false
         }
         if (lastError) { const previous = lastError; setError(value => value === previous ? '' : value); lastError = '' }
@@ -336,7 +341,7 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
     }
     void refresh()
     return () => { active = false; clearTimeout(timer) }
-  }, [tab, busy, selected, detailRetry])
+  }, [tab, selected, busy, detailRetry])
   useEffect(() => {
     if (tab !== 'storage') return
     let active = true
@@ -388,6 +393,10 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
       if (current() && at === epoch.current) setNotice('已连接。选择需要的工具，然后用于当前智能体。')
     } catch (cause) {
       if (current() && at === epoch.current && read === catalogEpoch.current) {
+        if (asset.config.auth_type === 'oauth' && oauthLink) {
+          // Clear stale authorization link so the next click can request a fresh OAuth URL.
+          setOauthLink('')
+        }
         if (cause instanceof ExtensionRequestError && cause.code === 'stdio_image_recovery_queued' && cause.recoveryId) {
           setRuntimeRecovery({ assetId: asset.id, intentId: cause.recoveryId, startedAt: Date.now() })
           setNotice('本机服务镜像不存在，系统正在按已审核的软件来源自动恢复；完成后会自动重新读取工具。')

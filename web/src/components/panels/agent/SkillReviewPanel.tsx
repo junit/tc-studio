@@ -115,17 +115,24 @@ export function ScriptSkillReview({ botId, name, sourceRevision, source, actions
   async function mutate() {
     if (mutating || !confirmAction || identity.current !== getAccessToken()) return
     const at = requestEpoch.current
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 15000)
+    controllers.current.add(controller)
     setMutating(true); setError('')
     try {
       const path = `/api/agent/bots/${encodeURIComponent(botId)}/script-skills/${encodeURIComponent(name)}`
       const response = await fetch(path + (confirmAction === 'rollback' ? '/rollback' : `/versions/${revision}`), confirmAction === 'rollback'
-        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision, expected_revision: versions[0]?.revision }) }
-        : { method: 'DELETE' })
+        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision, expected_revision: versions[0]?.revision }), signal: controller.signal }
+        : { method: 'DELETE', signal: controller.signal })
       const value = await response.json()
       if (!response.ok) throw new Error(typeof value.detail === 'string' ? value.detail : '版本操作失败')
       if (at === requestEpoch.current && identity.current === getAccessToken()) { setConfirmAction(null); setVersionReadAttempt(value => value + 1); onChanged?.() }
-    } catch (cause) { if (at === requestEpoch.current && identity.current === getAccessToken()) { setConfirmAction(null); setError(cause instanceof Error ? cause.message : '版本操作失败') } }
-    finally { if (at === requestEpoch.current) setMutating(false) }
+    } catch (cause) { if (at === requestEpoch.current && identity.current === getAccessToken() && !(cause instanceof DOMException && cause.name === 'AbortError')) { setConfirmAction(null); setError(cause instanceof Error ? cause.message : '版本操作失败') } }
+    finally {
+      clearTimeout(timeout)
+      controllers.current.delete(controller)
+      if (at === requestEpoch.current) setMutating(false)
+    }
   }
   const sourceMatchesRevision = sourceRevision !== undefined && revision === sourceRevision
   const currentSourceReady = revision > 0 && revision === versions[0]?.revision && historicalSource?.revision === revision

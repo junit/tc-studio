@@ -137,6 +137,11 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
 
   // 渲染并随窗口尺寸与深浅色模式自动更新
   useEffect(() => {
+    if (viewMode !== 'chart') {
+      chartInstance.current?.dispose()
+      chartInstance.current = null
+      return
+    }
     if (!chartRef.current || !option) return
 
     setParseError(null)
@@ -238,7 +243,7 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
     return () => {
       resizeObserver.disconnect()
     }
-  }, [option, chartTypeOverride])
+  }, [option, chartTypeOverride, viewMode])
 
   // 组件卸载时释放图表实例
   useEffect(() => {

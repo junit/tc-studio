@@ -118,15 +118,19 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
     }
   }
 
+  const mountedRef = useRef(true)
+
   // 轮询同步状态
   const pollStatus = async () => {
     try {
       const res = await fetch('/api/docs/sync/status')
       const json = await res.json()
+      if (!mountedRef.current) return
       if (json.status === 'success') {
         const s: DocSyncStatus = json.data
         setSyncStatus(s)
         if (s.is_running) {
+          if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
           pollTimerRef.current = setTimeout(pollStatus, 800)
         } else {
           fetchSummary()
@@ -150,8 +154,10 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
   }, [activeServiceId, currentService])
 
   useEffect(() => {
+    mountedRef.current = true
     pollStatus()
     return () => {
+      mountedRef.current = false
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
       if (treePollTimerRef.current) clearTimeout(treePollTimerRef.current)
     }
@@ -217,9 +223,11 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
           throw new Error('目录树同步未返回任务编号')
         }
         const pollTreeSync = async () => {
+          if (!mountedRef.current) return
           try {
             const statusRes = await fetch(`/api/docs/tree/sync/status?task_id=${encodeURIComponent(taskId)}`)
             const statusJson = await statusRes.json()
+            if (!mountedRef.current) return
             const status = statusJson.data
             if (status?.status === 'COMPLETED') {
               const info = status.result || {}
@@ -229,14 +237,16 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
               })
               await fetchApis()
               await fetchSummary()
-              setIsSyncingTree(false)
+              if (mountedRef.current) setIsSyncingTree(false)
               return
             }
             if (status?.status === 'FAILED') {
               throw new Error(status.error || '同步目录树失败')
             }
+            if (treePollTimerRef.current) clearTimeout(treePollTimerRef.current)
             treePollTimerRef.current = setTimeout(pollTreeSync, 800)
           } catch (pollError: any) {
+            if (!mountedRef.current) return
             showToast({ type: 'warning', message: `同步目录树失败: ${pollError.message}` })
             setIsSyncingTree(false)
           }

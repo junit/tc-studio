@@ -989,7 +989,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
           isInvoking: false,
         })
       }
-      set({ invokeResponse: data, isInvoking: false })
+      if (!activeTabId || get().activeTabId === activeTabId) {
+        set({ invokeResponse: data, isInvoking: false })
+      }
       return data
     } catch (e: any) {
       const errRes = { status: 'error', message: e.message || String(e) }
@@ -1023,7 +1025,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
           isInvoking: false,
         })
       }
-      set({ invokeResponse: errRes, isInvoking: false })
+      if (!activeTabId || get().activeTabId === activeTabId) {
+        set({ invokeResponse: errRes, isInvoking: false })
+      }
       return errRes
     }
   },

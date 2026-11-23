@@ -48,24 +48,28 @@ export const CommonSpecsViewer: React.FC = () => {
   // 调用方式子页面
   const [invocationSection, setInvocationSection] = useState<'request' | 'headers' | 'sig3' | 'response' | 'types'>('request')
 
-  const fetchSpecs = async () => {
+  const fetchSpecs = async (signal?: AbortSignal) => {
     try {
       setLoading(true)
-      const res = await fetch(`/api/common-specs?service=${activeServiceId}`)
+      const res = await fetch(`/api/common-specs?service=${activeServiceId}`, { signal })
       const json = await res.json()
+      if (signal?.aborted) return
       if (json.status === 'success') {
         setSpecs(json.data)
       }
-    } catch (e) {
+    } catch (e: any) {
+      if (e?.name === 'AbortError') return
       console.error('Failed to fetch common specs', e)
       showToast({ type: 'error', message: '获取公共规范失败' })
     } finally {
-      setLoading(false)
+      if (!signal?.aborted) setLoading(false)
     }
   }
 
   useEffect(() => {
-    fetchSpecs()
+    const controller = new AbortController()
+    void fetchSpecs(controller.signal)
+    return () => controller.abort()
   }, [activeServiceId])
 
   const handleCopy = (text: string, key: string) => {

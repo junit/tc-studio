@@ -48,7 +48,10 @@ import { Badge } from '@/components/ui/badge'
 import { useApiStore } from '@/stores/apiStore'
 import { MarkdownView } from '@/components/common/MarkdownView'
 import { AuthenticatedImage } from '@/components/common/AuthenticatedImage'
-import { downloadWithAuth, openWithAuth } from '@/lib/auth'
+import { downloadWithAuth, getAccessToken, openWithAuth } from '@/lib/auth'
+import { commandInvocation, commandQuery, filterCommands, insertCommand, selectedCommand } from '@/lib/slash-commands'
+import type { ResolvedCommand, SlashCommand } from '@/lib/slash-commands'
+import { SlashCommandMenu, SlashCommandSelection } from './agent/SlashCommandMenu'
 import { readSSEEvents } from '@/lib/sse'
 import {
   AgentExecutionRun,
@@ -60,14 +63,16 @@ import { ConsentGateCard, ApprovalData } from './agent/ConsentGateCard'
 import { AgentQuestionCard } from './agent/AgentQuestionCard'
 import {
   applyQuestionResolution,
+  applyQuestionFollowups,
   closePendingQuestions,
   findPendingQuestion,
   interactionsFromMetadata,
+  lateAnswerMessage,
   receiveQuestion,
   resolveQuestionInList,
   upsertQuestion,
 } from '@/lib/agent-questions'
-import type { AgentQuestionAnswer, AgentQuestionData } from '@/lib/agent-questions'
+import type { AgentQuestionAnswer, AgentQuestionData, AgentQuestionFollowup } from '@/lib/agent-questions'
 import { AgentPromptTab } from './agent/drawer/AgentPromptTab'
 import { AgentSettingsDialog } from './agent/AgentSettingsDialog'
 import { ExtensionManagerDialog } from './agent/ExtensionManagerDialog'
@@ -117,6 +122,8 @@ interface MessageMetrics {
 }
 
 interface ChatMetadata {
+  command?: ResolvedCommand
+  persisted_message_id?: string
   orchestrations?: OrchestrationEvent[]
   metrics?: MessageMetrics
   [key: string]: unknown
@@ -153,6 +160,11 @@ interface ActiveRunSummary {
   user_message?: string
   pending_approval?: ApprovalData
   pending_question?: AgentQuestionData
+}
+
+function executionStatus(status: unknown, allowRunning = false): 'running' | 'success' | 'error' {
+  if (status === 'error' || status === 'failed') return 'error'
+  return allowRunning && status === 'running' ? 'running' : 'success'
 }
 
 
@@ -272,6 +284,9 @@ export const AgentPanel: React.FC = () => {
   const [totalHistoryCount, setTotalHistoryCount] = useState<number>(0)
   const [inputMessage, setInputMessage] = useState<string>('')
   const [isGenerating, setIsGenerating] = useState<boolean>(false)
+  const [isStopping, setIsStopping] = useState(false)
+  const [isClearingHistory, setIsClearingHistory] = useState(false)
+  const historyDeleteControllerRef = useRef<AbortController | null>(null)
   const pendingQuestion = useMemo(() => {
     for (let index = messages.length - 1; index >= 0; index--) {
       const question = findPendingQuestion(messages[index].questionCards)
@@ -286,14 +301,66 @@ export const AgentPanel: React.FC = () => {
   const abortControllerRef = useRef<AbortController | null>(null)
   const activeBotIdRef = useRef(activeBotId)
   const botRequestEpochRef = useRef(0)
+  const panelLifetimeRef = useRef({ mounted: true, token: getAccessToken() })
+  const questionSubmissionRef = useRef<AbortController | null>(null)
+  const approvalSubmissionRef = useRef<AbortController | null>(null)
+  const earlierHistoryRequestRef = useRef<AbortController | null>(null)
+  const historyRequestSequenceRef = useRef(0)
+  const historyRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const streamRecoveryRef = useRef({ timer: null as ReturnType<typeof setTimeout> | null, attempts: 0, inFlight: false, retryRequested: false })
+  const isCurrentPanel = () => panelLifetimeRef.current.mounted && panelLifetimeRef.current.token === getAccessToken()
   const isCurrentBotRequest = (botId: string, epoch: number) =>
-    activeBotIdRef.current === botId && botRequestEpochRef.current === epoch
+    isCurrentPanel() && activeBotIdRef.current === botId && botRequestEpochRef.current === epoch
+  const cancelStreamRecovery = () => {
+    if (streamRecoveryRef.current.timer !== null) clearTimeout(streamRecoveryRef.current.timer)
+    streamRecoveryRef.current = { timer: null, attempts: 0, inFlight: false, retryRequested: false }
+  }
+  const invalidateHistoryRequests = (resetRecovery = true) => {
+    if (resetRecovery) cancelStreamRecovery()
+    historyRequestSequenceRef.current++
+    if (historyRetryTimerRef.current !== null) clearTimeout(historyRetryTimerRef.current)
+    historyRetryTimerRef.current = null
+    earlierHistoryRequestRef.current?.abort()
+    earlierHistoryRequestRef.current = null
+    if (isCurrentPanel()) setIsLoadingMoreHistory(false)
+  }
+  const scheduleStreamRecovery = (botId: string, epoch: number) => {
+    if (!isCurrentBotRequest(botId, epoch) || historyDeleteControllerRef.current) return
+    const recovery = streamRecoveryRef.current
+    if (recovery.inFlight) { recovery.retryRequested = true; return }
+    if (recovery.timer !== null) return
+    const delay = Math.min(15000, 1000 * 2 ** Math.min(recovery.attempts++, 4))
+    recovery.timer = setTimeout(async () => {
+      recovery.timer = null
+      if (!isCurrentBotRequest(botId, epoch) || abortControllerRef.current || historyDeleteControllerRef.current) return
+      recovery.inFlight = true
+      recovery.retryRequested = false
+      try {
+        await loadBotHistory(botId, epoch, true)
+      } finally {
+        recovery.inFlight = false
+        if (streamRecoveryRef.current === recovery && recovery.retryRequested) scheduleStreamRecovery(botId, epoch)
+      }
+    }, delay)
+  }
+  const invalidateInteractionRequests = () => {
+    questionSubmissionRef.current?.abort()
+    questionSubmissionRef.current = null
+    approvalSubmissionRef.current?.abort()
+    approvalSubmissionRef.current = null
+    if (isCurrentPanel()) {
+      setSubmittingQuestionId(null)
+      setIsResolvingApproval(null)
+    }
+  }
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const messagesContainerRef = useRef<HTMLDivElement>(null)
   const [showScrollBottom, setShowScrollBottom] = useState<boolean>(false)
 
   // 附件上传状态
   const [attachedFiles, setAttachedFiles] = useState<AttachmentData[]>([])
+  const attachedFilesRef = useRef(attachedFiles)
+  attachedFilesRef.current = attachedFiles
   // 本地预览 Blob URL 登记：移除附件/卸载组件时统一 revoke，避免内存泄漏
   const localPreviewUrlsRef = useRef<Set<string>>(new Set())
   const revokeLocalPreviewUrl = (url?: string) => {
@@ -303,7 +370,7 @@ export const AgentPanel: React.FC = () => {
   }
   const revokeDetachedPreviewUrls = (nextMessages: Array<{ attachments?: AttachmentData[] }>) => {
     const retained = new Set<string>()
-    for (const message of nextMessages) {
+    for (const message of [...nextMessages, { attachments: attachedFilesRef.current }]) {
       for (const attachment of message.attachments || []) {
         if (attachment.data_url?.startsWith('blob:')) retained.add(attachment.data_url)
       }
@@ -325,15 +392,54 @@ export const AgentPanel: React.FC = () => {
 
   // 全局所有智能体的后台运行状态（映射 bot_id -> ActiveRunSummary）
   const [activeRunsMap, setActiveRunsMap] = useState<Record<string, ActiveRunSummary>>({})
+  const activeRunPollSequenceRef = useRef(0)
+  const activeRunRevisionsRef = useRef<Record<string, number>>({})
+  const lastTerminalRunRef = useRef<Record<string, string>>({})
+  const markActiveRunChange = (botId: string) => {
+    activeRunRevisionsRef.current[botId] = (activeRunRevisionsRef.current[botId] || 0) + 1
+  }
+  const isBotBusy = isGenerating || isStopping || activeRunsMap[activeBotId]?.status === 'running'
+
+  useLayoutEffect(() => {
+    panelLifetimeRef.current.mounted = true
+    return () => {
+      panelLifetimeRef.current.mounted = false
+      botRequestEpochRef.current++
+      activeRunPollSequenceRef.current++
+      invalidateHistoryRequests()
+      invalidateInteractionRequests()
+      abortControllerRef.current?.abort()
+      abortControllerRef.current = null
+      historyDeleteControllerRef.current?.abort()
+      historyDeleteControllerRef.current = null
+    }
+  }, [])
 
   // 查询全局正在运行的智能体任务列表
   const fetchActiveRuns = useCallback(async () => {
+    if (!isCurrentPanel()) return
+    const sequence = ++activeRunPollSequenceRef.current
+    const revisions = { ...activeRunRevisionsRef.current }
+    const token = getAccessToken()
     try {
       const res = await fetch('/api/agent/active-runs')
       if (res.ok) {
         const data = await res.json()
-        if (data.active_runs) {
-          setActiveRunsMap(data.active_runs)
+        if (isCurrentPanel() && data.active_runs && sequence === activeRunPollSequenceRef.current && token === getAccessToken()) {
+          setActiveRunsMap(previous => {
+            if (!isCurrentPanel() || sequence !== activeRunPollSequenceRef.current || token !== getAccessToken()) return previous
+            const next: Record<string, ActiveRunSummary> = {}
+            for (const botId of new Set([...Object.keys(previous), ...Object.keys(data.active_runs)])) {
+              // A poll started before a local/SSE transition cannot overwrite it.
+              if ((revisions[botId] || 0) !== (activeRunRevisionsRef.current[botId] || 0)) {
+                if (previous[botId]) next[botId] = previous[botId]
+                continue
+              }
+              const run = data.active_runs[botId]
+              if (run?.status === 'running' && run.run_id !== lastTerminalRunRef.current[botId]) next[botId] = run
+            }
+            return next
+          })
         }
       }
     } catch {
@@ -351,11 +457,21 @@ export const AgentPanel: React.FC = () => {
     return () => clearInterval(timer)
   }, [fetchActiveRuns, isGenerating, Object.keys(activeRunsMap).length])
 
+  // Another tab can start a run, and a disconnected reader can miss its end.
+  // Re-read the authoritative turn before attaching; the summary alone cannot
+  // restore answers, attachments or question outcomes.
+  useEffect(() => {
+    if (activeRunsMap[activeBotId]?.status === 'running' && !isGenerating && !isStopping && !abortControllerRef.current) {
+      scheduleStreamRecovery(activeBotId, botRequestEpochRef.current)
+    }
+  }, [activeBotId, activeRunsMap, isGenerating, isStopping])
+
   // 批量上传文件核心方法
   const uploadFiles = async (files: FileList | File[]) => {
     if (!files || files.length === 0) return
     const botId = activeBotId
     const requestEpoch = botRequestEpochRef.current
+    let pendingPreviewUrl: string | undefined
     setIsUploadingFile(true)
     try {
       for (const file of Array.from(files)) {
@@ -365,6 +481,7 @@ export const AgentPanel: React.FC = () => {
         if (file.type.startsWith('image/')) {
           try {
             localPreviewUrl = URL.createObjectURL(file)
+            pendingPreviewUrl = localPreviewUrl
             localPreviewUrlsRef.current.add(localPreviewUrl)
           } catch (error) {
             console.warn('Failed to create local preview URL', error)
@@ -391,17 +508,19 @@ export const AgentPanel: React.FC = () => {
                 data_url: localPreviewUrl || data.file.data_url,
               },
             ])
+            pendingPreviewUrl = undefined
             showToast({ type: 'success', message: `已成功解析附件「${file.name}」` }, 2500)
           } else {
             revokeLocalPreviewUrl(localPreviewUrl)
           }
         } else {
           revokeLocalPreviewUrl(localPreviewUrl)
-          showToast({ type: 'error', message: `文件「${file.name}」上传失败` }, 3500)
+          if (isCurrentBotRequest(botId, requestEpoch)) showToast({ type: 'error', message: `文件「${file.name}」上传失败` }, 3500)
         }
       }
     } catch (err: any) {
-      showToast({ type: 'error', message: '附件上传异常: ' + (err.message || '网络连接失败') })
+      revokeLocalPreviewUrl(pendingPreviewUrl)
+      if (isCurrentBotRequest(botId, requestEpoch)) showToast({ type: 'error', message: '附件上传异常: ' + (err.message || '网络连接失败') })
     } finally {
       if (isCurrentBotRequest(botId, requestEpoch)) {
         setIsUploadingFile(false)
@@ -509,11 +628,17 @@ export const AgentPanel: React.FC = () => {
 
   // 向上滚动无感拉取更早历史会话并平滑校准视口高度
   const loadEarlierHistory = async () => {
-    if (isLoadingMoreHistory || !hasMoreHistory || messages.length === 0 || !activeBotId) return
+    if (!isCurrentPanel() || isLoadingMoreHistory || earlierHistoryRequestRef.current || historyDeleteControllerRef.current
+      || !hasMoreHistory || messages.length === 0 || !activeBotId) return
     const firstMsg = messages[0]
     if (!firstMsg || !firstMsg.id) return
     const botId = activeBotId
     const requestEpoch = botRequestEpochRef.current
+    const historySequence = historyRequestSequenceRef.current
+    const controller = new AbortController()
+    earlierHistoryRequestRef.current = controller
+    const isCurrentPage = () => isCurrentBotRequest(botId, requestEpoch)
+      && historySequence === historyRequestSequenceRef.current && earlierHistoryRequestRef.current === controller
 
     setIsLoadingMoreHistory(true)
     const el = messagesContainerRef.current
@@ -521,10 +646,12 @@ export const AgentPanel: React.FC = () => {
     const prevScrollTop = el ? el.scrollTop : 0
 
     try {
-      const res = await fetch(`/api/agent/bots/${botId}/history?limit=20&before_id=${encodeURIComponent(firstMsg.id)}`)
+      const res = await fetch(`/api/agent/bots/${botId}/history?limit=20&before_id=${encodeURIComponent(firstMsg.id)}`, {
+        signal: controller.signal,
+      })
       if (!res.ok) throw new Error('拉取更早历史失败')
       const data = await res.json()
-      if (!isCurrentBotRequest(botId, requestEpoch)) return
+      if (!isCurrentPage()) return
       if (data.history && data.history.length > 0) {
         const olderMessages: ChatMessage[] = data.history.map((h: any) => ({
           id: h.id || `msg-${Math.random()}`,
@@ -534,11 +661,11 @@ export const AgentPanel: React.FC = () => {
           thought: h.metadata?.thought || '',
           codeBlocks: (h.metadata?.code_blocks || []).map((c: any) => ({
             ...c,
-            status: c.status === 'error' ? ('error' as const) : ('success' as const),
+            status: executionStatus(c.status),
           })),
           executionLogs: (h.metadata?.execution_logs || []).map((l: any) => ({
             ...l,
-            status: l.status === 'error' ? ('error' as const) : ('success' as const),
+            status: executionStatus(l.status),
           })),
           toolCalls: h.metadata?.tool_calls || [],
           orchestrations: h.metadata?.orchestrations || [],
@@ -554,7 +681,7 @@ export const AgentPanel: React.FC = () => {
 
         // 保持视口当前位置无感知跳动 (Scroll Anchor Correction)
         requestAnimationFrame(() => {
-          if (!isCurrentBotRequest(botId, requestEpoch)) return
+          if (!isCurrentBotRequest(botId, requestEpoch) || historySequence !== historyRequestSequenceRef.current) return
           if (messagesContainerRef.current) {
             const newScrollHeight = messagesContainerRef.current.scrollHeight
             const diff = newScrollHeight - prevScrollHeight
@@ -572,7 +699,10 @@ export const AgentPanel: React.FC = () => {
     } catch (err) {
       console.error('Failed to load earlier history:', err)
     } finally {
-      if (isCurrentBotRequest(botId, requestEpoch)) setIsLoadingMoreHistory(false)
+      if (earlierHistoryRequestRef.current === controller) {
+        earlierHistoryRequestRef.current = null
+        if (isCurrentBotRequest(botId, requestEpoch)) setIsLoadingMoreHistory(false)
+      }
     }
   }
 
@@ -606,12 +736,13 @@ export const AgentPanel: React.FC = () => {
   }, [messages, isGenerating])
 
   const handleRegenerate = async (msgId: string) => {
-    if (isGenerating) return
+    if (!isCurrentPanel() || isBotBusy || isClearingHistory || msgId !== lastAssistantMessageId || !activeBotId) return
+    const botId = activeBotId
+    const requestEpoch = botRequestEpochRef.current
+    const requestToken = getAccessToken()
+    invalidateHistoryRequests()
 
-    // 1. 本地界面移除当前助手消息
-    setMessages((prev) => prev.filter((m) => m.id !== msgId))
-
-    // 2. 准备接收流式生成
+    // Keep the original answer and its questions until the server accepts the retry.
     const assistantMsgId = `ast-${Date.now()}`
     const placeholderMsg: ChatMessage = {
       id: assistantMsgId,
@@ -622,24 +753,30 @@ export const AgentPanel: React.FC = () => {
       currentStep: 1,
       startTime: Date.now(),
     }
-    setMessages((prev) => [...prev, placeholderMsg])
     setIsGenerating(true)
 
     const controller = new AbortController()
     abortControllerRef.current = controller
 
     try {
-      const response = await fetch(`/api/agent/bots/${activeBotId}/regenerate`, {
+      const response = await fetch(`/api/agent/bots/${botId}/regenerate`, {
         method: 'POST',
         signal: controller.signal,
       })
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}))
-        throw new Error(errData.detail || `HTTP ${response.status}`)
+        throw new Error(typeof errData.detail === 'string' ? errData.detail : `HTTP ${response.status}`)
       }
-      await consumeSSEStream(response, assistantMsgId, activeBotId, controller)
+      if (!isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken()
+        || abortControllerRef.current !== controller) {
+        await response.body?.cancel().catch(() => undefined)
+        return
+      }
+      setMessages((prev) => prev.map((msg) => msg.id === msgId ? placeholderMsg : msg))
+      await consumeSSEStream(response, assistantMsgId, botId, controller)
     } catch (err: any) {
-      if (err.name !== 'AbortError') {
+      if (err.name !== 'AbortError' && isCurrentBotRequest(botId, requestEpoch)
+        && requestToken === getAccessToken() && abortControllerRef.current === controller) {
         showToast({ type: 'error', message: err.message || '重新生成失败' })
         setMessages((prev) =>
           prev.map((msg) =>
@@ -649,18 +786,25 @@ export const AgentPanel: React.FC = () => {
           )
         )
       }
-      setIsGenerating(false)
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null
+        setIsGenerating(false)
+      }
     }
   }
 
   const handleEditUserMessage = (msg: ChatMessage) => {
     setInputMessage(msg.content)
+    const command = msg.metadata?.command
+    setSlashArguments(command ? { [command.id]: { ...command.arguments } } : {})
+    setIsSlashMenuOpen(false)
     if (msg.attachments && msg.attachments.length > 0) {
       setAttachedFiles(msg.attachments)
     }
     showToast({ type: 'info', message: '已载入输入框，修改后回车即可重新发送' })
     setTimeout(() => {
-      const textarea = document.querySelector('textarea') as HTMLTextAreaElement | null
+      const textarea = textareaRef.current
       if (textarea) {
         textarea.focus()
         textarea.setSelectionRange(textarea.value.length, textarea.value.length)
@@ -691,39 +835,47 @@ export const AgentPanel: React.FC = () => {
   }, [activeBotId])
 
   const handleDeleteBotFile = async (filename: string) => {
-    if (!confirm(`确定要彻底删除文件「${filename}」吗？`)) return
+    const botId = activeBotId
+    const requestEpoch = botRequestEpochRef.current
+    if (!botId || !confirm(`确定要彻底删除文件「${filename}」吗？`)) return
     try {
-      const res = await fetch(`/api/agent/bots/${activeBotId}/files/${encodeURIComponent(filename)}`, {
+      const res = await fetch(`/api/agent/bots/${botId}/files/${encodeURIComponent(filename)}`, {
         method: 'DELETE',
       })
+      if (!isCurrentBotRequest(botId, requestEpoch)) return
       if (res.ok) {
         showToast({ type: 'success', message: '文件已彻底删除' })
-        fetchBotFiles()
-        loadBotDetails(activeBotId)
+        fetchBotFiles(botId, requestEpoch)
+        loadBotDetails(botId, requestEpoch)
       } else {
         showToast({ type: 'error', message: '删除文件失败' })
       }
     } catch {
-      showToast({ type: 'error', message: '删除网络异常' })
+      if (isCurrentBotRequest(botId, requestEpoch)) showToast({ type: 'error', message: '删除网络异常' })
     }
   }
 
   const handleCleanupOrphanFiles = async () => {
+    const botId = activeBotId
+    const requestEpoch = botRequestEpochRef.current
+    if (!botId) return
     setIsCleaningFiles(true)
     try {
-      const res = await fetch(`/api/agent/bots/${activeBotId}/files/cleanup`, { method: 'POST' })
+      const res = await fetch(`/api/agent/bots/${botId}/files/cleanup`, { method: 'POST' })
+      if (!isCurrentBotRequest(botId, requestEpoch)) return
       if (res.ok) {
         const data = await res.json()
+        if (!isCurrentBotRequest(botId, requestEpoch)) return
         showToast({ type: 'success', message: `已成功清理 ${data.cleaned_count || 0} 个无用孤儿文件` })
-        fetchBotFiles()
-        loadBotDetails(activeBotId)
+        fetchBotFiles(botId, requestEpoch)
+        loadBotDetails(botId, requestEpoch)
       } else {
         showToast({ type: 'error', message: '清理失败' })
       }
     } catch {
-      showToast({ type: 'error', message: '清理网络异常' })
+      if (isCurrentBotRequest(botId, requestEpoch)) showToast({ type: 'error', message: '清理网络异常' })
     } finally {
-      setIsCleaningFiles(false)
+      if (isCurrentBotRequest(botId, requestEpoch)) setIsCleaningFiles(false)
     }
   }
 
@@ -904,17 +1056,25 @@ export const AgentPanel: React.FC = () => {
   }, [])
 
   const handleApprovalDecision = async (approvalId: string, decision: 'approve' | 'reject') => {
+    const botId = activeBotId
+    const requestEpoch = botRequestEpochRef.current
+    if (!isCurrentBotRequest(botId, requestEpoch) || isStopping || historyDeleteControllerRef.current || approvalSubmissionRef.current) return
+    const controller = new AbortController()
+    approvalSubmissionRef.current = controller
+    const isCurrentSubmission = () => isCurrentBotRequest(botId, requestEpoch) && approvalSubmissionRef.current === controller
     try {
       setIsResolvingApproval(approvalId)
-      const res = await fetch(`/api/agent/bots/${activeBotId}/approvals/${approvalId}`, {
+      const res = await fetch(`/api/agent/bots/${botId}/approvals/${encodeURIComponent(approvalId)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ decision }),
+        signal: controller.signal,
       })
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}))
         throw new Error(errData.detail || '提交授权决议失败')
       }
+      if (!isCurrentSubmission()) return
       showToast({
         type: decision === 'approve' ? 'success' : 'info',
         message: decision === 'approve' ? '已授权高危操作执行' : '已拒绝此高危操作',
@@ -932,9 +1092,12 @@ export const AgentPanel: React.FC = () => {
         })
       )
     } catch (err: any) {
-      showToast({ type: 'error', message: err.message || '操作失败' })
+      if (isCurrentSubmission() && err.name !== 'AbortError') showToast({ type: 'error', message: err.message || '操作失败' })
     } finally {
-      setIsResolvingApproval(null)
+      if (approvalSubmissionRef.current === controller) {
+        approvalSubmissionRef.current = null
+        if (isCurrentBotRequest(botId, requestEpoch)) setIsResolvingApproval(null)
+      }
     }
   }
 
@@ -956,25 +1119,34 @@ export const AgentPanel: React.FC = () => {
     body: { answers?: AgentQuestionAnswer[]; text?: string } = {},
   ): Promise<boolean> => {
     const botId = activeBotId
+    const requestEpoch = botRequestEpochRef.current
+    if (!isCurrentBotRequest(botId, requestEpoch) || isStopping || historyDeleteControllerRef.current
+      || questionSubmissionRef.current || question.status !== 'pending') return false
     const runId = question.run_id || activeRunsMap[botId]?.run_id
     if (!botId || !runId) {
       showToast({ type: 'error', message: '无法定位当前任务，请刷新页面后重试' })
       return false
     }
+    const controller = new AbortController()
+    questionSubmissionRef.current = controller
+    const isCurrentSubmission = () => isCurrentBotRequest(botId, requestEpoch) && questionSubmissionRef.current === controller
     try {
       setSubmittingQuestionId(question.question_id)
       const res = await fetch(`/api/agent/bots/${botId}/questions/${encodeURIComponent(question.question_id)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ run_id: runId, action, answers: body.answers || [], text: body.text }),
+        signal: controller.signal,
       })
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}))
+        if (!isCurrentSubmission()) return false
         if (res.status === 404 || res.status === 409) {
           updateQuestionCard(question.question_id, (current) => (current.status === 'pending' ? { ...current, status: 'closed' } : current))
         }
         throw new Error(typeof errData.detail === 'string' ? errData.detail : '提交回答失败，请检查后重试')
       }
+      if (!isCurrentSubmission()) return false
       const status = action === 'answer' ? 'answered' : action === 'skip' ? 'skipped' : 'replied'
       updateQuestionCard(question.question_id, (current) =>
         applyQuestionResolution(current, {
@@ -989,10 +1161,13 @@ export const AgentPanel: React.FC = () => {
       )
       return true
     } catch (err: any) {
-      showToast({ type: 'error', message: err.message || '提交回答失败' })
+      if (isCurrentSubmission() && err.name !== 'AbortError') showToast({ type: 'error', message: err.message || '提交回答失败' })
       return false
     } finally {
-      setSubmittingQuestionId(null)
+      if (questionSubmissionRef.current === controller) {
+        questionSubmissionRef.current = null
+        if (isCurrentBotRequest(botId, requestEpoch)) setSubmittingQuestionId(null)
+      }
     }
   }
 
@@ -1148,6 +1323,12 @@ export const AgentPanel: React.FC = () => {
   const [isMentionDropdownOpen, setIsMentionDropdownOpen] = useState<boolean>(false)
   const [mentionFilter, setMentionFilter] = useState<string>('')
   const [selectedMentionIndex, setSelectedMentionIndex] = useState<number>(0)
+  const [slashCommands, setSlashCommands] = useState<SlashCommand[]>([])
+  const [slashCommandsLoading, setSlashCommandsLoading] = useState(false)
+  const [slashCommandsError, setSlashCommandsError] = useState('')
+  const [isSlashMenuOpen, setIsSlashMenuOpen] = useState(false)
+  const [selectedSlashIndex, setSelectedSlashIndex] = useState(0)
+  const [slashArguments, setSlashArguments] = useState<Record<string, Record<string, string>>>({})
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const mentionDropdownRef = useRef<HTMLDivElement>(null)
   const [llmConfig, setLlmConfig] = useState<LLMConfigData>({
@@ -1166,10 +1347,11 @@ export const AgentPanel: React.FC = () => {
     fetch('/api/auth/me')
       .then((response) => response.ok ? response.json() : null)
       .then((data) => {
+        if (!isCurrentPanel()) return
         setIsAdminUser(Boolean(data?.is_admin))
         setCurrentIdentity({ subject: data?.subject || '', authMode: data?.auth_mode || '' })
       })
-      .catch(() => setIsAdminUser(false))
+      .catch(() => { if (isCurrentPanel()) setIsAdminUser(false) })
   }, [])
 
 
@@ -1180,7 +1362,7 @@ export const AgentPanel: React.FC = () => {
     try {
       const res = await fetch('/api/agent/templates')
       const data = await res.json()
-      if (data && data.templates) {
+      if (isCurrentPanel() && data && data.templates) {
         setBotTemplates(data.templates)
       }
     } catch (e) {
@@ -1200,11 +1382,17 @@ export const AgentPanel: React.FC = () => {
     if (activeBotId) {
       activeBotIdRef.current = activeBotId
       const requestEpoch = ++botRequestEpochRef.current
+      invalidateHistoryRequests()
+      invalidateInteractionRequests()
       if (abortControllerRef.current) {
         abortControllerRef.current.abort()
         abortControllerRef.current = null
       }
       setIsGenerating(false)
+      setIsStopping(false)
+      historyDeleteControllerRef.current?.abort()
+      historyDeleteControllerRef.current = null
+      setIsClearingHistory(false)
       setActiveBot(null)
       setIsRefreshingPrompts(false)
       setIsSavingBasePrompt(false)
@@ -1214,6 +1402,8 @@ export const AgentPanel: React.FC = () => {
       setTotalHistoryCount(0)
       setIsLoadingMoreHistory(false)
       setInputMessage('')
+      setSlashArguments({})
+      setIsSlashMenuOpen(false)
       setAttachedFiles([])
       setIsUploadingFile(false)
       setBotFiles([])
@@ -1270,16 +1460,51 @@ export const AgentPanel: React.FC = () => {
     })
   }, [bots, mentionFilter])
 
-  // 点击外部关闭 @智能体协同下拉框
+  useEffect(() => {
+    setSlashCommands([])
+    setSlashCommandsError('')
+    if (!activeBotId) return
+    const controller = new AbortController()
+    const token = getAccessToken()
+    setSlashCommandsLoading(true)
+    void fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/commands`, { signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error('无法读取命令列表，请稍后重试')
+        const data = await response.json()
+        if (!controller.signal.aborted && token === getAccessToken()) setSlashCommands(data.commands || [])
+      }).catch(error => {
+        if (!controller.signal.aborted && token === getAccessToken()) setSlashCommandsError(error.message)
+      }).finally(() => {
+        if (!controller.signal.aborted && token === getAccessToken()) setSlashCommandsLoading(false)
+      })
+    return () => controller.abort()
+  }, [activeBotId, packagesRefresh, currentIdentity.subject, currentIdentity.authMode])
+
+  const slashQuery = commandQuery(inputMessage)
+  const filteredSlashCommands = useMemo(() => filterCommands(slashCommands, slashQuery ?? ''), [slashCommands, slashQuery])
+  const activeSlashCommand = pendingQuestion ? undefined : selectedCommand(inputMessage, slashCommands)
+  const handleSelectSlashCommand = (command: SlashCommand) => {
+    setInputMessage(insertCommand(inputMessage, command))
+    setIsSlashMenuOpen(false)
+    setIsMentionDropdownOpen(false)
+    requestAnimationFrame(() => textareaRef.current?.focus())
+  }
+
+  // 点击外部关闭 @智能体协同下拉框与 / Slash 命令菜单
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
+      const target = e.target as Node | null
       if (
         mentionDropdownRef.current &&
-        !mentionDropdownRef.current.contains(e.target as Node) &&
+        target &&
+        !mentionDropdownRef.current.contains(target) &&
         textareaRef.current &&
-        !textareaRef.current.contains(e.target as Node)
+        !textareaRef.current.contains(target)
       ) {
         setIsMentionDropdownOpen(false)
+      }
+      if (target instanceof Element && !target.closest('[data-slash-composer]')) {
+        setIsSlashMenuOpen(false)
       }
     }
     document.addEventListener('mousedown', handleClickOutside)
@@ -1288,12 +1513,15 @@ export const AgentPanel: React.FC = () => {
 
 
   const fetchBots = async () => {
+    if (!isCurrentPanel()) return
     try {
       const res = await fetch('/api/agent/bots')
+      if (!res.ok) return
       const data = await res.json()
+      if (!isCurrentPanel()) return
       if (data.bots) {
         setBots(data.bots)
-        if (!data.bots.some((b: BotSummary) => b.id === activeBotId) && data.bots.length > 0) {
+        if (!data.bots.some((b: BotSummary) => b.id === activeBotIdRef.current) && data.bots.length > 0) {
           setActiveBotId(data.bots[0].id)
         }
       }
@@ -1304,8 +1532,10 @@ export const AgentPanel: React.FC = () => {
   }
 
   const loadBotDetails = async (botId: string, requestEpoch = botRequestEpochRef.current) => {
+    if (!isCurrentBotRequest(botId, requestEpoch)) return
     try {
       const res = await fetch(`/api/agent/bots/${botId}`)
+      if (!res.ok) return
       const data = await res.json()
       if (data.bot && isCurrentBotRequest(botId, requestEpoch)) {
         setActiveBot(data.bot)
@@ -1326,35 +1556,52 @@ export const AgentPanel: React.FC = () => {
     response: Response,
     assistantMsgId: string,
     botId: string,
-    controller: AbortController
+    controller: AbortController,
+    expectedRunId?: string,
   ) => {
     const body = response.body
+    const requestEpoch = botRequestEpochRef.current
+    const requestToken = getAccessToken()
     let terminalEventReceived = false
     let terminalFailed = false
+    let streamRunId = expectedRunId
+    let replacedRun = false
 
     if (!body) throw new Error('无法读取响应流')
 
     try {
       for await (const { event: currentEvent, data: rawData } of readSSEEvents(body)) {
-        if (abortControllerRef.current !== controller || activeBotIdRef.current !== botId) return
+        if (abortControllerRef.current !== controller || !isCurrentBotRequest(botId, requestEpoch)
+          || requestToken !== getAccessToken()) return
         if (!rawData) continue
 
         try {
           const parsed = JSON.parse(rawData)
           // Reconnected terminal events wrap their result in a run snapshot.
           const payload = parsed.run || parsed
+          if (typeof payload.run_id === 'string') {
+            if (streamRunId && streamRunId !== payload.run_id) {
+              replacedRun = true
+              return
+            }
+            streamRunId = payload.run_id
+          }
           const terminalStatus = currentEvent === 'sync' ? payload.status : currentEvent
           const isTerminalEvent = terminalStatus === 'done' || terminalStatus === 'error' || terminalStatus === 'stopped'
           if (isTerminalEvent) {
             // React may defer updater execution until after EOF. Record the
             // terminal state synchronously before scheduling any UI updates.
             terminalEventReceived = true
-            terminalFailed = terminalStatus === 'error'
+            terminalFailed = terminalStatus === 'error' || terminalStatus === 'stopped'
+              || payload.status === 'error' || payload.status === 'stopped'
+            if (streamRunId) lastTerminalRunRef.current[botId] = streamRunId
           }
 
+          markActiveRunChange(botId)
           setActiveRunsMap((prev) => {
             if (isTerminalEvent) {
-              if (!prev[botId]) return prev
+              if (!prev[botId] || (streamRunId && prev[botId].run_id !== streamRunId
+                && prev[botId].run_id !== `run-${assistantMsgId}`)) return prev
               const next = { ...prev }
               delete next[botId]
               return next
@@ -1403,19 +1650,29 @@ export const AgentPanel: React.FC = () => {
 
               const updated = { ...msg }
 
-              if (currentEvent === 'sync') {
+              if (currentEvent === 'start') {
+                if (payload.command) updated.metadata = { ...updated.metadata, command: payload.command }
+              } else if (currentEvent === 'sync') {
                 const r = payload
+                if (r.command) updated.metadata = { ...updated.metadata, command: r.command }
+                if (typeof r.message_id === 'string') {
+                  updated.metadata = { ...updated.metadata, persisted_message_id: r.message_id }
+                }
+                if (Array.isArray(r.interactions)) {
+                  updated.metadata = { ...updated.metadata, interactions: r.interactions }
+                  updated.questionCards = interactionsFromMetadata(updated.metadata)
+                }
                 if (r.thought) updated.thought = r.thought
                 if (r.code_blocks && Array.isArray(r.code_blocks)) {
                   updated.codeBlocks = r.code_blocks.map((c: any) => ({
                     ...c,
-                    status: c.status === 'error' ? 'error' : c.status === 'running' ? 'running' : 'success',
+                    status: executionStatus(c.status, true),
                   }))
                 }
                 if (r.execution_logs && Array.isArray(r.execution_logs)) {
                   updated.executionLogs = r.execution_logs.map((l: any) => ({
                     ...l,
-                    status: l.status === 'error' ? 'error' : 'success',
+                    status: executionStatus(l.status),
                   }))
                 }
                 if (r.content) updated.content = r.content
@@ -1438,6 +1695,7 @@ export const AgentPanel: React.FC = () => {
                 if (r.status === 'done' || r.status === 'error' || r.status === 'stopped') {
                   updated.isStreaming = false
                   updated.streamStatus = r.status === 'error' ? 'error' : 'done'
+                  updated.questionCards = closePendingQuestions(updated.questionCards, r.status === 'stopped' ? 'cancelled' : 'closed')
                 }
               } else if (currentEvent === 'thought_chunk') {
                 const delta = payload.delta || ''
@@ -1469,9 +1727,10 @@ export const AgentPanel: React.FC = () => {
                 ]
               } else if (currentEvent === 'execution_result') {
                 const stepNum = payload.step || 1
+                const status = executionStatus(payload.status)
                 const existingLogs = [...(updated.executionLogs || [])]
                 const logIdx = existingLogs.findIndex((l) => (l.step || 1) === stepNum)
-                const logItem = { step: stepNum, output: payload.output || '', status: 'success' as const }
+                const logItem = { step: stepNum, output: payload.output || '', status }
                 if (logIdx >= 0) {
                   existingLogs[logIdx] = logItem
                 } else {
@@ -1481,18 +1740,19 @@ export const AgentPanel: React.FC = () => {
 
                 if (updated.codeBlocks) {
                   updated.codeBlocks = updated.codeBlocks.map((c) =>
-                    (c.step || 1) === stepNum ? { ...c, status: 'success' as const } : c
+                    (c.step || 1) === stepNum ? { ...c, status } : c
                   )
                 }
               } else if (currentEvent === 'execution' || currentEvent === 'tool') {
                 const stepNum = payload.step || 1
+                const status = executionStatus(payload.status)
                 updated.executionLogs = [
                   ...(updated.executionLogs || []),
-                  { step: stepNum, output: payload.output || '', status: 'success' as const },
+                  { step: stepNum, output: payload.output || '', status },
                 ]
                 if (updated.codeBlocks) {
                   updated.codeBlocks = updated.codeBlocks.map((c) =>
-                    (c.step || 1) === stepNum ? { ...c, status: 'success' as const } : c
+                    (c.step || 1) === stepNum ? { ...c, status } : c
                   )
                 }
               } else if (currentEvent === 'approval_required') {
@@ -1553,7 +1813,10 @@ export const AgentPanel: React.FC = () => {
                 }
               } else if (currentEvent === 'done' || currentEvent === 'stopped') {
                 updated.isStreaming = false
-                updated.streamStatus = 'done'
+                if (typeof payload.message_id === 'string') {
+                  updated.metadata = { ...updated.metadata, persisted_message_id: payload.message_id }
+                }
+                updated.streamStatus = payload.status === 'error' ? 'error' : 'done'
                 updated.questionCards = closePendingQuestions(
                   updated.questionCards,
                   currentEvent === 'stopped' || payload.status === 'stopped' ? 'cancelled' : 'closed',
@@ -1568,7 +1831,7 @@ export const AgentPanel: React.FC = () => {
                 }
                 if (updated.codeBlocks) {
                   updated.codeBlocks = updated.codeBlocks.map((c) =>
-                    c.status === 'running' ? { ...c, status: 'success' as const } : c
+                    c.status === 'running' ? { ...c, status: terminalFailed ? 'error' as const : 'success' as const } : c
                   )
                 }
                 if (updated.startTime) {
@@ -1593,6 +1856,7 @@ export const AgentPanel: React.FC = () => {
       // 清理全局流状态必须无条件执行。切换 Bot 后，旧流仍会进入 finally，
       // 不能因为当前视图已变化而留下 isGenerating 或旧控制器引用。
       const isCurrentController = abortControllerRef.current === controller
+      if (!isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken() || !isCurrentController) return
       if (isCurrentController) {
         setIsGenerating(false)
         abortControllerRef.current = null
@@ -1602,16 +1866,17 @@ export const AgentPanel: React.FC = () => {
       void fetchActiveRuns()
 
       // 旧 Bot 的流只清理运行状态，不再更新当前视图中的消息或详情。
-      if (activeBotIdRef.current !== botId) return
+      if (!isCurrentController || !isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken()) return
 
       if (!terminalEventReceived && !controller.signal.aborted) {
+        scheduleStreamRecovery(botId, requestEpoch)
         setMessages((prev) =>
           prev.map((msg) => msg.id === assistantMsgId
             ? {
                 ...msg,
                 isStreaming: false,
                 streamStatus: 'error',
-                content: `${msg.content || ''}\n\n❌ 连接意外中断，请重试。`.trim(),
+                content: `${msg.content || ''}\n\n${replacedRun ? '后台任务已变化，正在同步最新会话。' : '❌ 连接意外中断，正在尝试恢复。'}`.trim(),
                 codeBlocks: msg.codeBlocks?.map((c) =>
                   c.status === 'running' ? { ...c, status: 'error' as const } : c
                 ),
@@ -1619,6 +1884,8 @@ export const AgentPanel: React.FC = () => {
             : msg
           )
         )
+      } else if (terminalEventReceived) {
+        cancelStreamRecovery()
       }
 
       setMessages((prev) =>
@@ -1629,6 +1896,7 @@ export const AgentPanel: React.FC = () => {
               ...msg,
               isStreaming: false,
               streamStatus: msg.streamStatus === 'error' ? 'error' : 'done',
+              pendingApproval: terminalEventReceived && !msg.pendingApproval?.decision ? undefined : msg.pendingApproval,
               elapsedSeconds: msg.elapsedSeconds || elapsed,
               codeBlocks: msg.codeBlocks?.map((c) =>
                 (!terminalEventReceived || terminalFailed) && c.status === 'running'
@@ -1651,21 +1919,41 @@ export const AgentPanel: React.FC = () => {
   }
 
   // 页面刷新或切换智能体时无感重连后台执行中的流
-  const attachToActiveRunStream = async (botId: string, assistantMsgId: string) => {
+  const attachToActiveRunStream = async (botId: string, assistantMsgId: string, runId: string) => {
     if (activeBotIdRef.current !== botId) return
+    const requestEpoch = botRequestEpochRef.current
+    const requestToken = getAccessToken()
     const controller = new AbortController()
     abortControllerRef.current = controller
     try {
       const response = await fetch(`/api/agent/bots/${botId}/chat/stream`, {
         signal: controller.signal,
       })
+      if (response.status === 404) {
+        // The background run likely finished between /active-run and /chat/stream.
+        // Reconcile immediately from persisted history instead of flashing an error.
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null
+          setIsGenerating(false)
+        }
+        if (isCurrentBotRequest(botId, requestEpoch) && requestToken === getAccessToken()) {
+          void loadBotHistory(botId, requestEpoch, true)
+          void fetchActiveRuns()
+        }
+        return
+      }
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`)
       }
-      if (activeBotIdRef.current !== botId || abortControllerRef.current !== controller) return
-      await consumeSSEStream(response, assistantMsgId, botId, controller)
+      if (!isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken()
+        || abortControllerRef.current !== controller) {
+        await response.body?.cancel().catch(() => undefined)
+        return
+      }
+      await consumeSSEStream(response, assistantMsgId, botId, controller, runId)
     } catch (err: any) {
-      if (err.name !== 'AbortError') {
+      if (err.name !== 'AbortError' && isCurrentBotRequest(botId, requestEpoch)
+        && requestToken === getAccessToken() && abortControllerRef.current === controller) {
         console.error('Failed to attach to active run stream:', err)
         setMessages((prev) =>
           prev.map((msg) =>
@@ -1683,18 +1971,24 @@ export const AgentPanel: React.FC = () => {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null
         setIsGenerating(false)
+        if (isCurrentBotRequest(botId, requestEpoch)) scheduleStreamRecovery(botId, requestEpoch)
       }
     }
   }
 
-  const loadBotHistory = async (botId: string, requestEpoch = botRequestEpochRef.current) => {
+  const loadBotHistory = async (botId: string, requestEpoch = botRequestEpochRef.current, recovering = false) => {
+    if (!isCurrentBotRequest(botId, requestEpoch)) return
+    invalidateHistoryRequests(!recovering)
+    const sequence = historyRequestSequenceRef.current
+    const isCurrentHistory = () => isCurrentBotRequest(botId, requestEpoch) && sequence === historyRequestSequenceRef.current
     try {
       userScrolledUpRef.current = false
       setShowScrollBottom(false)
 
       const res = await fetch(`/api/agent/bots/${botId}/history?limit=30`)
+      if (!res.ok) throw new Error(`读取会话失败 (HTTP ${res.status})`)
       const data = await res.json()
-      if (!isCurrentBotRequest(botId, requestEpoch)) return
+      if (!isCurrentHistory()) return
       setHasMoreHistory(Boolean(data.has_more))
       setTotalHistoryCount(data.total || data.history?.length || 0)
       let initialMessages: ChatMessage[] = []
@@ -1707,11 +2001,11 @@ export const AgentPanel: React.FC = () => {
           thought: h.metadata?.thought || '',
           codeBlocks: (h.metadata?.code_blocks || []).map((c: any) => ({
             ...c,
-            status: c.status === 'error' ? ('error' as const) : ('success' as const),
+            status: executionStatus(c.status),
           })),
           executionLogs: (h.metadata?.execution_logs || []).map((l: any) => ({
             ...l,
-            status: l.status === 'error' ? ('error' as const) : ('success' as const),
+            status: executionStatus(l.status),
           })),
           toolCalls: h.metadata?.tool_calls || [],
           orchestrations: h.metadata?.orchestrations || [],
@@ -1724,19 +2018,16 @@ export const AgentPanel: React.FC = () => {
 
       // 检查当前智能体是否存在后台正在运行的会话（刷新/切换恢复）
       let activeRunData: any = null
-      try {
-        const activeRes = await fetch(`/api/agent/bots/${botId}/active-run`)
-        if (activeRes.ok) {
-          const runJson = await activeRes.json()
-          if (runJson.has_active_run && runJson.run && runJson.run.status === 'running') {
-            activeRunData = runJson.run
-          }
-        }
-      } catch (err) {
-        console.warn('Failed to query active run:', err)
+      const activeRes = await fetch(`/api/agent/bots/${botId}/active-run`)
+      if (!activeRes.ok) throw new Error(`读取后台任务失败 (HTTP ${activeRes.status})`)
+      const runJson = await activeRes.json()
+      if (typeof runJson.has_active_run !== 'boolean') throw new Error('后台任务状态不完整')
+      if (runJson.has_active_run && runJson.run?.status === 'running') {
+        if (typeof runJson.run.run_id !== 'string' || !runJson.run.run_id) throw new Error('后台任务缺少编号')
+        activeRunData = runJson.run
       }
 
-      if (!isCurrentBotRequest(botId, requestEpoch)) return
+      if (!isCurrentHistory()) return
 
       if (activeRunData) {
         // 当前任务仍在后台运行中：检查最后一条是否为该 user message，若不是则补全
@@ -1746,6 +2037,10 @@ export const AgentPanel: React.FC = () => {
             id: activeRunData.user_msg_id || `usr-${Date.now()}`,
             role: 'user',
             content: activeRunData.user_message,
+            metadata: {
+              ...(activeRunData.command ? { command: activeRunData.command } : {}),
+              ...(activeRunData.question_followup ? { question_followup: activeRunData.question_followup } : {}),
+            },
             attachments: activeRunData.attachments || [],
             timestamp: activeRunData.start_time
               ? new Date(activeRunData.start_time * 1000).toISOString()
@@ -1761,19 +2056,24 @@ export const AgentPanel: React.FC = () => {
           thought: activeRunData.thought || '',
           codeBlocks: (activeRunData.code_blocks || []).map((c: any) => ({
             ...c,
-            status: c.status === 'error' ? ('error' as const) : c.status === 'running' ? ('running' as const) : ('success' as const),
+            status: executionStatus(c.status, true),
           })),
           executionLogs: (activeRunData.execution_logs || []).map((l: any) => ({
             ...l,
-            status: l.status === 'error' ? ('error' as const) : ('success' as const),
+            status: executionStatus(l.status),
           })),
           pendingApproval: activeRunData.pending_approval || undefined,
           questionCards: (() => {
+            const cards = interactionsFromMetadata(activeRunData)
             const question = receiveQuestion(activeRunData.pending_question)
-            return question ? [question] : undefined
+            return question ? upsertQuestion(cards, question) : cards
           })(),
           toolCalls: [],
-          metadata: {},
+          metadata: {
+            ...(activeRunData.command ? { command: activeRunData.command } : {}),
+            ...(activeRunData.message_id ? { persisted_message_id: activeRunData.message_id } : {}),
+            interactions: activeRunData.interactions || [],
+          },
           isStreaming: true,
           streamStatus: (activeRunData.stream_status as any) || 'thinking',
           currentStep: activeRunData.current_step || 1,
@@ -1785,6 +2085,7 @@ export const AgentPanel: React.FC = () => {
         revokeDetachedPreviewUrls(initialMessages)
         setMessages(initialMessages)
         setIsGenerating(true)
+        markActiveRunChange(botId)
         setActiveRunsMap((prev) => ({
           ...prev,
           [botId]: {
@@ -1807,8 +2108,10 @@ export const AgentPanel: React.FC = () => {
         })
 
         // 重新接管 SSE 实时流
-        if (isCurrentBotRequest(botId, requestEpoch)) attachToActiveRunStream(botId, assistantMsgId)
+        if (isCurrentHistory()) attachToActiveRunStream(botId, assistantMsgId, activeRunData.run_id)
       } else {
+        cancelStreamRecovery()
+        markActiveRunChange(botId)
         setActiveRunsMap((prev) => {
           if (!prev[botId]) return prev
           const next = { ...prev }
@@ -1828,24 +2131,27 @@ export const AgentPanel: React.FC = () => {
         // 毫秒级竞态兜底：如果历史最后一条是 user 消息且目前没有 active run，稍后轻量再重拉一次历史
         const lastMsg = initialMessages[initialMessages.length - 1]
         if (lastMsg && lastMsg.role === 'user') {
-          setTimeout(async () => {
+          historyRetryTimerRef.current = setTimeout(async () => {
+            historyRetryTimerRef.current = null
+            if (!isCurrentHistory()) return
             try {
               const retryRes = await fetch(`/api/agent/bots/${botId}/history`)
               const retryData = await retryRes.json()
-              if (isCurrentBotRequest(botId, requestEpoch) && retryData.history && retryData.history.length > initialMessages.length) {
+              if (isCurrentHistory() && retryRes.ok && retryData.history && retryData.history.length > initialMessages.length) {
                 setMessages(
                   retryData.history.map((h: any) => ({
                     id: h.id || `msg-${Math.random()}`,
                     role: h.role,
                     content: h.content,
+                    attachments: h.metadata?.attachments || [],
                     thought: h.metadata?.thought || '',
                     codeBlocks: (h.metadata?.code_blocks || []).map((c: any) => ({
                       ...c,
-                      status: c.status === 'error' ? ('error' as const) : ('success' as const),
+                      status: executionStatus(c.status),
                     })),
                     executionLogs: (h.metadata?.execution_logs || []).map((l: any) => ({
                       ...l,
-                      status: l.status === 'error' ? ('error' as const) : ('success' as const),
+                      status: executionStatus(l.status),
                     })),
                     toolCalls: h.metadata?.tool_calls || [],
                     orchestrations: h.metadata?.orchestrations || [],
@@ -1869,6 +2175,7 @@ export const AgentPanel: React.FC = () => {
       }
     } catch (e) {
       console.error('Failed to load history:', e)
+      if (isCurrentHistory()) scheduleStreamRecovery(botId, requestEpoch)
     }
   }
 
@@ -1876,7 +2183,7 @@ export const AgentPanel: React.FC = () => {
     try {
       const res = await fetch('/api/agent/config')
       const data = await res.json()
-      if (data.config) {
+      if (isCurrentPanel() && data.config) {
         setLlmConfig(data.config)
       }
     } catch (e) {
@@ -1885,52 +2192,85 @@ export const AgentPanel: React.FC = () => {
   }
 
   // 发送消息并接收 SSE 流
-  const handleSendMessage = async (textToSend?: string) => {
+  const handleSendMessage = async (textToSend?: string, questionFollowup?: AgentQuestionFollowup): Promise<boolean> => {
     const rawText = (textToSend ?? inputMessage).trim()
-    const currentAttachments = [...attachedFiles]
-    if ((!rawText && currentAttachments.length === 0) || isGenerating) return
+    const currentAttachments = questionFollowup ? [] : [...attachedFiles]
+    const draftArguments = slashArguments
+    const botId = activeBotId
+    const requestEpoch = botRequestEpochRef.current
+    const requestToken = getAccessToken()
+    if (!isCurrentPanel() || (!rawText && currentAttachments.length === 0) || isBotBusy || isClearingHistory || !botId) return false
+
+    if (rawText === '/') {
+      setIsSlashMenuOpen(true)
+      return false
+    }
+    const selected = questionFollowup ? undefined : selectedCommand(rawText, slashCommands)
+    let command
+    try {
+      command = selected ? commandInvocation(selected, slashArguments[selected.id] || {}, rawText) : undefined
+    } catch (error) {
+      showToast({ type: 'error', message: (error as Error).message })
+      return false
+    }
 
     const text = rawText || (currentAttachments.length > 0 ? '请分析并处理上传的文件附件。' : '')
+    invalidateHistoryRequests()
 
-    setInputMessage('')
-    setAttachedFiles([])
+    if (!questionFollowup) {
+      setInputMessage('')
+      setAttachedFiles([])
+      setIsSlashMenuOpen(false)
+      setSlashArguments({})
+    }
     userScrolledUpRef.current = false
     setShowScrollBottom(false)
     const userMsgId = `usr-${Date.now()}`
     const assistantMsgId = `ast-${Date.now()}`
 
     // 追加用户消息
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: userMsgId,
-        role: 'user',
-        content: text,
-        attachments: currentAttachments,
-        timestamp: new Date().toISOString(),
-      },
-      {
-        id: assistantMsgId,
-        role: 'assistant',
-        content: '',
-        thought: '',
-        codeBlocks: [],
-        executionLogs: [],
-        toolCalls: [],
-        isStreaming: true,
-        streamStatus: 'thinking',
-        currentStep: 1,
-        startTime: Date.now(),
-        timestamp: new Date().toISOString(),
-      },
-    ])
+    setMessages((prev) => {
+      const inheritedCommand = questionFollowup
+        ? prev.find(message =>
+          (message.metadata?.persisted_message_id || message.id) === questionFollowup.message_id)?.metadata?.command
+        : undefined
+      const userMetadata = questionFollowup
+        ? { question_followup: questionFollowup, ...(inheritedCommand ? { command: inheritedCommand } : {}) }
+        : selected && command ? { command: { ...selected, arguments: command.arguments } } : undefined
+      return [
+        ...prev,
+        {
+          id: userMsgId,
+          role: 'user',
+          content: text,
+          attachments: currentAttachments,
+          metadata: userMetadata,
+          timestamp: new Date().toISOString(),
+        },
+        {
+          id: assistantMsgId,
+          role: 'assistant',
+          content: '',
+          thought: '',
+          codeBlocks: [],
+          executionLogs: [],
+          toolCalls: [],
+          isStreaming: true,
+          streamStatus: 'thinking',
+          currentStep: 1,
+          startTime: Date.now(),
+          timestamp: new Date().toISOString(),
+        },
+      ]
+    })
 
     setIsGenerating(true)
+    markActiveRunChange(botId)
     setActiveRunsMap((prev) => ({
       ...prev,
-      [activeBotId]: {
+      [botId]: {
         run_id: `run-${assistantMsgId}`,
-        bot_id: activeBotId,
+        bot_id: botId,
         status: 'running',
         stream_status: 'thinking',
         start_time: Date.now() / 1000,
@@ -1940,76 +2280,183 @@ export const AgentPanel: React.FC = () => {
     }))
     const controller = new AbortController()
     abortControllerRef.current = controller
+    let accepted = false
+    let rejected = false
 
     try {
-      const response = await fetch(`/api/agent/bots/${activeBotId}/chat`, {
+      const response = await fetch(`/api/agent/bots/${botId}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: text,
           client_msg_id: assistantMsgId,
           attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
+          command,
+          question_followup: questionFollowup,
         }),
         signal: controller.signal,
       })
 
       if (!response.ok) {
-        const errText = await response.text()
-        throw new Error(`HTTP ${response.status}: ${errText}`)
+        rejected = true
+        const error = await response.json().catch(() => ({}))
+        throw new Error(typeof error.detail === 'string' ? error.detail : `HTTP ${response.status}`)
       }
 
-      await consumeSSEStream(response, assistantMsgId, activeBotId, controller)
+      accepted = true
+      if (!isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken()
+        || abortControllerRef.current !== controller) {
+        await response.body?.cancel().catch(() => undefined)
+        return true
+      }
+      if (questionFollowup) {
+        setMessages(previous => {
+          const inheritedCommand = previous.find(message =>
+            (message.metadata?.persisted_message_id || message.id) === questionFollowup.message_id)?.metadata?.command
+          return previous.map(message => message.id === userMsgId
+            ? { ...message, metadata: { ...message.metadata, question_followup: questionFollowup,
+              ...(inheritedCommand ? { command: inheritedCommand } : {}) } }
+            : message)
+        })
+      }
+      await consumeSSEStream(response, assistantMsgId, botId, controller)
+      return true
     } catch (err: any) {
-      void fetchActiveRuns()
-      if (err.name !== 'AbortError') {
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.id === assistantMsgId
-              ? { ...msg, content: `❌ 请求失败: ${err.message || '网络连接中断'}` }
-              : msg
-          )
-        )
+      if (isCurrentBotRequest(botId, requestEpoch) && requestToken === getAccessToken()
+        && abortControllerRef.current === controller) {
+        if (rejected) {
+          setMessages(previous => previous.filter(message => message.id !== userMsgId && message.id !== assistantMsgId))
+          markActiveRunChange(botId)
+          setActiveRunsMap(previous => {
+            if (previous[botId]?.run_id !== `run-${assistantMsgId}`) return previous
+            const next = { ...previous }
+            delete next[botId]
+            return next
+          })
+          if (!questionFollowup) {
+            setInputMessage(current => current || rawText)
+            setAttachedFiles(current => [...current, ...currentAttachments.filter(attachment =>
+              !current.some(item => item.id === attachment.id))])
+            setSlashArguments(current => Object.keys(current).length ? current : draftArguments)
+          }
+          showToast({ type: 'error', message: err.message || '请求被拒绝，请重试' })
+        } else if (err.name !== 'AbortError') {
+          // No HTTP response means acceptance is unknown. Retain the local turn
+          // and query the background run instead of inviting a duplicate send.
+          setMessages(previous => previous.map(message => message.id === assistantMsgId
+            ? { ...message, isStreaming: false, streamStatus: 'error',
+              content: `❌ 请求连接中断: ${err.message || '网络连接中断'}，请检查后台任务状态。` }
+            : message))
+        }
       }
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null
         setIsGenerating(false)
+        if (!rejected && !accepted && isCurrentBotRequest(botId, requestEpoch)) scheduleStreamRecovery(botId, requestEpoch)
       }
+      void fetchActiveRuns()
+      return accepted
     }
   }
 
   const handleStopGeneration = async () => {
+    if (!isCurrentPanel() || !activeBotId || isStopping || historyDeleteControllerRef.current) return
+    const botId = activeBotId
+    const requestEpoch = botRequestEpochRef.current
+    const requestToken = getAccessToken()
+    const messageId = [...messages].reverse().find(message => message.isStreaming)?.id
+    setIsStopping(true)
+    invalidateHistoryRequests()
+    invalidateInteractionRequests()
     if (abortControllerRef.current) {
       abortControllerRef.current.abort()
       abortControllerRef.current = null
     }
     setIsGenerating(false)
-    setActiveRunsMap((prev) => {
-      if (!prev[activeBotId]) return prev
-      const next = { ...prev }
-      delete next[activeBotId]
-      return next
-    })
-    if (activeBotId) {
-      try {
-        await fetch(`/api/agent/bots/${activeBotId}/stop`, { method: 'POST' })
-      } catch (e) {
-        console.error('Failed to stop run:', e)
+    try {
+      const response = await fetch(`/api/agent/bots/${botId}/stop`, { method: 'POST' })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : `停止请求失败 (HTTP ${response.status})`)
       }
+      if (!isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken()) return
+      markActiveRunChange(botId)
+      const knownRunId = activeRunsMap[botId]?.run_id
+      setActiveRunsMap(previous => {
+        const currentRunId = previous[botId]?.run_id
+        if (!currentRunId) return previous
+        if (knownRunId && currentRunId !== knownRunId && !knownRunId.startsWith('run-')) return previous
+        lastTerminalRunRef.current[botId] = currentRunId
+        const next = { ...previous }
+        delete next[botId]
+        return next
+      })
+      setMessages(previous => previous.map(message => message.id === messageId
+        || message.questionCards?.some(question => question.status === 'pending')
+        || message.pendingApproval && !message.pendingApproval.decision
+        ? { ...message, isStreaming: false, streamStatus: 'done',
+          pendingApproval: message.pendingApproval?.decision ? message.pendingApproval : undefined,
+          questionCards: closePendingQuestions(message.questionCards, data.success ? 'cancelled' : 'closed'),
+          codeBlocks: message.codeBlocks?.map(code => code.status === 'running' ? { ...code, status: 'error' as const } : code) }
+        : message))
+      showToast({ type: 'info', message: data.success ? '已中断智能体执行' : '当前任务已结束' }, 2000)
+    } catch (error: any) {
+      if (isCurrentBotRequest(botId, requestEpoch) && requestToken === getAccessToken()) {
+        showToast({ type: 'error', message: `${error.message || '停止请求失败'}，任务可能仍在后台运行` })
+        await loadBotHistory(botId, requestEpoch)
+      }
+    } finally {
+      if (isCurrentBotRequest(botId, requestEpoch) && requestToken === getAccessToken()) setIsStopping(false)
+      void fetchActiveRuns()
     }
-    showToast({ type: 'info', message: '已中断智能体执行' }, 2000)
   }
 
   const handleClearHistory = async () => {
+    const botId = activeBotId
+    const requestEpoch = botRequestEpochRef.current
+    if (!isCurrentBotRequest(botId, requestEpoch) || historyDeleteControllerRef.current) return
     if (!confirm('确定清空当前智能体的会话历史吗？记忆和技能将被保留。')) return
+    const controller = new AbortController()
+    historyDeleteControllerRef.current = controller
+    setIsClearingHistory(true)
+    invalidateHistoryRequests()
     try {
-      await fetch(`/api/agent/bots/${activeBotId}/history`, { method: 'DELETE' })
+      const response = await fetch(`/api/agent/bots/${botId}/history`, { method: 'DELETE', signal: controller.signal })
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}))
+        throw new Error(typeof error.detail === 'string' ? error.detail : `清空会话失败 (HTTP ${response.status})`)
+      }
+      if (!isCurrentBotRequest(botId, requestEpoch) || historyDeleteControllerRef.current !== controller) return
+      invalidateHistoryRequests()
+      invalidateInteractionRequests()
+      abortControllerRef.current?.abort()
+      abortControllerRef.current = null
+      setIsGenerating(false)
+      markActiveRunChange(botId)
+      const knownRunId = activeRunsMap[botId]?.run_id
+      setActiveRunsMap(previous => {
+        const currentRunId = previous[botId]?.run_id
+        if (!currentRunId) return previous
+        if (knownRunId && currentRunId !== knownRunId && !knownRunId.startsWith('run-')) return previous
+        lastTerminalRunRef.current[botId] = currentRunId
+        const next = { ...previous }
+        delete next[botId]
+        return next
+      })
       revokeDetachedPreviewUrls([])
       setMessages([])
       setHasMoreHistory(false)
       setTotalHistoryCount(0)
       showToast({ type: 'success', message: '会话已清空' }, 2000)
-    } catch {
-      showToast({ type: 'error', message: '清空会话失败' })
+    } catch (error: any) {
+      if (isCurrentBotRequest(botId, requestEpoch) && error.name !== 'AbortError') {
+        showToast({ type: 'error', message: error.message || '清空会话失败' })
+      }
+    } finally {
+      if (historyDeleteControllerRef.current === controller) {
+        historyDeleteControllerRef.current = null
+        if (isCurrentBotRequest(botId, requestEpoch)) setIsClearingHistory(false)
+      }
     }
   }
 
@@ -2159,6 +2606,8 @@ export const AgentPanel: React.FC = () => {
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value
     setInputMessage(val)
+    setIsSlashMenuOpen(!pendingQuestion && !isGenerating && commandQuery(val) !== null)
+    setSelectedSlashIndex(0)
 
     const cursorPos = e.target.selectionStart || val.length
     const textBeforeCursor = val.slice(0, cursorPos)
@@ -2173,6 +2622,26 @@ export const AgentPanel: React.FC = () => {
   }
 
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing) return
+    if (isSlashMenuOpen && !pendingQuestion && !isGenerating) {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setIsSlashMenuOpen(false)
+        return
+      }
+      if (filteredSlashCommands.length > 0) {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault()
+          setSelectedSlashIndex(index => (index + (e.key === 'ArrowDown' ? 1 : -1) + filteredSlashCommands.length) % filteredSlashCommands.length)
+          return
+        }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault()
+          handleSelectSlashCommand(filteredSlashCommands[selectedSlashIndex] || filteredSlashCommands[0])
+          return
+        }
+      }
+    }
     if (isMentionDropdownOpen && filteredMentionBots.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
@@ -2205,18 +2674,22 @@ export const AgentPanel: React.FC = () => {
   // While the agent waits on a question, the composer answers it instead of
   // starting a new turn (which would stop the waiting run).
   const handleComposerSubmit = async () => {
+    if (!isCurrentPanel() || isStopping || historyDeleteControllerRef.current) return
     if (!pendingQuestion) {
       handleSendMessage()
       return
     }
     const text = inputMessage.trim()
+    const draft = inputMessage
+    const botId = activeBotId
+    const requestEpoch = botRequestEpochRef.current
     if (!text || submittingQuestionId) return
     if (attachedFiles.length > 0) {
       showToast({ type: 'info', message: '回复提问时不能附带文件，请先移除附件' })
       return
     }
-    if (await handleQuestionResponse(pendingQuestion, 'reply', { text })) {
-      setInputMessage('')
+    if (await handleQuestionResponse(pendingQuestion, 'reply', { text }) && isCurrentBotRequest(botId, requestEpoch)) {
+      setInputMessage(current => current === draft ? '' : current)
     }
   }
 
@@ -2821,12 +3294,13 @@ export const AgentPanel: React.FC = () => {
               variant="outline"
               size="sm"
               onClick={handleClearHistory}
+              disabled={isClearingHistory}
               className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400"
               aria-label="清空聊天记录"
               title="清空聊天记录"
             >
               <History className="h-3.5 w-3.5 sm:mr-1" />
-              <span className="hidden sm:inline">清空</span>
+              <span className="hidden sm:inline">{isClearingHistory ? '正在清空' : '清空'}</span>
             </Button>
 
             <Button
@@ -2993,6 +3467,11 @@ export const AgentPanel: React.FC = () => {
                         ))}
                       </div>
                     )}
+                    {msg.metadata?.command && (
+                      <div className="mb-2 text-[11px] text-blue-100" title={msg.metadata.command.version}>
+                        {msg.metadata.command.kind === 'skill' ? '技能包' : 'MCP 提示'} · {msg.metadata.command.name} · 版本 {msg.metadata.command.version.slice(0, 8)}
+                      </div>
+                    )}
                     {renderUserContentWithMentions(msg.content, bots)}
                   </div>
 
@@ -3075,19 +3554,22 @@ export const AgentPanel: React.FC = () => {
                             approval={msg.pendingApproval}
                             onOpenExtensions={(connectionId) => setExtensionDialog({ connectionId })}
                             onDecide={(decision) => handleApprovalDecision(msg.pendingApproval!.approval_id, decision)}
-                            isResolving={isResolvingApproval === msg.pendingApproval.approval_id}
+                            isResolving={isStopping || isClearingHistory || isResolvingApproval === msg.pendingApproval.approval_id}
                           />
                         )}
 
-                        {(msg.questionCards ?? interactionsFromMetadata(msg.metadata)).map((question) => (
+                        {applyQuestionFollowups(msg.questionCards ?? interactionsFromMetadata(msg.metadata),
+                          msg.metadata?.persisted_message_id || msg.id, messages).map((question) => (
                           <AgentQuestionCard
                             key={question.question_id}
                             question={question}
                             onSubmit={(answers) => void handleQuestionResponse(question, 'answer', { answers })}
                             onSkip={() => void handleQuestionResponse(question, 'skip')}
-                            onAnswerLater={(text) => handleSendMessage(text)}
-                            canAnswerLater={!isGenerating && msg.id === lastAssistantMessageId}
-                            isSubmitting={submittingQuestionId === question.question_id}
+                            onAnswerLater={(answers) => handleSendMessage(lateAnswerMessage(question.questions, answers), {
+                              message_id: msg.metadata?.persisted_message_id || msg.id, question_id: question.question_id, answers,
+                            })}
+                            canAnswerLater={!isBotBusy && !isClearingHistory && msg.id === lastAssistantMessageId}
+                            isSubmitting={isStopping || isClearingHistory || submittingQuestionId === question.question_id}
                           />
                         ))}
 
@@ -3206,13 +3688,14 @@ export const AgentPanel: React.FC = () => {
                                     )}
                                   </button>
 
-                                  <button
+                                  {msg.id === lastAssistantMessageId && <button
                                     onClick={() => handleRegenerate(msg.id)}
+                                    disabled={isBotBusy || isClearingHistory}
                                     className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
                                     title="重新生成回答"
                                   >
                                     <RotateCcw className="h-3.5 w-3.5" />
-                                  </button>
+                                  </button>}
                                 </div>
 
                                 <div className="font-mono text-[10px] text-slate-400 flex items-center gap-1.5 flex-wrap">
@@ -3270,7 +3753,13 @@ export const AgentPanel: React.FC = () => {
 
         {/* 底部输入框：去除通栏白色底框与生硬顶边框，改用悬浮自适应现代聊天卡片 */}
         <div className="p-4 pt-1 shrink-0 bg-transparent relative z-10">
-          <div className="max-w-4xl mx-auto px-2 sm:px-4 relative">
+          <div className="max-w-4xl mx-auto px-2 sm:px-4 relative" data-slash-composer>
+            {isSlashMenuOpen && !pendingQuestion && !isGenerating && slashQuery !== null && <SlashCommandMenu
+              commands={filteredSlashCommands} selectedIndex={selectedSlashIndex} loading={slashCommandsLoading} error={slashCommandsError}
+              onSelect={handleSelectSlashCommand} onHover={setSelectedSlashIndex} />}
+            {activeSlashCommand && <SlashCommandSelection command={activeSlashCommand} values={slashArguments[activeSlashCommand.id] || {}}
+              onChange={(name, value) => setSlashArguments(previous => ({ ...previous, [activeSlashCommand.id]: { ...previous[activeSlashCommand.id], [name]: value } }))}
+              onRemove={() => { setInputMessage(value => value.replace(/^\s*\S+\s*/, '')); setIsSlashMenuOpen(false) }} />}
             {/* @智能体协同指挥浮动选择面板 */}
             {isMentionDropdownOpen && filteredMentionBots.length > 0 && (
               <div
@@ -3380,12 +3869,15 @@ export const AgentPanel: React.FC = () => {
                 onChange={handleInputChange}
                 onKeyDown={handleInputKeyDown}
                 onPaste={handlePaste}
+                aria-label="消息输入"
+                aria-controls={isSlashMenuOpen && !pendingQuestion && !isGenerating && slashQuery !== null ? 'agent-slash-commands' : undefined}
+                aria-activedescendant={isSlashMenuOpen && !pendingQuestion && !isGenerating && slashQuery !== null && filteredSlashCommands.length ? `slash-command-${selectedSlashIndex}` : undefined}
                 placeholder={
                   pendingQuestion
                     ? '直接输入文字回复智能体的提问（Enter 发送），或在上方卡片中选择'
                     : attachedFiles.length > 0
                     ? `已附加 ${attachedFiles.length} 个文件，可直接按 Enter 发送自动解析，或补充具体分析需求...`
-                    : `给 ${activeBot?.name || '智能体'} 发送指令，输入 @智能体协同指挥、上传文件 (DOCX/XLSX/CSV/图片) 或调度 ${totalApisCount} 项云接口... (Enter 发送)`
+                    : `给 ${activeBot?.name || '智能体'} 发送指令，输入 / 选择技能与 MCP 提示、@智能体协同，或调度 ${totalApisCount} 项云接口... (Enter 发送)`
                 }
                 rows={2}
                 className="flex-1 bg-transparent resize-none border-0 focus:outline-hidden text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 p-1 leading-relaxed"
@@ -3439,7 +3931,7 @@ export const AgentPanel: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => void handleComposerSubmit()}
-                  disabled={!inputMessage.trim() || submittingQuestionId !== null}
+                  disabled={isStopping || isClearingHistory || !inputMessage.trim() || submittingQuestionId !== null}
                   title="回复智能体的提问"
                   aria-label="回复智能体的提问"
                   className="h-8.5 w-8.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center justify-center shadow-xs cursor-pointer transition-transform active:scale-95 shrink-0"
@@ -3447,20 +3939,21 @@ export const AgentPanel: React.FC = () => {
                   <Send className="h-4 w-4" />
                 </button>
               )}
-              {isGenerating ? (
+              {isBotBusy ? (
                 <button
                   type="button"
                   onClick={handleStopGeneration}
+                  disabled={isStopping || isClearingHistory}
                   className="h-8.5 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1.5 text-xs font-semibold shadow-xs cursor-pointer transition-colors"
                 >
                   <Square className="h-3.5 w-3.5" />
-                  <span>停止</span>
+                  <span>{isStopping ? '正在停止' : '停止'}</span>
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={() => void handleComposerSubmit()}
-                  disabled={!inputMessage.trim() && attachedFiles.length === 0}
+                  disabled={isClearingHistory || (!inputMessage.trim() && attachedFiles.length === 0)}
                   className="h-8.5 w-8.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center justify-center shadow-xs cursor-pointer transition-transform active:scale-95 shrink-0"
                 >
                   <Send className="h-4 w-4" />

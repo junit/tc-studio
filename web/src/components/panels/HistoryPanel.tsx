@@ -156,7 +156,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     if (!task.results || task.results.length === 0) {
       await fetchDetail(task.task_id, true)
       const currentSelected = useHistoryStore.getState().selectedTask
-      if (currentSelected && currentSelected.results) {
+      if (currentSelected && currentSelected.task_id === task.task_id && currentSelected.results) {
         taskToLoad = currentSelected
       }
     }
@@ -179,6 +179,12 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       delete clean.cost_ms
       return clean
     })
+
+    const apiState = useApiStore.getState()
+    const matchedApi = apiState.apis.find((item) => item.api_id === taskToLoad.api_id)
+    if (matchedApi?.service_type && matchedApi.service_type !== apiState.activeServiceId) {
+      apiState.setActiveServiceId(matchedApi.service_type)
+    }
 
     const batchStore = useBatchStore.getState()
     batchStore.setItems(cleanItems, `history_${taskToLoad.task_id}.csv`)

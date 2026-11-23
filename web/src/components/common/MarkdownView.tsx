@@ -27,7 +27,7 @@ const escapeHtml = (value: unknown): string =>
 
 const sanitizeHref = (value: unknown): string => {
   const href = String(value ?? '').trim()
-  if (!href || href.startsWith('//')) return '#'
+  if (!href || /^[/\\]{2}/.test(href)) return '#'
   if (/^(https?:|mailto:)/i.test(href)) return href
   if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return '#'
   return href.startsWith('/') || href.startsWith('./') || href.startsWith('../') || href.startsWith('#')
@@ -456,7 +456,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
             try {
               html = marked.parse(seg.text) as string
             } catch {
-              html = seg.text
+              html = escapeHtml(seg.text)
             }
             if (!html || !html.trim()) return null
             return (

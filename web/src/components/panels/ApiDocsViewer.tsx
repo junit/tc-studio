@@ -191,48 +191,58 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
     </div>
   )
 
+  const activeApiIdRef = useRef(api.api_id)
+  const mountedRef = useRef(true)
+
   // 1. 获取当前接口的结构化文档
-  const fetchDoc = async (showLoading = true) => {
+  const fetchDoc = async (showLoading = true, signal?: AbortSignal) => {
+    const requestedApiId = api.api_id
     if (showLoading) setIsLoading(true)
     try {
-      const res = await fetch(`/api/docs/${api.api_id}`)
+      const res = await fetch(`/api/docs/${requestedApiId}`, { signal })
       const data = await res.json()
+      if (!mountedRef.current || signal?.aborted || activeApiIdRef.current !== requestedApiId) return
       if (data.status === 'success') {
         setDoc(data.data)
         setActiveReqExampleIdx(0)
         setActiveRespExampleIdx(0)
         setShowSimpleNotice(false)
       }
-    } catch (e) {
-      console.error('Failed to load doc', e)
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') console.error('Failed to load doc', e)
     } finally {
-      if (showLoading) setIsLoading(false)
+      if (showLoading && mountedRef.current && !signal?.aborted && activeApiIdRef.current === requestedApiId) setIsLoading(false)
     }
   }
 
   // 2. 获取文档汇总
-  const fetchSummary = async () => {
+  const fetchSummary = async (signal?: AbortSignal) => {
+    const requestedApiId = api.api_id
     try {
       const svc = api.service_type || 'im'
-      const res = await fetch(`/api/docs/summary?service=${svc}`)
+      const res = await fetch(`/api/docs/summary?service=${svc}`, { signal })
       const data = await res.json()
+      if (!mountedRef.current || signal?.aborted || activeApiIdRef.current !== requestedApiId) return
       if (data.status === 'success') {
         setSummary(data.data)
       }
-    } catch (e) {
-      console.error('Failed to fetch summary', e)
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') console.error('Failed to fetch summary', e)
     }
   }
 
   // 3. 轮询同步状态
   const pollStatus = async () => {
+    if (!mountedRef.current) return
     try {
       const res = await fetch('/api/docs/sync/status')
       const data = await res.json()
+      if (!mountedRef.current) return
       if (data.status === 'success') {
         const s: DocSyncStatus = data.data
         setSyncStatus(s)
         if (s.is_running) {
+          if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
           pollTimerRef.current = setTimeout(pollStatus, 800)
         } else {
           fetchSummary()
@@ -245,9 +255,14 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
   }
 
   useEffect(() => {
-    fetchDoc(true)
-    fetchSummary()
+    mountedRef.current = true
+    activeApiIdRef.current = api.api_id
+    const controller = new AbortController()
+    void fetchDoc(true, controller.signal)
+    void fetchSummary(controller.signal)
     return () => {
+      mountedRef.current = false
+      controller.abort()
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
     }
   }, [api.api_id])

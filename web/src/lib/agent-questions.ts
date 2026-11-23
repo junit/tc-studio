@@ -16,9 +16,26 @@ export interface AgentQuestionItem {
   options: AgentQuestionOption[]
 }
 
+/** Hide only a complete repeated numbered option list; retain the original payload. */
+export function questionHeading(item: AgentQuestionItem): string {
+  const boundary = /[?？]\s*(?=[①-④])/u.exec(item.question)
+  if (!boundary) return item.question
+  const suffix = item.question.slice(boundary.index + boundary[0].length)
+  const entries = [...suffix.matchAll(/[①-④]/gu)]
+  const labels = item.options.map(option => /^\s*([①-④])/u.exec(option.label)?.[1])
+  if (entries.length < 2 || entries.length !== labels.length || labels.some(label => !label)
+    || new Set(labels).size !== labels.length || !/[?？]\s*$/u.test(suffix)
+    || entries.some(entry => !labels.includes(entry[0]))) return item.question
+  if (new Set(entries.map(entry => entry[0])).size !== entries.length) return item.question
+  // A semicolon/newline separates options. Inline numbered background stays intact.
+  if (entries.slice(1).some(entry => !/[;；\n]\s*$/u.test(suffix.slice(0, entry.index)))) return item.question
+  return item.question.slice(0, boundary.index + 1)
+}
+
 export type AgentQuestionStatus =
   | 'pending'
   | 'answered'
+  | 'answered_late'
   | 'skipped'
   | 'replied'
   | 'timeout'
@@ -31,6 +48,12 @@ export interface AgentQuestionAnswer {
   question?: string
   selected: string[]
   other?: string | null
+}
+
+export interface AgentQuestionFollowup {
+  message_id: string
+  question_id: string
+  answers: AgentQuestionAnswer[]
 }
 
 export interface AgentQuestionData {
@@ -191,6 +214,24 @@ export function interactionsFromMetadata(metadata: unknown): AgentQuestionData[]
   })
 }
 
+/** Overlay accepted late answers without rewriting the original timeout event. */
+export function applyQuestionFollowups(
+  cards: AgentQuestionData[],
+  messageId: string,
+  messages: Array<{ role: string; metadata?: unknown }>,
+): AgentQuestionData[] {
+  return cards.map(card => {
+    if (card.status !== 'timeout') return card
+    const reply = messages.find(message => {
+      const followup = asRecord(asRecord(message.metadata).question_followup)
+      return message.role === 'user' && followup.message_id === messageId && followup.question_id === card.question_id
+    })
+    if (!reply) return card
+    const followup = asRecord(asRecord(reply.metadata).question_followup)
+    return { ...card, status: 'answered_late', answers: normalizeAnswers(followup.answers) }
+  })
+}
+
 export function emptyDrafts(questions: AgentQuestionItem[]): QuestionDrafts {
   return Object.fromEntries(questions.map((item) => [item.id, { selected: [], other: '', otherActive: false }]))
 }
@@ -277,6 +318,7 @@ export function lateAnswerMessage(questions: AgentQuestionItem[], answers: Agent
 export const QUESTION_STATUS_LABELS: Record<AgentQuestionStatus, string> = {
   pending: '等待你的选择',
   answered: '已回答',
+  answered_late: '已补答',
   skipped: '已跳过',
   replied: '已直接回复',
   timeout: '已超时',

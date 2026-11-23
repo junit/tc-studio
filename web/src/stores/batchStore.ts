@@ -309,12 +309,15 @@ export const useBatchStore = create<BatchState>((set, get) => ({
     let terminal = false
     const isCurrentSource = () => eventSource === source && get().activeTaskId === taskId
     const handleEvent = (block: string) => {
-      const line = block.split(/\r?\n/).find((item) => item.startsWith('data:'))
-      if (!isCurrentSource() || !line) return
+      const dataLines = block
+        .split(/\r?\n/)
+        .filter((item) => item.startsWith('data:'))
+        .map((item) => item.slice(5).trimStart())
+      if (!isCurrentSource() || dataLines.length === 0) return
       const seen = processedEventKeys.get(taskId) ?? new Set<string>()
       processedEventKeys.set(taskId, seen)
       try {
-        const { type, data } = JSON.parse(line.slice(5).trim())
+        const { type, data } = JSON.parse(dataLines.join('\n'))
         if (type === 'start') {
           if (!seen.has('start')) {
             seen.add('start')
@@ -326,7 +329,7 @@ export const useBatchStore = create<BatchState>((set, get) => ({
           if (!seen.has(eventKey)) {
             seen.add(eventKey)
             if (!data.is_ok && data.item) set((state) => ({ failedItems: [...state.failedItems, { ...data.item, _status: undefined, _err_code: undefined, _err_info: undefined, _cost_ms: undefined }] }))
-            const target = data.item.to_account || data.item.To_Account || data.item.GroupId || ''
+            const target = data.item?.to_account || data.item?.To_Account || data.item?.GroupId || ''
             get().addLog(data.is_ok ? 'SUCCESS' : 'FAILED', `[${data.current}/${data.total}] Target: ${target} | Code: ${data.err_code}`, data.cost_ms)
           }
         } else if (type === 'complete' || type === 'error') {

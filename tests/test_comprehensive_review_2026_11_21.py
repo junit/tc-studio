@@ -593,3 +593,64 @@ def test_sandbox_preloads_authorized_safe_modules_without_widening_or_leaking_st
         assert '{"k": "中文"}' in out2.logs
     finally:
         executor.close()
+
+
+def test_sandbox_coding_rules_respect_capability_toggles(tmp_path):
+    from core.agent.capabilities import POLICY_KEY, load_capability_snapshot
+    from core.agent.engine import AgentEngine
+
+    manager = BotManager(data_dir=str(tmp_path / "data"))
+    engine = AgentEngine(manager)
+    bot = manager.create_bot("cap-prompt-test", "Plain", base_prompt="Be concise", owner_id="local")
+
+    # Disable all file/cloud/web/mcp tools: protocol & import prohibitions remain, tool names must be absent.
+    manager.settings_store.set(
+        POLICY_KEY,
+        {
+            "schema_version": 4,
+            "disabled_ids": ["files", "pdf", "cloud", "live_urls", "mcp"],
+            "enabled_ids": [],
+            "web_read": {},
+            "extension_network": {"mode": "all_public"},
+        },
+    )
+    snap_none = load_capability_snapshot(manager)
+    prompt_none = engine.assemble_system_prompt(bot, capability_snapshot=snap_none)
+    assert "<code>" in prompt_none and "final_answer(" in prompt_none
+    assert "严禁导入 `os`" in prompt_none
+    for forbidden in ("read_file", "save_file", "publish_file", "cloud_call", "im_call", "live_call", "read_web_page", "use_mcp_connection"):
+        assert forbidden not in prompt_none
+
+    # Enable files only: file tools appear, cloud/web/mcp tools stay absent.
+    manager.settings_store.set(
+        POLICY_KEY,
+        {
+            "schema_version": 4,
+            "disabled_ids": ["pdf", "cloud", "live_urls", "mcp"],
+            "enabled_ids": [],
+            "web_read": {},
+            "extension_network": {"mode": "all_public"},
+        },
+    )
+    snap_files = load_capability_snapshot(manager)
+    prompt_files = engine.assemble_system_prompt(bot, capability_snapshot=snap_files)
+    assert "read_file" in prompt_files and "save_file" in prompt_files and "publish_file" in prompt_files
+    for forbidden in ("cloud_call", "im_call", "live_call", "read_web_page", "use_mcp_connection"):
+        assert forbidden not in prompt_files
+
+    # Enable cloud only: cloud tools appear, file/web/mcp tools stay absent.
+    manager.settings_store.set(
+        POLICY_KEY,
+        {
+            "schema_version": 4,
+            "disabled_ids": ["files", "pdf", "live_urls", "mcp"],
+            "enabled_ids": [],
+            "web_read": {},
+            "extension_network": {"mode": "all_public"},
+        },
+    )
+    snap_cloud = load_capability_snapshot(manager)
+    prompt_cloud = engine.assemble_system_prompt(bot, capability_snapshot=snap_cloud)
+    assert "cloud_call" in prompt_cloud and "im_call" in prompt_cloud and "live_call" in prompt_cloud
+    for forbidden in ("read_file", "save_file", "publish_file", "read_web_page", "use_mcp_connection"):
+        assert forbidden not in prompt_cloud

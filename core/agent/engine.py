@@ -2349,19 +2349,35 @@ class AgentEngine:
 
         # 1.5 CodeAgent 统一输出协议与沙箱编码约束
         allowed_imports_text = ", ".join(AUTHORIZED_IMPORTS)
-        prompt_parts.append(
-            "## 输出协议与沙箱编码规范（必遵）\n"
+        sandbox_rules = [
+            "## 输出协议与沙箱编码规范（必遵）",
             "1. 你在 CodeAgent 沙箱环境中运行。每一轮回答（包括简单问候、纯文本解释或无需调用工具的直接答复）"
-            "都**必须**通过 `<code>...</code>` 代码块调用 `final_answer(...)` 输出最终内容，禁止不带代码块直接输出纯文本。\n"
-            "   直接答复示例：\n"
-            "   <code>\n"
-            '   final_answer("你好！请问需要处理哪项腾讯云业务？")\n'
-            "   </code>\n"
-            f"2. **沙箱允许导入的标准库仅限**：`{allowed_imports_text}`（常用 `json`/`re`/`math`/`datetime`/`time`/`csv` 已按白名单预置，使用其他白名单模块请显式 `import`）。\n"
-            "3. **严禁导入 `os`、`sys`、`subprocess`、`pathlib`、`shutil`、`requests`、`urllib`、`socket` 等受限模块**：\n"
-            "   - 读取/保存/发布文件请直接调用内置 `read_file(...)`、`save_file(..., publish=True)`、`publish_file(...)`，不要使用 `os.listdir` 或 `os.path`；\n"
-            "   - 调用腾讯云或外部接口请直接调用内置 `cloud_call` / `im_call` / `live_call` 或已授权工具，不要自行发起网络请求或读取环境变量。\n"
-        )
+            "都**必须**通过 `<code>...</code>` 代码块调用 `final_answer(...)` 输出最终内容，禁止不带代码块直接输出纯文本。",
+            "   直接答复示例：",
+            "   <code>",
+            '   final_answer("你好！请问需要处理哪项腾讯云业务？")',
+            "   </code>",
+            f"2. **沙箱允许导入的标准库仅限**：`{allowed_imports_text}`（常用 `json`/`re`/`math`/`datetime`/`time`/`csv` 已按白名单预置，使用其他白名单模块请显式 `import`）。",
+            "3. **严禁导入 `os`、`sys`、`subprocess`、`pathlib`、`shutil`、`requests`、`urllib`、`socket` 等受限模块**，禁止尝试读取宿主机环境变量、遍历本地路径、执行系统命令或自行发起网络请求：",
+        ]
+        if enabled("files"):
+            sandbox_rules.append(
+                "   - 读取/保存/发布文件请直接调用内置 `read_file(...)`、`save_file(..., publish=True)`、`publish_file(...)`，不要使用 `os.listdir` 或 `os.path`；"
+            )
+        if enabled("cloud"):
+            sandbox_rules.append(
+                "   - 调用腾讯云接口请直接调用内置 `cloud_call` / `im_call` / `live_call`，不要自行构造 HTTP 请求或读取环境变量；"
+            )
+        if enabled("web_read"):
+            sandbox_rules.append(
+                "   - 读取已批准网页请直接调用内置 `read_web_page(...)`，不要自行使用 `requests` 或 `urllib`；"
+            )
+        if enabled("mcp"):
+            sandbox_rules.append(
+                "   - 调用外部扩展服务请通过已授权的 `use_mcp_connection(...)` 工具完成，不要自行发起网络请求；"
+            )
+        sandbox_rules.append("   - 仅可使用当前会话已授权的内置工具与沙箱变量。")
+        prompt_parts.append("\n".join(sandbox_rules) + "\n")
 
         # 2. 腾讯云多业务架构与 API 调度原则（动态自适应：从 registry SSoT 自动提取，彻底拒绝硬编码）
         from ..registry import registry

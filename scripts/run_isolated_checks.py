@@ -40,7 +40,13 @@ def main() -> int:
         }}
         scratch = target / ".check-tmp"
         scratch.mkdir()
-        environment.update(PYTHONPATH=str(target), TMPDIR=str(scratch), APP_ENV="development", AUTH_ENABLED="false", PYTHONDONTWRITEBYTECODE="1")
+        environment.update(
+            PYTHONPATH=str(target),
+            TMPDIR=str(scratch),
+            TC_STUDIO_APP_ENV="development",
+            TC_STUDIO_AUTH_ENABLED="false",
+            PYTHONDONTWRITEBYTECODE="1",
+        )
         command = sys.argv[1:] or ["pytest", "-q"]
         if command[0] == "pytest":
             command = [sys.executable, "-m", *command]

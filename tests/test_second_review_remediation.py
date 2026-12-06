@@ -183,16 +183,11 @@ def test_admin_bot_maintenance_is_scope_bound_and_audited(tmp_path, monkeypatch)
             f"/api/agent/bots/{bot.id}/ownership",
             json={"owner_id": "attacker-b"},
         )
-        migrate = client.post(
-            f"/api/agent/bots/{bot.id}/legacy-state/migrate",
-            json={"target_user_id": "attacker-b"},
-        )
     finally:
         app.dependency_overrides.pop(auth.current_user, None)
         app.dependency_overrides.pop(agent_api.current_user, None)
 
     assert transfer.status_code == 404
-    assert migrate.status_code == 404
     assert manager.get_bot(bot.id).owner_id == source.subject
     assert manager.audit_store.list_recent(
         issuer=source.issuer,
@@ -259,7 +254,7 @@ def test_rag_documents_are_scope_bound_for_reads_and_writes(tmp_path, monkeypatc
         _reset_scope(tokens)
 
 
-def test_rag_legacy_import_is_deferred_until_the_owning_scope(tmp_path, monkeypatch):
+def test_rag_legacy_metadata_is_ignored_by_runtime(tmp_path, monkeypatch):
     from core.agent import bot_manager as bot_module
     from core.agent.bot_manager import BotManager
     from core.agent.rag_manager import RagManager
@@ -331,11 +326,9 @@ def test_rag_legacy_import_is_deferred_until_the_owning_scope(tmp_path, monkeypa
 
     tokens = _set_scope(tenant_a)
     try:
-        assert [item["name"] for item in rag.list_documents(bot.id)] == [
-            "legacy-secret.txt"
-        ]
-        assert not (knowledge_dir / "docs.json").exists()
-        assert not (knowledge_dir / "chunks.json").exists()
+        assert rag.list_documents(bot.id) == []
+        assert (knowledge_dir / "docs.json").exists()
+        assert (knowledge_dir / "chunks.json").exists()
     finally:
         _reset_scope(tokens)
 
@@ -490,11 +483,11 @@ def test_file_upload_quota_is_atomic_across_processes(tmp_path):
     environment = {
         **os.environ,
         "PYTHONPATH": str(PROJECT_ROOT),
-        "APP_ENV": "development",
-        "AUTH_ENABLED": "false",
-        "TIM_DATA_DIR": str(data_dir),
-        "TIM_DATABASE_URL": f"sqlite:///{database}",
-        "TIM_SQLITE_PATH": str(database),
+            "TC_STUDIO_APP_ENV": "development",
+            "TC_STUDIO_AUTH_ENABLED": "false",
+            "TC_STUDIO_DATA_DIR": str(data_dir),
+            "TC_STUDIO_DATABASE_URL": f"sqlite:///{database}",
+            "TC_STUDIO_SQLITE_PATH": str(database),
     }
     subprocess.run(
         [

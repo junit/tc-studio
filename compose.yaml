@@ -14,7 +14,6 @@ services:
       TC_STUDIO_DATA_DIR: "/var/lib/tc-studio/data"
       TC_STUDIO_STORAGE_DIR: "/var/lib/tc-studio/storage"
       TC_STUDIO_RESULTS_DIR: "/var/lib/tc-studio/storage/batch_results"
-      TC_STUDIO_HISTORY_PATH: "/var/lib/tc-studio/storage/history.json"
       TC_STUDIO_PUBLIC_URL:
       TC_STUDIO_EXTENSION_PRIVATE_ORIGINS:
       TC_STUDIO_WEB_PRIVATE_ORIGINS:

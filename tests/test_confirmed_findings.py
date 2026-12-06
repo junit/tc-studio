@@ -34,11 +34,18 @@ def test_read_file_tool_stays_inside_bot_uploads(tmp_path):
     secret.write_text("secret-value", encoding="utf-8")
     outside_link = uploads / "linked.txt"
     outside_link.symlink_to(secret)
-    manager = SimpleNamespace(_uploads_dir=lambda _bot_id: str(uploads))
+    manager = SimpleNamespace(
+        _uploads_dir=lambda _bot_id: str(uploads),
+        list_bot_files=lambda _bot_id: [
+            {"name": "ok.txt"},
+            {"name": "f_100_users.csv"},
+            {"name": "linked.txt"},
+        ],
+    )
     tool = ReadFileTool("bot-1", cast(Any, manager))
 
     assert "visible" in tool.forward(str(uploads / "ok.txt"))
-    assert "user_id" in tool.forward("users.csv")
+    assert "user_id" in tool.forward("f_100_users.csv")
 
     escaped = tool.forward(str(secret))
     traversed = tool.forward("../../secret.txt")
@@ -171,7 +178,10 @@ def test_read_file_docx_path_uses_office_zip_validation(tmp_path):
     with zipfile.ZipFile(payload, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("word/document.xml", "A" * 1_000_000)
     (uploads / "bomb.docx").write_bytes(payload.getvalue())
-    manager = SimpleNamespace(_uploads_dir=lambda _bot_id: str(uploads))
+    manager = SimpleNamespace(
+        _uploads_dir=lambda _bot_id: str(uploads),
+        list_bot_files=lambda _bot_id: [{"name": "bomb.docx"}],
+    )
     tool = ReadFileTool("bot-1", cast(Any, manager))
 
     result = tool.forward("bomb.docx")
@@ -357,7 +367,7 @@ def test_batch_results_jsonl_roundtrip(tmp_path, monkeypatch):
     ]
 
 
-def test_bot_history_is_sqlite_first_with_legacy_json_migration(tmp_path):
+def test_bot_history_is_sqlite_only_and_legacy_json_is_ignored(tmp_path):
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("sqlite-history", "SQLite history")
     manager.append_history(bot.id, "user", "first")
@@ -371,24 +381,12 @@ def test_bot_history_is_sqlite_first_with_legacy_json_migration(tmp_path):
     assert not os.path.exists(os.path.join(runtime_dir, "history.jsonl"))
     assert manager.get_history(bot.id, limit=2)[-1]["content"] == "second"
 
-    legacy_bot = manager.create_bot("legacy-json-history", "Legacy history")
-    legacy_dir = manager._runtime_dir(legacy_bot.id)
-    os.makedirs(legacy_dir, exist_ok=True)
-    with open(os.path.join(legacy_dir, "history.json"), "w", encoding="utf-8") as stream:
-        json.dump([{"id": "legacy-1", "role": "user", "content": "legacy", "metadata": {}}], stream)
-    assert manager.get_history(legacy_bot.id, limit=1)[0]["id"] == "legacy-1"
-    migrated = manager.metadata_store.read_conversation(
-        bot_id=legacy_bot.id,
-        limit=1,
-    )
-    assert migrated["storage_exists"] is True
-    assert migrated["history"][0]["id"] == "legacy-1"
-
-    # Once SQLite has the session row, changing the compatibility source
-    # cannot change the runtime result.
-    with open(os.path.join(legacy_dir, "history.json"), "w", encoding="utf-8") as stream:
-        json.dump([{"id": "forged", "role": "user", "content": "forged"}], stream)
-    assert manager.get_history(legacy_bot.id, limit=1)[0]["id"] == "legacy-1"
+    legacy_bot_dir = manager._bot_dir("legacy-json-history")
+    os.makedirs(legacy_bot_dir, exist_ok=True)
+    with open(os.path.join(legacy_bot_dir, "history.json"), "w", encoding="utf-8") as stream:
+        json.dump([{"id": "legacy-1", "role": "user", "content": "legacy"}], stream)
+    assert manager.get_bot("legacy-json-history") is None
+    assert manager.get_history("legacy-json-history", limit=1) == []
 
 
 def test_bot_history_sqlite_pagination_and_session_locks(tmp_path):
@@ -499,15 +497,15 @@ def test_file_export_limits_count_without_rejecting_the_bounded_prefix(tmp_path,
 
 
 def test_generated_asset_quota_rejects_before_publish(tmp_path, monkeypatch):
-    from core.agent import engine
+    from core.agent import file_workspace
 
     temp_path = tmp_path / "asset.tmp"
     destination = tmp_path / "asset.txt"
     temp_path.write_bytes(b"0123456789")
-    monkeypatch.setattr(engine, "MAX_GENERATED_FILE_BYTES", 5)
+    monkeypatch.setattr(file_workspace, "MAX_GENERATED_FILE_BYTES", 5)
 
     with pytest.raises(ValueError, match="100 MiB"):
-        engine._commit_generated_asset(str(temp_path), str(destination), str(tmp_path))
+        file_workspace._commit_generated_asset(str(temp_path), str(destination), str(tmp_path))
     assert not destination.exists()
     assert not temp_path.exists()
 

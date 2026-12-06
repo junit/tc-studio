@@ -14,7 +14,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from core.agent.bot_manager import BotManager
-from core.agent.engine import _confined_open, _save_generated_file
+from core.agent.executor_runtime import KillablePythonExecutor
+from core.agent.file_workspace import _confined_open, _save_generated_file
 from core.agent.generated_files import GeneratedFileSession
 from core.auth import CurrentUser
 from core.runtime_context import AuthScope, runtime_auth_scope, runtime_user_id
@@ -119,7 +120,7 @@ def test_explicit_publication_uses_stable_links_and_cannot_be_overwritten(file_s
     assert {f["name"] for f in listed} == {first["saved_name"], second["saved_name"]}
 
 
-def test_exact_storage_name_wins_over_newer_original_name_alias(file_session, monkeypatch):
+def test_exact_storage_name_controls_download_and_delete(file_session, monkeypatch):
     from app import app
     from apis import agent as routes
 
@@ -135,7 +136,6 @@ def test_exact_storage_name_wins_over_newer_original_name_alias(file_session, mo
 
 
 def test_common_file_helpers_roundtrip_through_real_executor_rpc(file_session):
-    from core.agent.engine import KillablePythonExecutor
     from openpyxl import load_workbook
     from docx import Document
 
@@ -154,8 +154,6 @@ def test_common_file_helpers_roundtrip_through_real_executor_rpc(file_session):
 
 
 def test_scratch_open_roundtrip_through_real_executor_rpc(file_session):
-    from core.agent.engine import KillablePythonExecutor
-
     session, _ = file_session
     executor = KillablePythonExecutor([], timeout_seconds=5)
     executor.additional_functions.update({"open": session.open, "publish_file": session.publish_file})
@@ -220,7 +218,7 @@ def test_table_limits_fail_without_silent_truncation(file_session, data):
         session.save_file("data.xlsx", data, publish=True)
 
 
-def test_legacy_outputs_reconcile_with_existing_uploaded_rows(file_session):
+def test_unregistered_outputs_are_ignored_by_file_listing(file_session):
     session, manager = file_session
     uploaded = session.save_file("uploaded.txt", "input", publish=True)
     legacy = Path(session.uploads_dir) / "old_report.txt"
@@ -229,8 +227,8 @@ def test_legacy_outputs_reconcile_with_existing_uploaded_rows(file_session):
     (legacy.parent / "orphan.bin").write_bytes(b"probe")
     (legacy.parent / "g_uncommitted_orphan.txt").write_text("not committed to SQL")
     listed = manager.list_bot_files("default_assistant")
-    assert {item["name"] for item in listed} == {uploaded["saved_name"], legacy.name}
-    assert len(manager.list_bot_files("default_assistant")) == 2
+    assert {item["name"] for item in listed} == {uploaded["saved_name"]}
+    assert len(manager.list_bot_files("default_assistant")) == 1
 
 
 def test_authenticated_subject_local_does_not_resolve_development_root(tmp_path):

@@ -35,25 +35,6 @@ def test_main_database_path_reuse_reinitializes_the_actual_file(tmp_path, replac
     current.close()
 
 
-def test_old_build_intents_upgrade_before_target_index_is_created(tmp_path):
-    path = tmp_path / "old-facts.db"
-    with sqlite3.connect(path) as connection:
-        connection.execute(
-            "CREATE TABLE extension_build_intents ("
-            "id TEXT PRIMARY KEY, issuer TEXT NOT NULL, tenant_id TEXT NOT NULL, owner_subject TEXT NOT NULL, "
-            "build_id TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, asset_id TEXT, error TEXT, "
-            "created_at REAL NOT NULL, updated_at REAL NOT NULL, "
-            "UNIQUE(issuer,tenant_id,owner_subject,build_id))"
-        )
-    store = ExtensionStore(path)
-    with store.connection() as connection:
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(extension_build_intents)")}
-        assert {"intent_kind", "target_asset_id", "target_version"} <= columns
-        assert connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_build_template_recovery'"
-        ).fetchone()
-
-
 def test_warm_store_construction_does_not_rerun_ddl(tmp_path, monkeypatch):
     path = tmp_path / "facts.db"
     ExtensionStore(path)

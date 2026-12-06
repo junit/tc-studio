@@ -29,7 +29,7 @@ from core.agent.capabilities import (
     CapabilityDefinition, CapabilityPolicyError, CapabilitySession, describe_capabilities,
     load_capability_snapshot, update_capability_policy,
 )
-from core.agent.engine import KillablePythonExecutor
+from core.agent.executor_runtime import KillablePythonExecutor
 from core.agent.tools import CloudCallTool, RunScriptSkillTool
 from core.agent.web_policy import WebAccessError, WebReadPolicy, canonical_domain, public_address, validate_web_url
 from core.auth import CurrentUser
@@ -62,10 +62,8 @@ def enable_web(manager, **policy):
     )
 
 
-def test_default_off_in_fresh_and_legacy_policies_and_explicit_enable_required(manager):
+def test_default_off_in_fresh_policy_and_explicit_enable_required(manager):
     assert not load_capability_snapshot(manager).enabled("web_read")
-    from core.skill_migrations import migrate_policy
-    manager.settings_store.set(POLICY_KEY, migrate_policy({"schema_version": 1, "disabled_ids": []}))
     old = load_capability_snapshot(manager)
     assert not old.enabled("web_read")
     updated = update_capability_policy(manager, [], expected_version=old.version, catalog_version=old.catalog_version)

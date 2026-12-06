@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 
 def test_memory_and_guideline_payloads_reject_unbounded_text():
-    from apis.agent import GuidelinePayload, MemoryPayload
+    from apis.agent import GuidelineCreatePayload, GuidelinePayload, MemoryPayload
 
     with pytest.raises(ValidationError):
         MemoryPayload(key="x", content="x" * 16_385)
@@ -13,6 +13,11 @@ def test_memory_and_guideline_payloads_reject_unbounded_text():
         GuidelinePayload(instruction="x" * 16_385)
     with pytest.raises(ValidationError):
         GuidelinePayload(instruction="ok", reason="x" * 4_097)
+    with pytest.raises(ValidationError):
+        GuidelineCreatePayload(
+            instruction="ok",
+            expected_instruction="old",
+        )
 
 
 def test_bot_payload_rejects_large_prompt_and_model_override():

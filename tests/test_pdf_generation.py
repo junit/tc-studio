@@ -9,11 +9,12 @@ import pytest
 
 from core.agent import engine as engine_module
 from core.agent.bot_manager import BotManager
+from core.agent import executor_runtime
 
 
 def test_binary_capability_payload_survives_spawn_rpc():
     received = []
-    executor = engine_module.KillablePythonExecutor([], timeout_seconds=3)
+    executor = executor_runtime.KillablePythonExecutor([], timeout_seconds=3)
     executor.additional_functions["save_file"] = lambda name, data: received.append((name, data))
     executor.send_tools({})
     try:
@@ -29,10 +30,10 @@ def test_binary_nsjail_transport_roundtrip_and_literal_envelope():
     value = {"kind": "response", "value": [b"\x00\xff", {"$tc_studio_wire": "bytes", "data": "literal"}]}
     left, right = socket.socketpair()
     try:
-        engine_module._nsjail_send(left, value)
+        executor_runtime._nsjail_send(left, value)
         assert _recv(right) == value
         _send(right, value)
-        assert engine_module._nsjail_recv(left) == value
+        assert executor_runtime._nsjail_recv(left) == value
     finally:
         left.close()
         right.close()
@@ -336,7 +337,7 @@ def test_pdf_report_capability_through_real_executor_with_polluted_globals(tmp_p
         path.write_bytes(render_pdf_report(title, content))
         return {"filename": filename, "size": path.stat().st_size}
 
-    executor = engine_module.KillablePythonExecutor([], timeout_seconds=3)
+    executor = executor_runtime.KillablePythonExecutor([], timeout_seconds=3)
     executor.additional_functions["create_pdf_report"] = create_pdf_report
     executor.send_tools({})
     try:

@@ -1,9 +1,9 @@
-"""Shared paths for runtime caches and package-bundled fallbacks.
+"""Shared paths for runtime caches and package-bundled defaults.
 
-The application package is read-only in the production systemd unit.  Files
-that can be refreshed at runtime therefore belong below ``TC_STUDIO_STORAGE_DIR``
-(or its legacy ``TIM_STORAGE_DIR`` alias), while JSON files shipped in the
-package remain read-only fallbacks.
+The application package is read-only in the production systemd unit. Files
+that can be refreshed at runtime therefore belong below
+``TC_STUDIO_STORAGE_DIR``. JSON files shipped in the package remain read-only
+defaults.
 """
 
 from __future__ import annotations

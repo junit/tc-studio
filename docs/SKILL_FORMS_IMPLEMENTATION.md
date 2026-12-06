@@ -9,7 +9,7 @@
 
 - [x] D0：领域词汇、权限矩阵、生命周期及破坏性切换决策。
 - [x] R0：新模型工具、能力、API、类型、当前提示词和文案，无旧运行时别名。
-- [x] R0：一次性迁移脚本定义、版本、参数格式、权限及验证历史；完整身份和权限不扩张。
+- [x] R0：当前脚本技能定义、参数格式、权限及验证历史；完整身份和权限不扩张。
 - [x] R0：脚本技能 Runner、技能包 Runner、MCP 运行职责分离，共享受控 Python 执行器。
 - [x] P0：脚本技能创建/编辑、expected_revision、参数说明/JSON Schema、CodeEditor。
 - [x] P0：历史完整源码、差异、回滚及归档；切换版本与源码/操作保持一致。
@@ -29,7 +29,7 @@
 
 | 范围 | 主要实现 | 关键证据 |
 | --- | --- | --- |
-| 命名与迁移 | `core/skill_migrations.py`、`core/persistence.py`、`core/agent/bot_manager.py`、`core/agent/capabilities.py`、`core/extensions/store.py` | 新进程升级保留同名不同 issuer/tenant 的源码、历史、回滚及拒绝策略；已填充旧包表保留版本、安装、绑定、记账及外键；旧工具、能力、路由不注册 |
+| 当前 schema 与边界 | `core/persistence.py`、`core/agent/bot_manager.py`、`core/agent/capabilities.py`、`core/extensions/store.py` | 当前进程只创建当前表结构；旧工具、能力、路由和旧数据结构不注册、不恢复 |
 | 脚本技能闭环 | `ScriptSkillEditor.tsx`、`SkillReviewPanel.tsx`、`AgentSkillsTab.tsx`、`AgentPanel.tsx`、`apis/agent.py` | 创建/编辑使用 CAS；历史源码与选择版本一致；真实 Python 直接调试；回滚追加版本；取消删除与确认删除分别验证 |
 | 包运行时 | `core/extensions/agent_tools.py`、`package_runner.py`、`package_pins.py` | 文件清单、包脚本独立权限、固定版本只读文件 RPC、越界拒绝与权限撤销、跨进程租约与归档保护 |
 | 包生命周期和共享 | `core/extensions/service.py`、`store.py`、`SkillPackagePanel.tsx`、`ExtensionManagerDialog.tsx` | Markdown 更新保留同包文件、并发冲突拒绝、共享副本与公共模板、绑定保留时可归档无引用历史 |
@@ -78,8 +78,8 @@ rtk proxy .venv/bin/python scripts/verify_skill_forms_ui.py
 
 ## 交付及未验证边界
 
-- 迁移回归使用合成旧库、旧目录和独立新进程；本轮没有读取、升级或改写真实用户 BOT、配置和数据库。
+- 本轮测试使用临时目录和临时数据库，不读取真实用户 BOT、配置和数据库。
 - 包 Python 真实运行可调用 `read_package_file`；Python 合成用例不注入该 RPC 或平台能力，涉及这些能力需在已授权任务内验证。
 - 未运行真实外部模型、云 API、公开市场/私有供应方、Linux/nsjail 或新 Docker 镜像验收；本地结果不替代这些部署环境证据。
-- 数据升级与恢复步骤见 [迁移说明](SKILL_FORMS_MIGRATION.md)。部署需结束旧 worker，并成对备份 SQLite、源码、包 Blob、配置和密钥，禁止新旧版本混跑。
+- 研发期清理旧数据库、旧源码目录和旧包 Blob 后，直接按当前 schema 初始化。
 - 保留实施前已有的工作区修改；本轮未暂存、提交、推送或部署。

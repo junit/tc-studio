@@ -212,7 +212,7 @@ UI 采用“我的扩展 → 技能 / MCP”：来源安装、个人连接、授
 | 运行协调 | `extension_leases`、`extension_call_audit`：身份、进程/连接 owner、generation、租约/预算/刷新互斥、状态与脱敏结果摘要 |
 
 上表是规划时的逻辑名称，不能作为当前物理表清单。实际已实现 `extension_assets / versions / installs / bindings / bot_templates / secrets / catalogs / tool_policies / oauth_states / leases / jobs / audit`，并加入用量与包记账表，见实施记录及 `core/extensions/store.py / quotas.py`。
-旧 `bot_skills` 保留兼容，先通过类型/ID 适配，不直接把旧脚本改成标准包或重命名旧技能。数据库与包根目录首次盘点后绑定，当前要求成对且同绝对路径恢复，尚无跨路径 rebind 工具。
+当前只使用 `bot_script_skills` 与 `bot_script_skill_versions`。旧表不再读取，研发期清理旧数据库后按当前 schema 初始化。数据库与包根目录仍要求成对且同绝对路径恢复，尚无跨路径 rebind 工具。
 
 单机多进程必须明确连接所有权：
 

@@ -96,7 +96,7 @@ def test_sqlite_rows_win_over_tampered_legacy_json(tmp_path):
     )
 
 
-def test_legacy_json_is_imported_once_and_cannot_resurrect_deleted_state(tmp_path):
+def test_legacy_json_is_ignored_by_sqlite_runtime(tmp_path):
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot_dir = manager._bot_dir("legacy-runtime")
     os.makedirs(bot_dir, exist_ok=True)
@@ -117,20 +117,7 @@ def test_legacy_json_is_imported_once_and_cannot_resurrect_deleted_state(tmp_pat
             stream,
         )
 
-    assert manager.get_bot("legacy-runtime").name == "Legacy runtime"
-    assert manager.list_memories("legacy-runtime")[0].content == "legacy fact"
-    assert manager.get_history("legacy-runtime")[0]["id"] == "legacy-message"
-
-    manager.delete_memory("legacy-runtime", "legacy")
-    manager.clear_history("legacy-runtime")
-    with open(os.path.join(bot_dir, "memory.json"), "w", encoding="utf-8") as stream:
-        json.dump([{"key": "legacy", "content": "resurrected"}], stream)
-    with open(os.path.join(bot_dir, "history.json"), "w", encoding="utf-8") as stream:
-        json.dump(
-            [{"id": "resurrected", "role": "user", "content": "resurrected"}],
-            stream,
-        )
-
+    assert manager.get_bot("legacy-runtime") is None
     assert manager.list_memories("legacy-runtime") == []
     assert manager.get_history("legacy-runtime") == []
 
@@ -231,7 +218,7 @@ def test_rag_stored_name_cannot_escape_bot_files_directory(tmp_path):
     assert outside.read_text(encoding="utf-8") == "must survive"
 
 
-def test_rag_legacy_metadata_is_imported_before_new_document_write(tmp_path):
+def test_rag_legacy_metadata_is_ignored_before_new_document_write(tmp_path):
     data_root = tmp_path / "data" / "bots"
     rag = RagManager(data_root=str(data_root))
     bot_dir = data_root / "legacy-race" / "knowledge"
@@ -265,9 +252,9 @@ def test_rag_legacy_metadata_is_imported_before_new_document_write(tmp_path):
 
     rag.add_document("legacy-race", "new.txt", b"new content")
     names = {item["name"] for item in rag.list_documents("legacy-race")}
-    assert names == {"legacy.txt", "new.txt"}
-    assert not (bot_dir / "docs.json").exists()
-    assert not (bot_dir / "chunks.json").exists()
+    assert names == {"new.txt"}
+    assert (bot_dir / "docs.json").exists()
+    assert (bot_dir / "chunks.json").exists()
 
 
 def test_guideline_appends_from_independent_managers_are_not_lost(tmp_path):

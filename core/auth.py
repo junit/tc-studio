@@ -301,7 +301,7 @@ def authenticate_request(request: Request) -> CurrentUser:
     if not settings.app_env_configured or not settings.auth_enabled_configured:
         raise HTTPException(
             status_code=503,
-            detail="必须显式配置 TC_STUDIO_APP_ENV 与 TC_STUDIO_AUTH_ENABLED；旧 APP_ENV/AUTH_ENABLED 仍兼容；本地开发请设置 TC_STUDIO_APP_ENV=development、TC_STUDIO_AUTH_ENABLED=false",
+            detail="必须显式配置 TC_STUDIO_APP_ENV 与 TC_STUDIO_AUTH_ENABLED；本地开发请设置 TC_STUDIO_APP_ENV=development、TC_STUDIO_AUTH_ENABLED=false",
         )
     if not settings.enabled:
         if settings.environment not in LOCAL_DEVELOPMENT_ENVIRONMENTS and not settings.allow_insecure_local:

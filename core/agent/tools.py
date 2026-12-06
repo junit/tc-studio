@@ -7,19 +7,15 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
-import hashlib
 import inspect
 import json
 import multiprocessing
 import os
 import re
-import secrets
 import time
-import weakref
 from collections.abc import Coroutine
 from contextlib import suppress
 from typing import Any, cast
-from urllib.parse import unquote
 
 from smolagents import Tool
 
@@ -30,579 +26,96 @@ from ..runtime_context import (
     runtime_is_operator,
     runtime_user_id,
 )
-from ..tim_client import TimClient, validate_tim_path
-from .bot_manager import BotIdConflict, BotManager
-from .constants import HIGH_RISK_API_KEYWORDS
-from .risk import api_identities, is_high_risk_api, resolve_api
-from .sandbox_policy import BLOCKED_INTROSPECTION_ATTRIBUTES, SKILL_IMPORTS, SKILL_MODULE_ATTRIBUTES
+from ..tim_client import TimClient
+from .bot_manager import BotIdConflict, BotManager, ResourceQuotaExceeded
 from .executor_transport import decode_message, encode_message
 from .file_capabilities import FILE_OPERATION, FileCapabilityBroker, RemoteFile
+from .sandbox_policy import (
+    BLOCKED_INTROSPECTION_ATTRIBUTES,
+    SKILL_IMPORTS,
+    SKILL_MODULE_ATTRIBUTES,
+)
+from .tool_cloud import (
+    CloudCallTool,
+    CloudGetDocTool,
+    CloudSearchApisTool,
+    build_sandbox_scope,
+)
+from .tool_memory import (
+    DeleteLearnedGuidelineTool,
+    DeleteMemoryTool,
+    EnhancePromptTool,
+    ListLearnedGuidelinesTool,
+    RecallMemoryTool,
+    ReplaceLearnedGuidelineTool,
+    SaveMemoryTool,
+)
+from .tool_runtime import (
+    _TOOL_DEPS,
+    _clear_tool_dep,
+    _get_tool_dep,
+    _register_tool_deps,
+)
 
-
-# Dependencies used by tools must not live on the tool instance.  smolagents
-# registers tool instances in the interpreter's ``static_tools`` mapping; any
-# ordinary public attribute on such an instance is therefore model-readable.
-# Keep the capability objects in a process-local weak map instead.  The map is
-# only reachable from this module's implementation code, while tool instances
-# remain disposable and do not retain clients after collection.
-_TOOL_DEPS: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
 DEFAULT_READ_FILE_CHARS = 4_000
 MAX_READ_FILE_CHARS = 100_000
 
-
-def _register_tool_deps(tool: Any, **deps: Any) -> None:
-    current = _TOOL_DEPS.get(tool)
-    if current is None:
-        current = {}
-        _TOOL_DEPS[tool] = current
-    current.update({name: value for name, value in deps.items() if value is not None})
-
-
-def _get_tool_dep(tool: Any, name: str, default: Any = None) -> Any:
-    return _TOOL_DEPS.get(tool, {}).get(name, default)
-
-
-def _clear_tool_dep(tool: Any, name: str) -> None:
-    deps = _TOOL_DEPS.get(tool)
-    if deps is not None:
-        deps.pop(name, None)
-
-
-class CloudCallTool(Tool):
-    name = "cloud_call"
-    description = (
-        "统一调用腾讯云产品接口（涵盖云直播 API 3.0、即时通信 IM REST 及任意平台已注册的多云产品接口）。"
-        "直接传入 Action 名称（如 'CreateCommonMixStream', 'DescribeLiveStreamState', 'DropLiveStream'）"
-        "或 IM 服务路径（如 'openim/sendmsg', 'group_open_http_svc/get_group_info'），"
-        "并传入入参 Payload JSON 字典，返回官方接口的结构化响应。"
-    )
-    inputs = {
-        "action_or_path": {
-            "type": "string",
-            "description": "接口 Action 名称或服务路径，例如 'CreateCommonMixStream', 'DescribeLiveStreamState', 'DropLiveStream', 或 'openim/sendmsg'"
-        },
-        "payload": {
-            "type": "object",
-            "description": "请求参数 JSON 字典，遵循腾讯云官方 API 规范"
-        },
-        "service": {
-            "type": "string",
-            "description": "可选。云服务标识，如 'live' (云直播), 'im' (即时通信)。若缺省则由系统智能推导",
-            "nullable": True
-        }
-    }
-    output_type = "object"
-
-    def __init__(
-        self,
-        approval_requester: Any | None = None,
-        bot_manager: BotManager | None = None,
-        tim_client: TimClient | None = None,
-        cloud_client: Any | None = None,
-        approval_wait_callback: Any | None = None
-    ):
-        super().__init__()
-        _register_tool_deps(
-            self,
-            approval_requester=approval_requester,
-            approval_wait_callback=approval_wait_callback,
-            bot_manager=bot_manager,
-            tim_client=tim_client,
-            cloud_client=cloud_client,
-        )
-
-    def forward(self, action_or_path: str, payload: Any, service: str | None = None) -> dict:
-        if not runtime_is_operator.get():
-            return {"ActionStatus": "CANCELLED", "ErrorCode": -997, "ErrorInfo": "当前用户缺少 operator 权限，禁止通过 Agent 调用云 API。"}
-        target_name = (action_or_path or "").strip()
-
-        raw_payload = payload
-        if isinstance(raw_payload, str):
-            try:
-                parsed_payload = json.loads(raw_payload.strip())
-                raw_payload = parsed_payload
-            except Exception:
-                try:
-                    parsed_payload = ast.literal_eval(raw_payload.strip())
-                    raw_payload = parsed_payload
-                except Exception:
-                    raw_payload = {}
-        clean_payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
-
-        try:
-            api_meta = resolve_api(target_name)
-        except Exception:
-            # A registry/catalog failure must not disable the fail-closed
-            # operator gate or turn into an unhandled agent exception.
-            api_meta = None
-        bot_manager = _get_tool_dep(self, "bot_manager")
-        high_risk_kws = bot_manager.get_high_risk_keywords() if bot_manager else HIGH_RISK_API_KEYWORDS
-        decoded_target = unquote(target_name)
-        normalized_live = decoded_target.removeprefix("live_")
-        risk_candidates = dict.fromkeys((target_name, decoded_target, normalized_live))
-        is_high_risk = any(
-            is_high_risk_api(candidate, api_meta, high_risk_kws)
-            for candidate in risk_candidates
-        )
-        if api_meta is None and any(ch in target_name for ch in ("%", "?", "#", "@", "\\", " ", "\t", "\r", "\n")) or (
-            api_meta is None and ".." in decoded_target
-        ):
-            return {
-                "ActionStatus": "CANCELLED",
-                "ErrorCode": -998,
-                "RequiredApprovalPath": target_name,
-                "ErrorInfo": "非法的未注册云 API 路径或 Action 名称，已拒绝执行。",
-            }
-
-        # A destructive name that is absent from the registry has no
-        # canonical metadata or payload schema.  Do not let an approval
-        # callback turn the legacy TC3/TIM fallback into an unregistered
-        # destructive execution path.
-        if is_high_risk and api_meta is None:
-            return {
-                "ActionStatus": "CANCELLED",
-                "ErrorCode": -998,
-                "RequiredApprovalPath": target_name,
-                "ErrorInfo": "未注册的高危接口缺少 canonical API 元数据，已按 fail-closed 策略拒绝执行。",
-            }
-
-        if is_high_risk:
-            approval_requester = _get_tool_dep(self, "approval_requester")
-            if not approval_requester:
-                return {
-                    "ActionStatus": "CANCELLED",
-                    "ErrorCode": -998,
-                    "ErrorInfo": "高危操作缺少审批上下文，已按 fail-closed 策略拒绝执行。",
-                }
-            target_desc = []
-            if isinstance(clean_payload, dict):
-                # Live 云直播破坏性操作标识提取
-                if "StreamName" in clean_payload:
-                    target_desc.append(f"直播流: {clean_payload['StreamName']}")
-                if "DomainName" in clean_payload:
-                    target_desc.append(f"域名: {clean_payload['DomainName']}")
-                if "AppName" in clean_payload:
-                    target_desc.append(f"应用名: {clean_payload['AppName']}")
-                if "ResumeTime" in clean_payload:
-                    target_desc.append(f"解禁时间: {clean_payload['ResumeTime']}")
-                # IM 即时通信破坏性操作标识提取
-                if "GroupId" in clean_payload:
-                    target_desc.append(f"群组 ID: {clean_payload['GroupId']}")
-                if "GroupIdList" in clean_payload:
-                    target_desc.append(f"群组列表: {len(clean_payload['GroupIdList'])} 个群")
-                if "Accounts" in clean_payload:
-                    target_desc.append(f"目标账号: {clean_payload['Accounts']}")
-                if "UserID" in clean_payload:
-                    target_desc.append(f"用户 ID: {clean_payload['UserID']}")
-                if "Account" in clean_payload:
-                    target_desc.append(f"账号: {clean_payload['Account']}")
-
-            summary_str = "，".join(target_desc) if target_desc else "未指定具体目标标识"
-            # Approval identifiers are exposed to the browser and must not be
-            # predictable across concurrent requests.  The pending run still
-            # binds the id to the exact user/BOT/API/payload approval record.
-            approval_id = f"appr_{secrets.token_urlsafe(18)}"
-
-            # 触发人机协同门禁挂起并等待授权
-            approval_callback = _get_tool_dep(self, "approval_wait_callback")
-            if approval_callback:
-                with suppress(Exception):
-                    approval_callback(True)
-            try:
-                decision = approval_requester({
-                    "approval_id": approval_id,
-                    "api_path": target_name,
-                    "api_id": getattr(api_meta, "api_id", target_name),
-                    "canonical_action": getattr(api_meta, "command", target_name),
-                    "api_paths": sorted(api_identities(target_name, api_meta)),
-                    "payload": clean_payload,
-                    "warning": f"检测到不可逆破坏性操作：{target_name}",
-                    "target_summary": summary_str,
-                    "timeout_seconds": 300
-                })
-            finally:
-                if approval_callback:
-                    with suppress(Exception):
-                        approval_callback(False)
-
-            if decision != "approve":
-                return {
-                    "ActionStatus": "CANCELLED",
-                    "ErrorCode": -999,
-                    "RequiredApprovalPath": target_name,
-                    "ErrorInfo": (
-                        f"⚠️ 操作已安全取消：用户拒绝或未获得「{target_name}」高危调用的执行授权。"
-                        f"手动调试请同时设置 confirm_high_risk=true，"
-                        f"并将 approved_high_risk_paths 设为包含该 API 路径。"
-                    ),
-                }
-
-            # The approval wait can last minutes. Authorization that was
-            # revoked, or a run cancelled, during the wait must win over the
-            # earlier decision, so re-check right before the side effect.
-            try:
-                post_approval_guard = _get_tool_dep(self, "execution_guard")
-                if post_approval_guard:
-                    post_approval_guard()
-                cancelled = runtime_capability_cancelled.get()
-                if cancelled and cancelled():
-                    raise PermissionError("任务已取消")
-            except Exception as exc:
-                return {
-                    "ActionStatus": "CANCELLED",
-                    "ErrorCode": -996,
-                    "RequiredApprovalPath": target_name,
-                    "ErrorInfo": f"审批等待期间执行授权已失效，已取消「{target_name}」调用：{exc}",
-                }
-
-        try:
-            from ..cloud_client import UniversalCloudClient
-
-            cloud_client = _get_tool_dep(self, "cloud_client") or UniversalCloudClient()
-
-            if api_meta:
-                res = cloud_client.invoke_api(api_meta, clean_payload)
-            else:
-                # 智能兜底推断
-                svc = (service or "").lower().strip()
-                if svc == "live" or target_name.startswith("live_") or (len(target_name) > 0 and target_name[0].isupper()):
-                    live_action = target_name.removeprefix("live_")
-                    if not re.fullmatch(r"[A-Za-z0-9_]{1,128}", live_action):
-                        return {
-                            "ActionStatus": "CANCELLED",
-                            "ErrorCode": -998,
-                            "RequiredApprovalPath": target_name,
-                            "ErrorInfo": "非法的云直播 Action 名称，已拒绝执行。",
-                        }
-                    res = cloud_client.tc3_client.invoke(
-                        service="live",
-                        action=live_action,
-                        version="2018-08-01",
-                        payload=clean_payload
-                    )
-                else:
-                    validate_tim_path("", target_name)
-                    tim_client = _get_tool_dep(self, "tim_client")
-                    if tim_client:
-                        res = tim_client.invoke("", target_name, clean_payload)
-                    else:
-                        res = cloud_client.tim_client.invoke("", target_name, clean_payload)
-
-            if is_high_risk and isinstance(res, dict):
-                res["_security_notice"] = {
-                    "is_high_risk": True,
-                    "user_approved": bool(_get_tool_dep(self, "approval_requester")),
-                    "warning": f"⚠️ 警告: 接口 '{target_name}' 属于破坏性高危操作（解散群/删除账号/批量清理/直播断流禁推），已完成安全审计记录。"
-                }
-            return res
-        except Exception as e:
-            return {
-                "ActionStatus": "FAIL",
-                "ErrorCode": -99,
-                "ErrorInfo": f"调用接口 {target_name} 异常: {e!s}"
-            }
-
-
-class TimCallTool(CloudCallTool):
-    """向后兼容别名：老技能或旧 Prompt 调用 tim_call 时无缝代理至 CloudCallTool"""
-    name = "tim_call"
-    description = "【向后兼容】调用腾讯云接口。等价于 cloud_call。"
-    inputs = {
-        "api_path": {
-            "type": "string",
-            "description": "接口路径或 Action 名称"
-        },
-        "payload": {
-            "type": "object",
-            "description": "请求参数 JSON 字典"
-        }
-    }
-
-    def __init__(
-        self,
-        tim_client: TimClient | None = None,
-        approval_requester: Any | None = None,
-        bot_manager: BotManager | None = None,
-        cloud_client: Any | None = None
-    ):
-        super().__init__(
-            approval_requester=approval_requester,
-            bot_manager=bot_manager,
-            tim_client=tim_client,
-            cloud_client=cloud_client
-        )
-
-    skip_forward_signature_validation = True
-
-    def forward(self, api_path: str, payload: dict) -> dict:  # type: ignore[override]
-        return CloudCallTool.forward(self, api_path, payload, service="im")
-
-
-class CloudSearchApisTool(Tool):
-    name = "cloud_search_apis"
-    description = (
-        "在腾讯云全量 API 知识库（涵盖云直播 CSS、即时通信 IM 及所有已挂载的多云业务标准库）中检索相关接口。"
-        "返回匹配的接口 ID、名称、所属服务、Action/路径及功能简介。"
-    )
-    inputs = {
-        "keyword": {
-            "type": "string",
-            "description": "搜索关键词，支持中文功能名、Action 名称、路径指令或领域词，如 '混流', '断流', '禁言', 'StreamState', '撤回'"
-        },
-        "service": {
-            "type": "string",
-            "description": "可选过滤服务：'live' (云直播), 'im' (即时通信), 'all' (全量搜索，默认)",
-            "nullable": True
-        }
-    }
-    output_type = "array"
-
-    def forward(self, keyword: str, service: str | None = "all") -> list:
-        from ..registry import registry
-        registry.discover()
-
-        kw = (keyword or "").lower().strip()
-        svc = (service or "all").lower().strip()
-        matches = []
-
-        for api in registry._ordered_apis:
-            st = getattr(api, "service_type", "im") or "im"
-            if svc and svc != "all" and st != svc:
-                continue
-
-            name = getattr(api, "name", "").lower()
-            cmd = getattr(api, "command", "").lower()
-            act = getattr(api, "action", "").lower()
-            desc = getattr(api, "description", "").lower()
-            cat = getattr(api, "category", "").lower()
-            subcat = getattr(api, "subcategory", "").lower()
-
-            if kw in name or kw in cmd or kw in act or kw in desc or kw in cat or kw in subcat:
-                matches.append({
-                    "api_id": api.api_id,
-                    "service": st,
-                    "name": api.name,
-                    "action_or_command": getattr(api, "action", "") or api.command,
-                    "category": f"{api.category} / {api.subcategory}" if getattr(api, "subcategory", None) else api.category,
-                    "description": (api.description or "")[:200]
-                })
-
-        return matches[:30]
-
-
-class TimSearchApisTool(CloudSearchApisTool):
-    """向后兼容别名"""
-    name = "tim_search_apis"
-    description = "【向后兼容】按关键词检索相关接口。等价于 cloud_search_apis。"
-
-
-class CloudGetDocTool(Tool):
-    name = "cloud_get_doc"
-    description = (
-        "获取指定腾讯云接口的完整官方文档规范、入参字段类型、复杂结构体定义、默认值与示例请求体。"
-        "支持传入 Action 名称（如 'CreateCommonMixStream', 'DescribeLiveStreamState'）、command 路径（如 'openim/sendmsg'）或 api_id。"
-    )
-    inputs = {
-        "api_identifier": {
-            "type": "string",
-            "description": "接口标识符：可以是 Action 名称（如 'CreateCommonMixStream'）、接口路径（如 'openim/sendmsg'）或 api_id"
-        }
-    }
-    output_type = "object"
-
-    def forward(self, api_identifier: str) -> dict:
-        from ..registry import registry
-        registry.discover()
-
-        target = (api_identifier or "").strip()
-        api = registry.get_api(target)
-
-        if not api:
-            return {"error": f"未找到接口文档: '{api_identifier}'。请先使用 cloud_search_apis 搜索匹配的接口名。"}
-
-        fields_data = [f.to_dict() if hasattr(f, "to_dict") else f for f in getattr(api, "fields", [])]
-        return {
-            "api_id": api.api_id,
-            "service": getattr(api, "service_type", "im"),
-            "name": api.name,
-            "action_or_command": getattr(api, "action", "") or api.command,
-            "category": getattr(api, "category", ""),
-            "subcategory": getattr(api, "subcategory", ""),
-            "doc_url": getattr(api, "doc_url", ""),
-            "description": getattr(api, "description", ""),
-            "sample_payload": getattr(api, "sample_payload", {}),
-            "fields": fields_data
-        }
-
-
-class TimGetDocTool(CloudGetDocTool):
-    """向后兼容别名"""
-    name = "tim_get_doc"
-    description = "【向后兼容】获取接口文档规范。等价于 cloud_get_doc。"
-    inputs = {
-        "api_path": {
-            "type": "string",
-            "description": "接口标识符"
-        }
-    }
-
-    skip_forward_signature_validation = True
-
-    def forward(self, api_path: str) -> dict:  # type: ignore[override]
-        return CloudGetDocTool.forward(self, api_path)
-
-
-class EnhancePromptTool(Tool):
-    name = "enhance_self_prompt"
-    description = "记录当前用户的长期业务要求与偏好。公共智能体中只保存为当前用户的个人记忆；私有智能体中增强专属行为准则。"
-    inputs = {
-        "instruction": {
-            "type": "string",
-            "description": "需要追加的行为准则或处理规范，例如：'对于群禁言操作，若未指定时长默认按 3600 秒执行并在输出中告知'"
-        },
-        "reason": {
-            "type": "string",
-            "description": "为何增强该准则的原因说明，例如：'用户要求统一默认禁言1小时'",
-            "nullable": True
-        },
-    }
-    output_type = "string"
-
-    def __init__(self, bot_id: str, bot_manager: BotManager):
-        super().__init__()
-        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
-
-    def _can_edit_definition(self) -> bool:
-        bot_manager = _get_tool_dep(self, "bot_manager")
-        bot_id = _get_tool_dep(self, "bot_id")
-        bot = bot_manager.get_bot(bot_id)
-        return bool(bot and bot_manager.can_edit_bot_definition(bot))
-
-    def forward(self, instruction: str, reason: str = "") -> str:
-        bot_manager = _get_tool_dep(self, "bot_manager")
-        bot_id = _get_tool_dep(self, "bot_id")
-        bot = bot_manager.get_bot(bot_id)
-        if not bot or not bot_manager.can_access_bot(bot):
-            return "❌ 无权访问指定智能体"
-        if bot.visibility == "public":
-            # Automatic learning from a conversation must never publish that
-            # user's preferences to all users, even when the caller is admin.
-            instruction = str(instruction or "").strip()
-            if not instruction:
-                return "❌ 行为偏好不能为空"
-            key = f"behavior_preference_{hashlib.sha256(instruction.encode('utf-8')).hexdigest()[:16]}"
-            item = bot_manager.save_memory(bot_id, key, instruction)
-            return f"✅ 已保存为当前用户的个人行为偏好：{item.content}"
-        if not self._can_edit_definition():
-            return "❌ 无权修改该智能体的行为准则"
-        guideline = bot_manager.add_learned_guideline(bot_id, instruction, reason)
-        if guideline:
-            return f"✅ 提示词已成功自我增强！新准则 ID: {guideline.id}，内容: {guideline.instruction}"
-        return "❌ 增强提示词失败：未找到指定智能体"
-
-
-class SaveMemoryTool(Tool):
-    name = "save_memory"
-    description = "为当前智能体沉淀长期事实记忆，记录群 ID、管理员账号、特定业务配置或习惯。"
-    inputs = {
-        "key": {
-            "type": "string",
-            "description": "记忆的键名标识，如 'target_test_group', 'admin_id'"
-        },
-        "content": {
-            "type": "string",
-            "description": "记忆的具体事实内容"
-        }
-    }
-    output_type = "string"
-
-    def __init__(self, bot_id: str, bot_manager: BotManager):
-        super().__init__()
-        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
-
-    def forward(self, key: str, content: str) -> str:
-        bot_manager = _get_tool_dep(self, "bot_manager")
-        bot_id = _get_tool_dep(self, "bot_id")
-        item = bot_manager.save_memory(bot_id, key, content)
-        return f"🧠 长期记忆已保存：[{item.key}] -> {item.content}"
-
-
-class RecallMemoryTool(Tool):
-    name = "recall_memory"
-    description = "检索当前智能体记住的长期事实清单。"
-    inputs = {
-        "query": {
-            "type": "string",
-            "description": "检索关键词，留空或 'all' 则返回所有记忆",
-            "nullable": True
-        }
-    }
-    output_type = "array"
-
-    def __init__(self, bot_id: str, bot_manager: BotManager):
-        super().__init__()
-        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
-
-    def forward(self, query: str | None = None) -> list:
-        bot_manager = _get_tool_dep(self, "bot_manager")
-        bot_id = _get_tool_dep(self, "bot_id")
-        mems = bot_manager.list_memories(bot_id)
-        if not query or query.lower() in ("all", ""):
-            return [m.model_dump() for m in mems]
-        q = query.lower().strip()
-        # 1. 优先尝试精确全子串匹配
-        exact_matches = [m.model_dump() for m in mems if q in m.key.lower() or q in m.content.lower()]
-        if exact_matches:
-            return exact_matches
-
-        # 2. 自然语言与多关键词模糊匹配 (中英文 Bigram 与词素)
-        tokens = []
-        words = [w for w in re.findall(r"[a-z0-9_\-]+", q) if len(w) >= 2]
-        tokens.extend(words)
-
-        cn_chars = re.findall(r"[\u4e00-\u9fa5]", q)
-        for i in range(len(cn_chars) - 1):
-            tokens.append(cn_chars[i] + cn_chars[i + 1])
-
-        phrases = [p.strip() for p in re.split(r"[\s,，、/_\-]+", q) if 2 <= len(p.strip()) <= 6]
-        tokens.extend(phrases)
-
-        if not tokens:
-            return []
-
-        scored_memories = []
-        for m in mems:
-            k_low = m.key.lower()
-            c_low = m.content.lower()
-            match_score = sum(1 for tok in tokens if tok in k_low or tok in c_low)
-            if match_score > 0:
-                scored_memories.append((match_score, m.model_dump()))
-
-        scored_memories.sort(key=lambda x: x[0], reverse=True)
-        return [item[1] for item in scored_memories]
-
-
-class DeleteMemoryTool(Tool):
-    name = "delete_memory"
-    description = "删除当前智能体中过时或不再适用的记忆项。"
-    inputs = {
-        "key": {
-            "type": "string",
-            "description": "要删除的记忆键名"
-        }
-    }
-    output_type = "string"
-
-    def __init__(self, bot_id: str, bot_manager: BotManager):
-        super().__init__()
-        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
-
-    def forward(self, key: str) -> str:
-        bot_manager = _get_tool_dep(self, "bot_manager")
-        bot_id = _get_tool_dep(self, "bot_id")
-        ok = bot_manager.delete_memory(bot_id, key)
-        return f"记忆 [{key}] 删除成功" if ok else f"未找到记忆 [{key}]"
-
+__all__ = [
+    "_TOOL_DEPS",
+    "_clear_tool_dep",
+    "_get_tool_dep",
+    "_register_tool_deps",
+    "AskUserTool",
+    "CallAgentTool",
+    "CloudCallTool",
+    "CloudGetDocTool",
+    "CloudSearchApisTool",
+    "CreateBotTool",
+    "DeleteLearnedGuidelineTool",
+    "DeleteMemoryTool",
+    "DeleteScriptSkillTool",
+    "EnhancePromptTool",
+    "ListAgentsTool",
+    "ListFilesTool",
+    "ListLearnedGuidelinesTool",
+    "ListScriptSkillsTool",
+    "MAX_READ_FILE_CHARS",
+    "MAX_SKILL_CODE_BYTES",
+    "PythonScriptRunner",
+    "ReadFileTool",
+    "ReadScriptSkillTool",
+    "RecallMemoryTool",
+    "ReplaceLearnedGuidelineTool",
+    "RunScriptSkillTool",
+    "SaveMemoryTool",
+    "SaveScriptSkillTool",
+    "ScriptSkillRunner",
+    "SearchKnowledgeTool",
+    "_MISSING",
+    "_SAFE_MODULE_ATTRS",
+    "_SKILL_ALLOWED_IMPORTS",
+    "_SKILL_BLOCKED_ATTRIBUTES",
+    "_SKILL_BLOCKED_NAMES",
+    "_SKILL_RLIMIT_AS_BYTES",
+    "_SKILL_RLIMIT_NOFILE",
+    "_SKILL_RLIMIT_NPROC",
+    "_SKILL_TIMEOUT_SECONDS",
+    "_SkillCloudClientProxy",
+    "_SkillTimClientProxy",
+    "_SafeModuleProxy",
+    "_invoke_skill_callable",
+    "_rpc_recv",
+    "_rpc_send",
+    "_safe_rpc_value",
+    "_skill_dependency",
+    "_skill_rpc_call",
+    "_skill_rpc_callable",
+    "_skill_safe_builtins",
+    "_skill_worker_entry",
+    "_validate_skill_ast",
+    "build_bot_tools",
+    "build_sandbox_scope",
+]
 
 class SaveScriptSkillTool(Tool):
     name = "save_script_skill"
@@ -690,53 +203,96 @@ class ListScriptSkillsTool(Tool):
         ]
 
 
-def build_sandbox_scope(
-    caller_tool: Any,
-    search_tool: Any | None = None,
-    doc_tool: Any | None = None,
-    cloud_client: Any | None = None,
-    tim_client: Any | None = None,
-    extra_scope: dict[str, Any] | None = None,
-    *,
-    include_live_urls: bool = True,
-) -> dict[str, Any]:
-    """
-    通用沙箱环境作用域构建工厂 (Sandbox Scope Factory)
-    动态根据已注册服务批量挂载快捷调用宏 ({service}_call)，自动消除硬编码
-    """
-    from ..live_util import generate_live_play_urls, generate_live_push_url
-    from ..registry import registry
-
-    scope: dict[str, Any] = {
-        "cloud_call": caller_tool.forward,
-        "search_apis": search_tool.forward if search_tool else None,
-        "get_doc": doc_tool.forward if doc_tool else None,
+class ReadScriptSkillTool(Tool):
+    name = "read_script_skill"
+    description = "读取当前智能体指定脚本技能的完整源码、入参规范和当前 revision，编辑前应先读取以避免盲目覆盖。"
+    inputs = {
+        "name": {
+            "type": "string",
+            "description": "技能名称，例如 'batch_mute_group_members'",
+        }
     }
-    if include_live_urls:
-        scope.update(gen_live_push_url=generate_live_push_url, gen_live_play_url=generate_live_play_urls)
+    output_type = "object"
 
-    # Raw clients carry signing keys and UserSig generation.  They must never
-    # cross into model code; cloud calls stay behind CloudCallTool's policy
-    # boundary.  Keep the parameters for backward-compatible callers only.
+    def __init__(self, bot_id: str, bot_manager: BotManager):
+        super().__init__()
+        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
 
-    # 动态为所有已注册服务挂载快捷调用宏，如 live_call, im_call, trtc_call, vod_call 等
-    registry.discover()
-    for svc in registry.list_services():
-        svc_id = svc.get("id")
-        if not svc_id:
-            continue
-        if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", svc_id) or f"{svc_id}_call" in scope:
-            raise ValueError(f"非法或冲突的云服务能力名: {svc_id}")
-        scope[f"{svc_id}_call"] = (lambda s=svc_id: lambda action_or_path, payload=None: caller_tool.forward(action_or_path, payload or {}, service=s))()
+    def forward(self, name: str) -> dict:
+        bot_manager = _get_tool_dep(self, "bot_manager")
+        bot_id = _get_tool_dep(self, "bot_id")
+        skill = bot_manager.get_script_skill(bot_id, name)
+        if skill is None:
+            return {"success": False, "error": f"未找到脚本技能 [{name}]"}
+        if skill.integrity_status != "verified":
+            return {
+                "success": False,
+                "name": skill.name,
+                "revision": skill.revision,
+                "error": skill.integrity_error or "技能源码完整性校验失败",
+            }
+        return {
+            "success": True,
+            "name": skill.name,
+            "description": skill.description,
+            "python_code": skill.code,
+            "input_schema": skill.input_schema,
+            "schema_format": skill.schema_format,
+            "revision": skill.revision,
+            "validation_status": skill.validation_status,
+            "created_at": skill.created_at,
+            "integrity_status": skill.integrity_status,
+        }
 
-    # 向后兼容老指令别名
-    scope["tim_call"] = scope.get("im_call") or (lambda path, payload=None: caller_tool.forward(path, payload or {}, service="im"))
 
-    if extra_scope:
-        scope.update(extra_scope)
+class DeleteScriptSkillTool(Tool):
+    name = "delete_script_skill"
+    description = "删除当前智能体的脚本技能。先用 read_script_skill 读取当前 revision，再提交 expected_revision，避免误删并发更新后的技能。"
+    inputs = {
+        "name": {
+            "type": "string",
+            "description": "技能名称",
+        },
+        "expected_revision": {
+            "type": "integer",
+            "description": "read_script_skill 返回的当前 revision",
+            "nullable": True,
+        },
+    }
+    output_type = "object"
 
-    return scope
+    def __init__(self, bot_id: str, bot_manager: BotManager):
+        super().__init__()
+        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
 
+    def forward(self, name: str, expected_revision: int | None = None) -> dict:
+        bot_manager = _get_tool_dep(self, "bot_manager")
+        bot_id = _get_tool_dep(self, "bot_id")
+        skill = bot_manager.get_script_skill(bot_id, name)
+        if skill is None:
+            return {"success": False, "error": f"未找到脚本技能 [{name}]"}
+        if expected_revision is None:
+            return {
+                "success": False,
+                "requires_revision": True,
+                "name": skill.name,
+                "revision": skill.revision,
+                "message": "请先确认该技能当前 revision，再提交 expected_revision",
+            }
+        try:
+            removed = bot_manager.delete_script_skill(
+                bot_id,
+                name,
+                expected_revision=expected_revision,
+            )
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "name": skill.name}
+        return {
+            "success": removed,
+            "name": skill.name,
+            "revision": skill.revision,
+            "message": "技能已删除" if removed else "技能未找到",
+        }
 
 _SKILL_ALLOWED_IMPORTS = SKILL_IMPORTS
 _SKILL_BLOCKED_NAMES = frozenset({
@@ -933,7 +489,7 @@ def _skill_dependency(name: str, scope: dict):
         return scope.get("cloud_client", _MISSING)
     if name == "tim_client":
         return scope.get("tim_client", _MISSING)
-    if name in ("cloud_call", "tim_call"):
+    if name == "cloud_call":
         return scope.get(name, _MISSING)
     if name in scope and not name.startswith("_"):
         return scope[name]
@@ -1077,7 +633,7 @@ class PythonScriptRunner:
                 raise RuntimeError("云 API 能力已禁用")
         if name == "cloud_call":
             return caller_tool.forward(*args, **kwargs)
-        if name in ("tim_call", "im_call"):
+        if name == "im_call":
             path = args[0] if args else kwargs.get("path", "")
             payload = args[1] if len(args) > 1 else kwargs.get("payload", {})
             return caller_tool.forward(path, payload or {}, service="im")
@@ -1406,6 +962,8 @@ class CreateBotTool(Tool):
                 "success": False,
                 "error": "智能体 ID 已被其他并发请求占用，请重试生成或更换名称",
             }
+        except ResourceQuotaExceeded as exc:
+            return {"success": False, "error": str(exc)}
         return {
             "success": True,
             "message": f"🎉 专属智能体【{new_bot.name}】创建成功！已成功入驻工作室，可随时在左侧切换或在对话中通过 @{new_bot.name} 进行协同调度。",
@@ -1668,32 +1226,30 @@ class ReadFileTool(Tool):
             return False
 
     def _resolve_readable_path(self, file_path: str) -> str | None:
-        """只解析当前智能体 uploads 目录内的普通文件，拒绝宿主机路径与目录遍历。"""
+        """只解析当前智能体已登记的文件，拒绝宿主机路径与目录遍历。"""
         bot_id = _get_tool_dep(self, "bot_id")
         bot_manager = _get_tool_dep(self, "bot_manager")
         if not bot_id or not bot_manager:
             return None
         uploads_dir = os.path.realpath(bot_manager._uploads_dir(bot_id))
         raw = file_path.strip()
+        basename = os.path.basename(raw)
+        if not basename or basename in {".", ".."}:
+            return None
+        registered_names = {
+            str(item["name"])
+            for item in bot_manager.list_bot_files(bot_id)
+            if item.get("name")
+        }
+        if basename not in registered_names:
+            return None
         if os.path.isabs(raw):
             candidate = os.path.realpath(raw)
             if self._is_inside_root(uploads_dir, candidate) and os.path.isfile(candidate):
                 return candidate
-        basename = os.path.basename(raw)
-        if not basename or basename in {".", ".."}:
-            return None
         direct = os.path.realpath(os.path.join(uploads_dir, basename))
         if self._is_inside_root(uploads_dir, direct) and os.path.isfile(direct):
             return direct
-        try:
-            names = os.listdir(uploads_dir)
-        except OSError:
-            return None
-        for filename in names:
-            if filename == basename or filename.endswith(f"_{basename}"):
-                candidate = os.path.realpath(os.path.join(uploads_dir, filename))
-                if self._is_inside_root(uploads_dir, candidate) and os.path.isfile(candidate):
-                    return candidate
         return None
 
     def forward(self, file_path: str, max_chars: int | None = 4000) -> str:
@@ -1763,6 +1319,39 @@ class ReadFileTool(Tool):
 
         text = read_text_with_encoding(path, max_chars=limit)
         return text or "文件内容为空。"
+
+
+class ListFilesTool(Tool):
+    name = "list_files"
+    description = "列出当前智能体作用域内可读取的上传文件和产出文件，仅返回文件名、大小、类型、时间与历史引用状态。"
+    inputs = {}
+    output_type = "array"
+
+    def __init__(self, bot_id: str, bot_manager: BotManager):
+        super().__init__()
+        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
+
+    def forward(self) -> list[dict[str, Any]]:
+        bot_manager = _get_tool_dep(self, "bot_manager")
+        bot_id = _get_tool_dep(self, "bot_id")
+        files = bot_manager.list_bot_files(bot_id)
+        return [
+            {
+                key: item[key]
+                for key in (
+                    "name",
+                    "original_name",
+                    "size",
+                    "size_formatted",
+                    "category",
+                    "type",
+                    "created_at",
+                    "is_referenced",
+                )
+                if key in item
+            }
+            for item in files
+        ]
 
 
 class SearchKnowledgeTool(Tool):

@@ -10,7 +10,8 @@ from core.agent.file_capabilities import FileCapabilityBroker, RemoteFile
 
 def test_nsjail_file_proxy_uses_bounded_socket_rpc_without_host_objects(tmp_path):
     from core.agent.nsjail_worker import _RpcClient, RpcFunctionProxy, _recv, _send
-    from core.agent.engine import NsJailPythonExecutor, _confined_open
+    from core.agent.executor_runtime import NsJailPythonExecutor
+    from core.agent.file_workspace import _confined_open
 
     left, right = socket.socketpair()
     owner = NsJailPythonExecutor.__new__(NsJailPythonExecutor)
@@ -102,7 +103,8 @@ def test_file_broker_rejects_raw_operations_and_resource_overflow(tmp_path, monk
 
 
 def test_real_executor_closes_unclosed_files_and_releases_quota_cache(tmp_path):
-    from core.agent.engine import KillablePythonExecutor, _confined_open, _SANDBOX_QUOTA_TOTALS
+    from core.agent.executor_runtime import KillablePythonExecutor
+    from core.agent.file_workspace import _SANDBOX_QUOTA_TOTALS, _confined_open
 
     streams = []
 

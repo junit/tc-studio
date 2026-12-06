@@ -8,5 +8,5 @@ depending on the application's unsafe historical defaults.
 import os
 
 
-os.environ.setdefault("APP_ENV", "development")
-os.environ.setdefault("AUTH_ENABLED", "false")
+os.environ.setdefault("TC_STUDIO_APP_ENV", "development")
+os.environ.setdefault("TC_STUDIO_AUTH_ENABLED", "false")

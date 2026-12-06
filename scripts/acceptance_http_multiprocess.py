@@ -131,7 +131,6 @@ def _run_probe(work_dir: Path, timeout: float) -> dict[str, Any]:
     data = work_dir / "data"
     database = work_dir / "tc_studio.sqlite3"
     config = work_dir / "config.json"
-    history = storage / "history.json"
     ports = [_free_port(), _free_port()]
     while ports[1] == ports[0]:
         ports[1] = _free_port()
@@ -146,8 +145,6 @@ def _run_probe(work_dir: Path, timeout: float) -> dict[str, Any]:
     )
     environment.update(
         {
-            "APP_ENV": "development",
-            "AUTH_ENABLED": "false",
             "TC_STUDIO_APP_ENV": "development",
             "TC_STUDIO_AUTH_ENABLED": "false",
             "TC_STUDIO_DATABASE_URL": f"sqlite:///{database}",
@@ -155,7 +152,6 @@ def _run_probe(work_dir: Path, timeout: float) -> dict[str, Any]:
             "TC_STUDIO_CONFIG_PATH": str(config),
             "TC_STUDIO_STORAGE_DIR": str(storage),
             "TC_STUDIO_RESULTS_DIR": str(results),
-            "TC_STUDIO_HISTORY_PATH": str(history),
             "TC_STUDIO_DATA_DIR": str(data),
         }
     )

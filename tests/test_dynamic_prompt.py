@@ -118,7 +118,7 @@ def test_base_api_build_payload_standard_types():
 
 
 def test_sandbox_live_call_optional_payload():
-    """验证 Python 沙箱快捷调用 live_call / im_call / tim_call 支持省略 payload 参数，不抛 missing argument"""
+    """验证 Python 沙箱快捷调用 live_call / im_call 支持省略 payload 参数，不抛 missing argument"""
     from core.agent.tools import CloudCallTool
 
     recorded = []

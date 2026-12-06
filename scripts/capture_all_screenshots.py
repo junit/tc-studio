@@ -111,14 +111,14 @@ def main():
                 device_scale_factor=2
             )
             
-            # 全链路网络拦截与脱敏：强制将 /api/config 响应替换为 1400000000 示例数据
-            def handle_config_route(route):
+            # 全链路网络拦截与脱敏：强制将环境列表响应替换为示例数据
+            def handle_environments_route(route):
                 route.fulfill(
                     status=200,
                     content_type="application/json",
                     body=json.dumps(MOCK_CONFIG_DATA)
                 )
-            desktop.route("**/api/config", handle_config_route)
+            desktop.route("**/api/environments", handle_environments_route)
             
             desktop.goto(BASE_URL)
             desktop.wait_for_timeout(2000)
@@ -211,7 +211,7 @@ def main():
                 viewport={"width": 390, "height": 844},
                 device_scale_factor=2
             )
-            mobile.route("**/api/config", handle_config_route)
+            mobile.route("**/api/environments", handle_environments_route)
             mobile.goto(BASE_URL)
             mobile.wait_for_timeout(2000)
             mobile_path = os.path.join(OUT_DIR, "mobile.png")

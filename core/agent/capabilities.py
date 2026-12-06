@@ -329,8 +329,8 @@ class CapabilitySession:
                 self._resources.callback(run.close)
             self._extension_runs = {run.asset_kind: run for run in runs.values()}
             if snapshot.enabled("files", context.kind):
-                from .engine import _confined_open, _save_generated_file
                 from .generated_files import GeneratedFileSession
+                from .file_workspace import _confined_open, _save_generated_file
 
                 context.files = shared_files or GeneratedFileSession(
                     context.manager, context.bot_id, _save_generated_file, _confined_open,
@@ -425,15 +425,12 @@ def _cloud_guard(c):
 
 
 def _cloud_tools(c):
-    from .tools import CloudCallTool, CloudGetDocTool, CloudSearchApisTool, TimCallTool, TimGetDocTool, TimSearchApisTool, _register_tool_deps
+    from .tools import CloudCallTool, CloudGetDocTool, CloudSearchApisTool, _register_tool_deps
     deps = dict(bot_manager=c.manager, cloud_client=c.cloud_client, approval_requester=c.approval_requester)
     guard = _cloud_guard(c)
     cloud_tool = CloudCallTool(tim_client=c.tim_client, **deps)
-    tim_tool = TimCallTool(c.tim_client, **deps)
     _register_tool_deps(cloud_tool, execution_guard=guard)
-    _register_tool_deps(tim_tool, execution_guard=guard)
-    return [cloud_tool, CloudSearchApisTool(), CloudGetDocTool(),
-            tim_tool, TimSearchApisTool(), TimGetDocTool()]
+    return [cloud_tool, CloudSearchApisTool(), CloudGetDocTool()]
 
 
 def _cloud_scope(c):
@@ -457,7 +454,7 @@ def _file_scope(c):
 
 
 def _pdf_scope(c):
-    from .engine import _pdf_report_data
+    from .file_workspace import _pdf_report_data
 
     def create_pdf_report(filename: str, title: str, content: str):
         return c.files.save_file(filename, _pdf_report_data(filename, title, content), publish=True)
@@ -466,7 +463,7 @@ def _pdf_scope(c):
 
 
 def _chart_scope(c):
-    from .engine import render_chart
+    from .chart_rendering import render_chart
     return {"render_chart": render_chart}
 
 
@@ -478,8 +475,16 @@ def _named_tools(*names):
 
 
 def _skill_tools(c):
-    from .tools import ListScriptSkillsTool, RunScriptSkillTool, SaveScriptSkillTool
+    from .tools import (
+        DeleteScriptSkillTool,
+        ListScriptSkillsTool,
+        ReadScriptSkillTool,
+        RunScriptSkillTool,
+        SaveScriptSkillTool,
+    )
     return [SaveScriptSkillTool(c.bot_id, c.manager), ListScriptSkillsTool(c.bot_id, c.manager),
+            ReadScriptSkillTool(c.bot_id, c.manager),
+            DeleteScriptSkillTool(c.bot_id, c.manager),
             RunScriptSkillTool(c.bot_id, c.manager, c.tim_client, cloud_client=c.cloud_client,
                          approval_requester=c.approval_requester, capability_snapshot=c.snapshot)]
 
@@ -491,8 +496,8 @@ def _delegation_tools(c):
 
 
 def _read_tools(c):
-    from .tools import ReadFileTool
-    return [ReadFileTool(c.bot_id, c.manager)]
+    from .tools import ListFilesTool, ReadFileTool
+    return [ReadFileTool(c.bot_id, c.manager), ListFilesTool(c.bot_id, c.manager)]
 
 
 def _knowledge_tools(c):
@@ -529,18 +534,24 @@ def _builtin_catalog():
     catalog = CapabilityCatalog()
     all_contexts = ("agent", "delegate", "script_skill", "skill_package_script")
     definitions = [
-        CapabilityDefinition("cloud", "云 API", "统一云接口、文档检索和兼容调用别名；破坏性操作仍需审批。",
-                             ("cloud_call", "cloud_search_apis", "cloud_get_doc", "tim_call", "tim_search_apis", "tim_get_doc"),
-                             ("cloud_call", "tim_call", "search_apis", "get_doc"), all_contexts,
+        CapabilityDefinition("cloud", "云 API", "统一云接口和文档检索；破坏性操作仍需审批。",
+                             ("cloud_call", "cloud_search_apis", "cloud_get_doc"),
+                             ("cloud_call", "search_apis", "get_doc"), all_contexts,
                              tools=_cloud_tools, scope=_cloud_scope),
         CapabilityDefinition("live_urls", "直播地址", "生成直播推拉流地址。", exports=("gen_live_push_url", "gen_live_play_url"),
                              contexts=all_contexts, scope=_live_scope),
-        CapabilityDefinition("prompt", "提示词改进", "保存当前用户的智能体使用准则。", ("enhance_self_prompt",),
-                             tools=_named_tools("EnhancePromptTool")),
+        CapabilityDefinition("prompt", "提示词改进", "查看、替换、删除和保存当前用户的智能体使用准则。",
+                             ("enhance_self_prompt", "list_learned_guidelines", "replace_learned_guideline", "delete_learned_guideline"),
+                             tools=_named_tools(
+                                 "EnhancePromptTool",
+                                 "ListLearnedGuidelinesTool",
+                                 "ReplaceLearnedGuidelineTool",
+                                 "DeleteLearnedGuidelineTool",
+                             )),
         CapabilityDefinition("memory", "长期记忆", "读取、保存和删除当前用户的记忆。", ("save_memory", "recall_memory", "delete_memory"),
                              tools=_named_tools("SaveMemoryTool", "RecallMemoryTool", "DeleteMemoryTool")),
         CapabilityDefinition("script_skills", "脚本技能", "保存、列出和隔离运行当前用户的 Python 脚本；脚本内不能递归执行脚本技能。",
-                             ("save_script_skill", "list_script_skills", "run_script_skill"), tools=_skill_tools),
+                             ("save_script_skill", "list_script_skills", "read_script_skill", "delete_script_skill", "run_script_skill"), tools=_skill_tools),
         CapabilityDefinition("skill_packages", "技能包", "读取和使用已安装的 SKILL.md 多文件包；包内容不自动授予权限。",
                              ("list_skill_packages", "use_skill_package"), contexts=("agent", "delegate"), tools=_skill_package_tools),
         CapabilityDefinition("skill_package_scripts", "技能包脚本", "在已批准的技能包运行时中执行包内脚本；受技能包能力和平台策略约束。",
@@ -549,7 +560,7 @@ def _builtin_catalog():
                              ("list_mcp_connections", "use_mcp_connection"), contexts=("agent", "delegate"), tools=_mcp_tools),
         CapabilityDefinition("delegation", "智能体协同", "在同一用户范围内委派任务；子任务继承能力策略。",
                              ("list_agents", "call_agent"), tools=_delegation_tools),
-        CapabilityDefinition("files", "文件读写与发布", "受限工作区、常用文件编码和用户级产物发布。", ("read_file",),
+        CapabilityDefinition("files", "文件读写与发布", "受限工作区、常用文件编码和用户级产物发布。", ("read_file", "list_files"),
                              ("open", "save_file", "publish_file", "OUTPUT_DIR", "WORKSPACE_DIR"), all_contexts,
                              tools=_read_tools, scope=_file_scope),
         CapabilityDefinition("pdf", "PDF 报告", "使用受控字体和排版服务生成可下载的中文 PDF。",

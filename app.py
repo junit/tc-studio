@@ -95,7 +95,7 @@ async def lifespan(_app: FastAPI):
     await run_in_threadpool(check_model_runtime)
     await run_in_threadpool(check_pdf_runtime)
     from core.agent.bot_manager import bot_manager
-    # The manager opens storage lazily; open it here so a failed migration stops startup.
+    # Open the SQLite store during startup so storage failures stop startup.
     await run_in_threadpool(lambda: bot_manager.metadata_store)
     docker_enabled = (os.getenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() == "true"
                       or os.getenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "").lower() == "true")
@@ -388,62 +388,7 @@ def api_delete_environment(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-class ConfigUpdate(BaseModel):
-    sdkappid: int
-    secret_key: str
-    admin_user: str = "administrator"
-    domain: str = "console.tim.qq.com"
-    delay_sec: float = 0.05
-
-    @field_validator("delay_sec", mode="before")
-    @classmethod
-    def validate_delay(cls, value):
-        return validate_delay_sec(value)
-
-
-@app.get("/api/config")
-def get_config(_user=Depends(require_admin)):
-    cfg = load_config()
-    env_payload = get_environments_payload(mask=True)
-    active_env = env_payload.get("active_env") or {}
-    # Return only the masked active environment and masked environment list.
-    # Never serialize the raw cfg because it contains nested cloud/live secrets.
-    safe_data = {
-        **active_env,
-        "active_env_id": env_payload.get("active_env_id"),
-        "environments": env_payload.get("environments", []),
-        "has_secret": bool(cfg.get("secret_key")),
-    }
-    return {"status": "success", "data": safe_data}
-
-
-@app.post("/api/config")
-def update_config(
-    body: ConfigUpdate,
-    user: CurrentUser = Depends(require_admin),
-):
-    cfg = load_config()
-    active_env_id = cfg.get("active_env_id", "env_default")
-    env_data = {
-        "id": active_env_id,
-        "sdkappid": body.sdkappid,
-        "secret_key": body.secret_key,
-        "admin_user": body.admin_user,
-        "domain": body.domain,
-        "delay_sec": body.delay_sec,
-    }
-    saved_payload = save_environment(env_data)
-    _write_audit(
-        user,
-        action="credential.config_update",
-        resource_type="environment",
-        resource_id=active_env_id,
-        metadata={"sdkappid": body.sdkappid},
-    )
-    return {"status": "success", "data": saved_payload["active_env"]}
-
-
-@app.post("/api/config/test")
+@app.post("/api/environments/test")
 def test_connectivity(req: TestConnRequest | None = None, _user=Depends(require_admin)):
     cfg = load_config()
     env_id = req.env_id if req else None
@@ -1773,8 +1718,7 @@ if __name__ == "__main__":
     # ``AuthSettings`` is initialized when this module is imported, before
     # uvicorn starts the server.  A direct local ``python3 app.py`` launch
     # therefore needs an explicit development opt-in before reloading the
-    # settings.  ``set_default_env`` also respects legacy APP_ENV,
-    # AUTH_ENABLED, TIM_APP_ENV and TIM_AUTH_ENABLED values during migration.
+    # settings.
     set_default_env("APP_ENV", "development")
     set_default_env("AUTH_ENABLED", "false")
     reload_auth_settings()

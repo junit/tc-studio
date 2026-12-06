@@ -119,9 +119,8 @@ def test_sandbox_scope_dynamic_shortcuts_injection():
         assert macro_name in scope, f"未发现动态挂载宏: {macro_name}"
         assert callable(scope[macro_name])
 
-    # 验证向后兼容别名
-    assert "tim_call" in scope
-    assert callable(scope["tim_call"])
+    assert "im_call" in scope
+    assert callable(scope["im_call"])
 
 
 def test_registry_dynamic_alias_binding_for_all_services():

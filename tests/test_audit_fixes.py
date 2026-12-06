@@ -55,7 +55,7 @@ def test_agent_sandbox_scope_survives_executor_send_tools(tmp_path):
 
     from smolagents.local_python_executor import LocalPythonExecutor
 
-    from core.agent.engine import _install_sandbox_scope
+    from core.agent.executor_runtime import _install_sandbox_scope
 
     def render_chart(*_args):
         return "chart"
@@ -92,7 +92,7 @@ def test_agent_sandbox_scope_hides_credential_bearing_clients():
 
     from smolagents.local_python_executor import LocalPythonExecutor
 
-    from core.agent.engine import _install_sandbox_scope
+    from core.agent.executor_runtime import _install_sandbox_scope
 
     client = TimClient(config={"sdkappid": 1, "secret_key": "secret", "admin_user": "admin"})
     executor = LocalPythonExecutor(additional_authorized_imports=[])
@@ -625,7 +625,7 @@ def test_local_model_ports_can_be_explicitly_configured(monkeypatch):
     with pytest.raises(HTTPException) as exc_info:
         _validate_model_base_url("http://localhost:1234")
     assert exc_info.value.status_code == 422
-    monkeypatch.setenv("LOCAL_MODEL_ALLOWED_PORTS", "11434,1234")
+    monkeypatch.setenv("TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", "11434,1234")
     assert _validate_model_base_url("http://localhost:1234") == "http://localhost:1234"
 
 
@@ -653,7 +653,7 @@ def test_high_risk_rejection_exposes_required_path(tmp_path):
 
 
 def test_killable_executor_extends_deadline_for_tool_execution():
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
     executor = KillablePythonExecutor(["time"], timeout_seconds=0.2)
     def slow_tool():
         time.sleep(0.35)
@@ -667,19 +667,19 @@ def test_killable_executor_extends_deadline_for_tool_execution():
 
 
 def test_code_executor_supports_unconfined_env_override(monkeypatch):
-    import core.agent.engine as engine_module
-    monkeypatch.setenv("APP_ENV", "production")
-    monkeypatch.setenv("TIM_CODE_EXECUTOR_MODE", "spawn")
-    monkeypatch.setattr(engine_module.sys, "platform", "linux")
-    monkeypatch.setattr(engine_module.os, "name", "posix")
+    import core.agent.executor_runtime as executor_module
+    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "spawn")
+    monkeypatch.setattr(executor_module.sys, "platform", "linux")
+    monkeypatch.setattr(executor_module.os, "name", "posix")
 
-    monkeypatch.delenv("ALLOW_UNCONFINED_CODE_EXECUTOR", raising=False)
-    with pytest.raises(RuntimeError, match="ALLOW_UNCONFINED_CODE_EXECUTOR"):
-        engine_module._create_code_executor([])
+    monkeypatch.delenv("TC_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR", raising=False)
+    with pytest.raises(RuntimeError, match="TC_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR"):
+        executor_module._create_code_executor([])
 
-    monkeypatch.setenv("ALLOW_UNCONFINED_CODE_EXECUTOR", "true")
-    executor = engine_module._create_code_executor([])
-    assert isinstance(executor, engine_module.KillablePythonExecutor)
+    monkeypatch.setenv("TC_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR", "true")
+    executor = executor_module._create_code_executor([])
+    assert isinstance(executor, executor_module.KillablePythonExecutor)
 
 
 @pytest.mark.asyncio
@@ -712,10 +712,8 @@ async def test_export_bot_chat_isolates_user_history(tmp_path, monkeypatch):
 def test_save_history_item_triggers_orphan_cleanup(tmp_path, monkeypatch):
     import core.task_runner as task_runner_module
     results_dir = tmp_path / "batch_results"
-    history_path = tmp_path / "history.json"
     results_dir.mkdir()
     monkeypatch.setattr(task_runner_module, "RESULTS_DIR", str(results_dir))
-    monkeypatch.setattr(task_runner_module, "HISTORY_PATH", str(history_path))
     monkeypatch.setattr(task_runner_module, "STORAGE_DIR", str(tmp_path / "storage"))
 
     orphan = results_dir / "task_stale_orphan.jsonl"

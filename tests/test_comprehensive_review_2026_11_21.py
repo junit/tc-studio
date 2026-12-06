@@ -26,7 +26,7 @@ from core.extensions.package_accounting import PackageAccounting
 from core.extensions.runtime_versions import RuntimeVersions
 from core.extensions.service import ExtensionService
 from core.extensions.store import encode
-from core.persistence import SqliteBotMetadataStore, SqliteMetadataMigrationStore, SqliteSyncJobStore, SqliteTaskStore
+from core.persistence import SqliteBotMetadataStore, SqliteSyncJobStore, SqliteTaskStore
 from core.runtime_context import AuthScope, runtime_auth_scope, runtime_is_operator, runtime_user_id
 from core.tc3_client import TencentCloudApi3Client
 from core.tim_client import clean_tim_domain, validate_tim_path
@@ -386,37 +386,6 @@ def test_observation_watch_reservation_fits_two_copies_of_12k_uris():
     assert len(encode(result, limit=WATCH_RESERVATION)) <= WATCH_RESERVATION
 
 
-def test_migration_session_id_and_local_owner_match_runtime(tmp_path):
-    from scripts.migrate_json_metadata_to_sqlite import migrate
-
-    data_root = tmp_path / "data"
-    bot_dir = data_root / "bots" / "local-bot"
-    bot_dir.mkdir(parents=True)
-    (bot_dir / "bot.json").write_text(
-        json.dumps({
-            "id": "local-bot",
-            "name": "Local Bot",
-            "owner_id": "local",
-            "visibility": "private",
-            "learned_guidelines": [{"id": "g1", "instruction": "Always verify", "reason": "test"}],
-        }),
-        encoding="utf-8",
-    )
-    (bot_dir / "history.json").write_text(
-        json.dumps([{"id": "m1", "role": "user", "content": "hello migrated"}]),
-        encoding="utf-8",
-    )
-    db_path = tmp_path / "studio.sqlite3"
-    migrate(data_root=data_root, store=SqliteMetadataMigrationStore(str(db_path)), apply=True, partition_map={})
-
-    runtime_store = SqliteBotMetadataStore(str(db_path))
-    bot = runtime_store.get_bot("local-bot")
-    assert bot is not None
-    assert [g["id"] for g in bot.get("learned_guidelines", [])] == ["g1"]
-    conv = runtime_store.read_conversation(bot_id="local-bot", limit=20, issuer="", tenant_id="", owner_subject="")
-    assert [m["content"] for m in conv["history"]] == ["hello migrated"]
-
-
 def test_sync_job_stale_pending_does_not_permanently_wedge(tmp_path):
     store = SqliteSyncJobStore(str(tmp_path / "studio.sqlite3"))
     first = store.reserve(
@@ -456,11 +425,9 @@ def test_batch_in_process_idempotent_replay_and_scoped_history(tmp_path):
 
     old_db = tr.IDEMPOTENCY_DB_PATH
     old_results = tr.RESULTS_DIR
-    old_history = tr.HISTORY_PATH
     db_file = str(tmp_path / "batch.sqlite3")
     tr.IDEMPOTENCY_DB_PATH = db_file
     tr.RESULTS_DIR = str(tmp_path / "results")
-    tr.HISTORY_PATH = str(tmp_path / "history.json")
     try:
         runner = tr.TaskRunner()
         task1 = runner.create_task(
@@ -493,7 +460,6 @@ def test_batch_in_process_idempotent_replay_and_scoped_history(tmp_path):
     finally:
         tr.IDEMPOTENCY_DB_PATH = old_db
         tr.RESULTS_DIR = old_results
-        tr.HISTORY_PATH = old_history
 
 
 def test_build_require_runtime_survives_candidate_discard_when_another_asset_uses_artifact(tmp_path):
@@ -537,7 +503,8 @@ def test_build_require_runtime_survives_candidate_discard_when_another_asset_use
 def test_code_parsing_error_prompt_and_friendly_observation(tmp_path):
     from types import SimpleNamespace
     from smolagents.utils import AgentParsingError
-    from core.agent.engine import AgentEngine, format_execution_observation
+    from core.agent.engine import AgentEngine
+    from core.agent.response_formatting import format_execution_observation
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     engine = AgentEngine(manager)
@@ -565,7 +532,7 @@ def test_code_parsing_error_prompt_and_friendly_observation(tmp_path):
 
 def test_sandbox_preloads_authorized_safe_modules_without_widening_or_leaking_state():
     from core.agent.constants import AUTHORIZED_IMPORTS
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
 
     # Authorized evaluator preloads json and still blocks os and allows variable rebinding.
     ev = create_local_evaluator(AUTHORIZED_IMPORTS)

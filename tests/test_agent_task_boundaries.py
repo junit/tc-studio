@@ -20,7 +20,7 @@ def runtime(tmp_path, monkeypatch):
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
-    monkeypatch.delenv("TIM_CODE_EXECUTOR_MODE", raising=False)
+    monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
     monkeypatch.setattr(module, "UniversalCloudClient", MagicMock())
     engine = module.AgentEngine(manager)
     service = ExtensionService(ExtensionStore(str(tmp_path / "extensions.db")), BundleStore(tmp_path / "blobs"), None)
@@ -255,7 +255,7 @@ final_answer(first["status"] + "/" + second["status"])
 @pytest.mark.parametrize("stop", [True, False], ids=["cancelled", "normal"])
 def test_stop_blocks_cloud_calls_at_execution_boundaries(runtime, monkeypatch, boundary, stop):
     import threading
-    import core.agent.engine as module
+    import core.agent.executor_runtime as module
     from core.agent.run_manager import AgentRunManager
 
     engine, manager, model = runtime
@@ -313,7 +313,7 @@ final_answer("查询完成")
 def test_stop_during_worker_restart_cannot_publish_a_live_worker(runtime, monkeypatch):
     import multiprocessing.process
     import threading
-    import core.agent.engine as module
+    import core.agent.executor_runtime as module
     from core.agent.run_manager import AgentRunManager
 
     engine, manager, model = runtime
@@ -384,7 +384,7 @@ def test_stop_during_worker_restart_cannot_publish_a_live_worker(runtime, monkey
 
 def test_stop_interrupts_running_python_before_its_next_cloud_call(runtime, monkeypatch):
     import threading
-    import core.agent.engine as module
+    import core.agent.executor_runtime as module
     from core.agent.run_manager import AgentRunManager
 
     engine, manager, model = runtime

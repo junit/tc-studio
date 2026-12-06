@@ -12,21 +12,16 @@
   跨多轮 Python 交互式解释器变量常驻与主动自省反思，数据与计算结果免重复拉取
 """
 
-import json
 import logging
-import os
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
 
 from core.persistence import SqliteBotMetadataStore
 from core.namespace import (
     CANONICAL_DATABASE_FILENAME,
-    LEGACY_DATABASE_FILENAME,
-    select_canonical_or_legacy_path,
 )
 
 from .constants import (
@@ -169,9 +164,6 @@ class HierarchicalMemoryManager:
     # -------------------------------------------------------------
     # Layer 2: Running Session Summary (会话演化滚动摘要 / 递进压缩)
     # -------------------------------------------------------------
-    def _summary_file_path(self, bot_dir: str) -> str:
-        return os.path.join(bot_dir, "session_summary.json")
-
     @staticmethod
     def _metadata_store(
         bot_dir: str,
@@ -183,13 +175,7 @@ class HierarchicalMemoryManager:
         # the isolated database next to the runtime directory so tests and
         # offline tools never touch the application's production database.
         parent = Path(bot_dir).parent
-        return SqliteBotMetadataStore(
-            select_canonical_or_legacy_path(
-                parent / CANONICAL_DATABASE_FILENAME,
-                parent / LEGACY_DATABASE_FILENAME,
-                label="会话 SQLite 主库",
-            )
-        )
+        return SqliteBotMetadataStore(str(parent / CANONICAL_DATABASE_FILENAME))
 
     @staticmethod
     def _metadata_scope(
@@ -207,7 +193,7 @@ class HierarchicalMemoryManager:
         bot_id: str | None = None,
         manager: Any | None = None,
     ) -> dict[str, Any] | None:
-        """读取 SQLite 摘要；仅在缺少数据库行时兼容旧 JSON。"""
+        """读取 SQLite 摘要。"""
         if bot_id:
             store = self._metadata_store(bot_dir, manager)
             summary = store.get_summary(
@@ -216,14 +202,6 @@ class HierarchicalMemoryManager:
             )
             if summary is not None:
                 return summary
-
-        path = self._summary_file_path(bot_dir)
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.warning("Failed to load session summary from %s: %s", path, str(e))
         return None
 
     def clear_session_memory(self, bot_id: str, bot_dir: str, manager: Any | None = None):
@@ -233,12 +211,6 @@ class HierarchicalMemoryManager:
             bot_id,
             **self._metadata_scope(bot_id, manager),
         )
-        path = self._summary_file_path(bot_dir)
-        if os.path.exists(path):
-            try:
-                os.remove(path)
-            except Exception:
-                pass
 
     def build_or_update_session_summary(
         self,
@@ -325,7 +297,7 @@ class HierarchicalMemoryManager:
 
         full_summary_text = "\n".join(summary_parts)
 
-        # SQLite 持久化；旧 session_summary.json 只允许作为一次性回退源。
+        # SQLite 持久化。
         try:
             save_payload = {
                 "last_compacted_msg_id": older_history[-1].get("id"),
@@ -360,8 +332,6 @@ class HierarchicalMemoryManager:
                     summary=save_payload,
                     **self._metadata_scope(bot_id, manager),
                 )
-            with suppress(OSError):
-                os.remove(self._summary_file_path(bot_dir))
         except Exception as e:
             logger.warning("Failed to save session summary: %s", str(e))
 
@@ -496,42 +466,28 @@ class HierarchicalMemoryManager:
                 + "\n".join(ent_lines) + "\n"
             )
 
-        # 3.2 长期事实记忆 (Memories)
-        if enabled("memory") and "## 🧠 智能体长期事实记忆" not in system_prompt:
-            memories = manager.list_memories(bot.id)
-            if memories:
-                max_injected = 20
-                displayed_mem = memories[:max_injected]
-                mem_text = "\n".join([f"- `{m.key}`: {m.content}" for m in displayed_mem])
-                extra_hint = f"\n*(已常驻注入最近 {max_injected} 条核心事实，其余更早记忆可自主调用 `recall_memory(keyword)` 进行定向召回)*" if len(memories) > max_injected else ""
-                prompt_sections.append(
-                    f"## 🧠 智能体长期事实记忆 (Layer 3: Long-Term Memories)\n"
-                    f"已记住的关键业务事实与用户偏好：\n{mem_text}{extra_hint}\n"
-                )
+        from .context_assembly import (
+            MEMORY_SECTION_TITLE,
+            SCRIPT_SKILL_SECTION_TITLE,
+            build_persistent_context,
+        )
 
-        # 3.3 自增强行为准则 (Guidelines)
-        if enabled("prompt") and "## 🛡️ 智能体自我强化的行为准则" not in system_prompt and bot.learned_guidelines:
-            guidelines_text = "\n".join([
-                f"- **[准则 {idx+1}]**: {g.instruction}" + (f" （背景: {g.reason}）" if g.reason else "")
-                for idx, g in enumerate(bot.learned_guidelines)
-            ])
-            prompt_sections.append(
-                f"## 🛡️ 智能体自我强化的行为准则 (Layer 3: Self-Enhanced Guidelines)\n"
-                f"这些是你与用户在过去的业务实践中沉淀的专属规则，你必须严格优先遵守：\n{guidelines_text}\n"
-            )
+        memory_enabled = enabled("memory") and MEMORY_SECTION_TITLE not in system_prompt
+        skills_enabled = enabled("script_skills") and SCRIPT_SKILL_SECTION_TITLE not in system_prompt
+        memories = manager.list_memories(bot.id) if memory_enabled else []
+        skills = manager.list_script_skills(bot.id) if skills_enabled else []
 
-        # 3.4 脚本技能库 (Skills)
-        if enabled("script_skills") and "## ⚡ 智能体已沉淀的脚本技能库" not in system_prompt:
-            skills = manager.list_script_skills(bot.id)
-            if skills:
-                skills_text = "\n".join([
-                    f"- `{s.name}`: {s.description} (入参: {json.dumps(s.input_schema, ensure_ascii=False)})"
-                    for s in skills
-                ])
-                prompt_sections.append(
-                    f"## ⚡ 智能体已沉淀的脚本技能库 (Layer 3: Available Script Skills)\n"
-                    f"你可以直接通过 `run_script_skill(name, kwargs)` 运行这些技能，也可以在解决新场景后使用 `save_script_skill` 沉淀新技能：\n{skills_text}\n"
-                )
+        persistent_context = build_persistent_context(
+            memories=memories,
+            guidelines=bot.learned_guidelines,
+            skills=skills,
+            system_prompt=system_prompt,
+            memory_enabled=memory_enabled,
+            prompt_enabled=enabled("prompt"),
+            skills_enabled=skills_enabled,
+        )
+        if persistent_context:
+            prompt_sections.append(persistent_context)
 
         # 3.5 企业知识库 RAG 实时召回。公共智能体对话不允许把企业私有
         # 文档自动注入给不可信用户；私有智能体继续沿用原有召回链路。
@@ -618,9 +574,9 @@ class HierarchicalMemoryManager:
                 f"【用户随消息上传了以下文件附件】:\n"
                 f"{chr(10).join(att_lines)}\n\n"
                 f"【附件处理操作提示】:\n"
-                f"1. 你可以使用 `read_file(file_path)` 工具读取附件名对应的已上传文件；\n"
+                f"1. 你可以先使用 `list_files()` 查看当前作用域文件，再调用 `read_file(file_path)` 工具读取附件名对应的已上传文件；\n"
                 f"2. 文件解析与访问由服务端限制在当前智能体的上传目录内，禁止使用绝对路径或自行打开宿主机文件；\n"
-                f"3. 若涉及腾讯云 IM 业务（如导入账号名单、批量群禁言、白名单对账等），可结合 `tim_call` 进行自动化批量执行并汇报结果。"
+                f"3. 若涉及腾讯云 IM 业务（如导入账号名单、批量群禁言、白名单对账等），可结合 `im_call` 进行自动化批量执行并汇报结果。"
             )
         else:
             prompt_sections.append(f"【用户当前需求】: {user_message}")

@@ -27,9 +27,7 @@ from .file_parser import (
 )
 from core.namespace import (
     CANONICAL_DATABASE_FILENAME,
-    LEGACY_DATABASE_FILENAME,
     get_env,
-    select_canonical_or_legacy_path,
 )
 from core.persistence import (
     SqliteBotMetadataStore,
@@ -82,16 +80,9 @@ class RagManager:
             )
         self.data_root = data_root
         database_target = (
-            select_canonical_or_legacy_path(
-                os.path.join(
-                    os.path.dirname(os.path.abspath(self.data_root)),
-                    CANONICAL_DATABASE_FILENAME,
-                ),
-                os.path.join(
-                    os.path.dirname(os.path.abspath(self.data_root)),
-                    LEGACY_DATABASE_FILENAME,
-                ),
-                label="RAG SQLite 主库",
+            os.path.join(
+                os.path.dirname(os.path.abspath(self.data_root)),
+                CANONICAL_DATABASE_FILENAME,
             )
             if explicit_data_root
             else resolve_database_path()
@@ -112,8 +103,8 @@ class RagManager:
         if bot:
             return bot_manager._metadata_scope(bot_id, bot=bot)
 
-        # Standalone migration/tests may use a RagManager without a registered
-        # BotManager definition.  Preserve that mode while still carrying the
+        # Standalone callers may use a RagManager without a registered
+        # BotManager definition. Preserve that mode while still carrying the
         # authenticated issuer/tenant through the SQLite row.
         active_scope = runtime_auth_scope.get()
         effective_user_id = str(runtime_user_id.get() or "")
@@ -132,8 +123,8 @@ class RagManager:
 
             bot = bot_manager.get_bot(bot_id)
             if bot is None:
-                # A standalone RagManager can still be used for one-time
-                # legacy migration before a BotManager definition exists.
+                # A standalone RagManager can still be used before a
+                # BotManager definition exists.
                 return True
             active_scope = runtime_auth_scope.get()
             return bot_manager.bot_scope_matches(
@@ -143,50 +134,6 @@ class RagManager:
             )
         except Exception:
             return False
-
-    def _import_legacy_metadata_if_needed(self, bot_id: str) -> None:
-        """Import old docs/chunks only when SQLite has no document rows."""
-        if not self._bot_scope_matches_runtime(bot_id):
-            return
-        scope = self._metadata_scope(bot_id)
-        if self.metadata_store.list_rag_documents(bot_id, **scope):
-            return
-        docs = self._read_json(self._get_docs_path(bot_id), [])
-        chunks = self._read_json(self._get_chunks_path(bot_id), [])
-        if not isinstance(docs, list) or not docs:
-            return
-        chunks_by_doc: dict[str, list[dict[str, Any]]] = {}
-        if isinstance(chunks, list):
-            for chunk in chunks:
-                if isinstance(chunk, dict) and chunk.get("doc_id"):
-                    chunks_by_doc.setdefault(str(chunk["doc_id"]), []).append(chunk)
-        imported = False
-        for document in docs:
-            if not isinstance(document, dict) or not document.get("id"):
-                continue
-            document_id = str(document["id"])
-            stored_name = document.get("stored_name")
-            blob_uri = (
-                self._document_blob_uri(bot_id, str(stored_name))
-                if stored_name
-                else None
-            )
-            self.metadata_store.replace_rag_document(
-                bot_id=bot_id,
-                document=document,
-                chunks=chunks_by_doc.get(document_id, []),
-                blob_uri=blob_uri,
-                **scope,
-            )
-            imported = True
-        if imported:
-            # These files are now compatibility sources only.  Removing them
-            # after a successful lazy import prevents a later delete from
-            # resurrecting a document that has already been removed in SQL.
-            with suppress(OSError):
-                os.remove(self._get_docs_path(bot_id))
-            with suppress(OSError):
-                os.remove(self._get_chunks_path(bot_id))
 
     def _get_kb_dir(self, bot_id: str) -> str:
         bot_root = os.path.join(self.data_root, bot_id)
@@ -211,12 +158,6 @@ class RagManager:
         if path is None:
             raise ValueError("知识库文件路径无效")
         return "local://" + os.path.relpath(path, os.path.dirname(os.path.abspath(self.data_root))).replace(os.sep, "/")
-
-    def _get_docs_path(self, bot_id: str) -> str:
-        return os.path.join(self._get_kb_dir(bot_id), "docs.json")
-
-    def _get_chunks_path(self, bot_id: str) -> str:
-        return os.path.join(self._get_kb_dir(bot_id), "chunks.json")
 
     def _safe_document_file_path(
         self,
@@ -287,40 +228,12 @@ class RagManager:
                     with suppress(OSError):
                         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
-    def _read_json(self, file_path: str, default: Any) -> Any:
-        with self._lock:
-            if not os.path.exists(file_path):
-                return default
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                return default
-
-    def _write_json(self, file_path: str, data: Any):
-        with self._lock:
-            temp_path = f"{file_path}.{os.getpid()}.{threading.get_ident()}.{int(time.time() * 1000)}.tmp"
-            try:
-                fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-                os.chmod(temp_path, 0o600)
-                os.replace(temp_path, file_path)
-            except Exception:
-                if os.path.exists(temp_path):
-                    try:
-                        os.remove(temp_path)
-                    except Exception:
-                        pass
-                raise
-
     def list_documents(self, bot_id: str) -> List[Dict[str, Any]]:
         """列出指定智能体挂载的所有企业知识库与手册文档"""
         with self._storage_lock(bot_id):
             if not self._bot_scope_matches_runtime(bot_id):
                 return []
             scope = self._metadata_scope(bot_id)
-            self._import_legacy_metadata_if_needed(bot_id)
             return self.metadata_store.list_rag_documents(bot_id, **scope)
 
     def get_document(self, bot_id: str, doc_id: str) -> Optional[Dict[str, Any]]:
@@ -523,7 +436,6 @@ class RagManager:
         with self._storage_lock(bot_id):
             if not self._bot_scope_matches_runtime(bot_id):
                 raise PermissionError("当前认证范围无权访问该智能体的知识库")
-            self._import_legacy_metadata_if_needed(bot_id)
             self._get_kb_dir(bot_id)
             stored_path = self._safe_document_file_path(bot_id, stored_name)
             if stored_path is None:
@@ -569,7 +481,6 @@ class RagManager:
             if not self._bot_scope_matches_runtime(bot_id):
                 return False
             scope = self._metadata_scope(bot_id)
-            self._import_legacy_metadata_if_needed(bot_id)
             return self.metadata_store.toggle_rag_document(
                 bot_id,
                 doc_id,
@@ -583,7 +494,6 @@ class RagManager:
             if not self._bot_scope_matches_runtime(bot_id):
                 return False
             scope = self._metadata_scope(bot_id)
-            self._import_legacy_metadata_if_needed(bot_id)
             target = self.metadata_store.delete_rag_document(
                 bot_id,
                 doc_id,

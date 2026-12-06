@@ -36,7 +36,6 @@ def _child_environment(
     database: Path,
     storage: Path,
     results: Path,
-    history: Path,
 ) -> dict[str, str]:
     environment = dict(os.environ)
     current_python_path = environment.get("PYTHONPATH", "")
@@ -52,7 +51,6 @@ def _child_environment(
     environment["TC_STUDIO_DATA_DIR"] = str(database.parent / "data")
     environment["TC_STUDIO_STORAGE_DIR"] = str(storage)
     environment["TC_STUDIO_RESULTS_DIR"] = str(results)
-    environment["TC_STUDIO_HISTORY_PATH"] = str(history)
     return environment
 
 
@@ -611,7 +609,6 @@ def _run_file_fault_probe(
     database: Path,
     storage: Path,
     results: Path,
-    history: Path,
     environment: dict[str, str],
     timeout: float,
     http_export: bool,
@@ -740,7 +737,6 @@ def _run_file_fault_probe(
         database=readonly_database,
         storage=storage,
         results=results,
-        history=history,
     )
     readonly_write = _run_child(
         operation="persistence-write-check",
@@ -793,12 +789,10 @@ def _run_probe(
     database = work_dir / "tc_studio.sqlite3"
     storage = work_dir / "storage"
     results = work_dir / "batch_results"
-    history = storage / "history.json"
     environment = _child_environment(
         database=database,
         storage=storage,
         results=results,
-        history=history,
     )
     os.environ.update(
         {
@@ -806,7 +800,6 @@ def _run_probe(
             "TC_STUDIO_SQLITE_PATH": str(database),
             "TC_STUDIO_STORAGE_DIR": str(storage),
             "TC_STUDIO_RESULTS_DIR": str(results),
-            "TC_STUDIO_HISTORY_PATH": str(history),
         }
     )
 
@@ -958,7 +951,6 @@ def _run_probe(
             database=database,
             storage=storage,
             results=results,
-            history=history,
             environment=environment,
             timeout=timeout,
             http_export=http_export,

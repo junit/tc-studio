@@ -9,6 +9,7 @@ import pytest
 from core.agent import engine
 from core.agent.constants import PROVIDER_DEFAULTS
 from core.agent.models import LLMConfig
+from core.agent import model_streaming
 from core.extensions import sampling
 
 
@@ -100,7 +101,7 @@ def model_calls(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", resolve)
     monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", forbid_send)
     monkeypatch.setattr(sampling, "AsyncOpenAI", SamplingClient)
-    monkeypatch.setattr(engine, "RobustStreamingOpenAIServerModel", agent_model)
+    monkeypatch.setattr(model_streaming, "RobustStreamingOpenAIServerModel", agent_model)
     return calls
 
 

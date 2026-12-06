@@ -491,7 +491,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                         <div className="flex items-start gap-2">
                           <span className="text-emerald-500 font-bold shrink-0">1.</span>
                           <div>
-                            <strong>全量接口调度与检索权限</strong>：拥有直接调用腾讯云多业务全量接口（涵盖云直播 API 3.0、即时通信 IM REST 及任意已注册云服务）的最高权限（<code>cloud_call</code>、<code>live_call</code>、<code>im_call</code>、<code>tim_call</code>），以及接口语义检索（<code>cloud_search_apis</code>）和官方文档查阅（<code>cloud_get_doc</code>）能力。
+                            <strong>全量接口调度与检索权限</strong>：拥有直接调用腾讯云多业务全量接口（涵盖云直播 API 3.0、即时通信 IM REST 及任意已注册云服务）的最高权限（<code>cloud_call</code>、<code>live_call</code>、<code>im_call</code>），以及接口语义检索（<code>cloud_search_apis</code>）和官方文档查阅（<code>cloud_get_doc</code>）能力。
                           </div>
                         </div>
                         <div className="flex items-start gap-2">

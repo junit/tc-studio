@@ -37,19 +37,11 @@ _DEFAULT_STORAGE_DIR = os.path.abspath(
 STORAGE_DIR = os.path.abspath(
     get_env("STORAGE_DIR", default=_DEFAULT_STORAGE_DIR) or _DEFAULT_STORAGE_DIR
 )
-HISTORY_PATH = os.path.abspath(
-    get_env("HISTORY_PATH", default=os.path.join(STORAGE_DIR, "history.json"))
-    or os.path.join(STORAGE_DIR, "history.json")
-)
 RESULTS_DIR = os.path.abspath(
     get_env("RESULTS_DIR", default=os.path.join(STORAGE_DIR, "batch_results"))
     or os.path.join(STORAGE_DIR, "batch_results")
 )
-# Keep the old constant name as a compatibility seam for tests and downstream
-# callers. The default now points to the unified SQLite database; the legacy
-# standalone file is imported by core.persistence on first open.
 IDEMPOTENCY_DB_PATH = database_path()
-_history_lock = threading.Lock()
 MAX_CACHED_TASKS = 50
 MAX_EVENTS_PER_TASK = 2000
 MAX_ITEMS_PER_TASK = 100_000
@@ -345,18 +337,6 @@ def _release_idempotency(
         connection.close()
 
 
-def _idempotency_task_exists(task_id: str) -> bool:
-    connection = _open_idempotency_db()
-    try:
-        row = connection.execute(
-            "SELECT 1 FROM idempotency_keys WHERE operation_kind = 'batch' AND task_id = ? LIMIT 1",
-            (task_id,),
-        ).fetchone()
-        return row is not None
-    finally:
-        connection.close()
-
-
 def _is_rate_limited_response(response: Any) -> bool:
     """Return whether a normalized Tencent response represents rate limiting.
 
@@ -371,41 +351,6 @@ def _is_rate_limited_response(response: Any) -> bool:
         return True
     info = str(response.get("ErrorInfo", ""))
     return bool(re.search(r"(?:^|\b)HTTP\s*429(?:\b|$)", info, re.IGNORECASE))
-
-
-def _atomic_dump_json(filepath: str, data: Any, indent: int = 2) -> None:
-    """原子化写入 JSON 文件，避免多线程并发导致历史文件截断损坏"""
-    try:
-        os.makedirs(os.path.dirname(filepath), exist_ok=True)
-        with suppress(OSError):
-            os.chmod(os.path.dirname(filepath), 0o700)
-    except OSError as exc:
-        raise RuntimeError(f"无法创建历史目录: {filepath}") from exc
-    tmp_path = f"{filepath}.{os.getpid()}.{threading.get_ident()}.{int(time.time() * 1000)}.tmp"
-    try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=indent)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, filepath)
-    except Exception:
-        with suppress(OSError):
-            os.remove(tmp_path)
-        raise
-
-
-def _load_legacy_history_unlocked() -> list[dict]:
-    if not os.path.exists(HISTORY_PATH):
-        return []
-    try:
-        with open(HISTORY_PATH, encoding="utf-8") as stream:
-            loaded = json.load(stream)
-        return loaded if isinstance(loaded, list) else []
-    except Exception as exc:
-        print(f"[WARN] Failed to load legacy history: {exc}")
-        return []
 
 
 def _normalise_history_status(value: Any) -> str:
@@ -426,9 +371,7 @@ def _normalise_history_status(value: Any) -> str:
 
 def _history_summary_from_row(
     row: dict[str, Any],
-    legacy_item: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    legacy_item = legacy_item if isinstance(legacy_item, dict) else {}
     created = float(row.get("created_at") or time.time())
     started = row.get("started_at")
     finished = row.get("finished_at")
@@ -451,27 +394,16 @@ def _history_summary_from_row(
         "result_count": success_count + failed_count,
     }
     for field in ("api_name", "service_type"):
-        if field in legacy_item:
-            summary[field] = legacy_item[field]
+        if field in row:
+            summary[field] = row[field]
     if row.get("result_location"):
         summary["results_path"] = row["result_location"]
-    elif isinstance(legacy_item.get("results"), list):
-        # Old inline results are a Blob compatibility path. SQLite still owns
-        # task status, owner, counters and deletion semantics.
-        summary["results"] = legacy_item["results"]
-        summary["result_count"] = len(legacy_item["results"])
     if started is not None and finished is not None:
         summary["duration_sec"] = round(
             max(0.0, float(finished) - float(started)),
             2,
         )
     return summary
-
-
-def _rewrite_legacy_history_unlocked(retained: list[dict]) -> None:
-    if not os.path.exists(HISTORY_PATH):
-        return
-    _atomic_dump_json(HISTORY_PATH, retained, indent=2)
 
 
 def load_history(
@@ -482,48 +414,8 @@ def load_history(
     include_all: bool = True,
     limit: int = MAX_CACHED_TASKS,
 ) -> list[dict]:
-    """Return task history from SQLite, importing legacy JSON only once per row.
-
-    ``storage/history.json`` is now a migration/compatibility snapshot. It can
-    contribute an old row that is absent from SQLite, but it can never override
-    a durable row and a tombstoned task can never be resurrected from it.
-    """
-
-    with _history_lock:
-        legacy_history = _load_legacy_history_unlocked()
-
+    """Return task history from the unified SQLite store."""
     store = SqliteTaskStore(IDEMPOTENCY_DB_PATH)
-    legacy_by_id = {
-        str(item.get("task_id")): item
-        for item in legacy_history
-        if isinstance(item, dict) and item.get("task_id")
-    }
-
-    # Compatibility import is additive and idempotent. A deleted task has a
-    # tombstone in SQLite, so a stale legacy snapshot cannot recreate it.
-    for item in legacy_history:
-        if not isinstance(item, dict) or not item.get("task_id"):
-            continue
-        task_id = str(item["task_id"])
-        if store.get_batch_task(task_id, reconcile_expired=False) is not None:
-            continue
-        if store.is_batch_task_tombstoned(task_id):
-            continue
-        store.create_batch_task(
-            {
-                "task_id": task_id,
-                "issuer": item.get("issuer") or "",
-                "tenant_id": item.get("tenant_id") or "",
-                "owner_subject": item.get("owner_id") or "",
-                "api_id": str(item.get("api_id") or ""),
-                "status": _normalise_history_status(item.get("status")),
-                "total": int(item.get("total") or 0),
-                "success_count": int(item.get("success") or 0),
-                "failed_count": int(item.get("failed") or 0),
-                "result_location": item.get("results_path"),
-            }
-        )
-
     rows = store.list_batch_tasks(
         owner_subject=owner_subject,
         issuer=issuer,
@@ -532,14 +424,14 @@ def load_history(
         limit=limit,
     )
     return [
-        _history_summary_from_row(row, legacy_by_id.get(str(row.get("task_id"))))
+        _history_summary_from_row(row)
         for row in rows
         if row.get("task_id")
     ]
 
 
 def save_history_item(batch_record: dict):
-    """Ensure the durable task row exists without writing the legacy JSON file."""
+    """Ensure the durable task row exists."""
 
     status = _normalise_history_status(batch_record.get("status"))
     store = SqliteTaskStore(IDEMPOTENCY_DB_PATH)
@@ -564,8 +456,6 @@ def save_history_item(batch_record: dict):
 
 def delete_history_item(task_id: str) -> bool:
     store = SqliteTaskStore(IDEMPOTENCY_DB_PATH)
-    # Import a legacy-only row before deciding whether it exists.
-    load_history()
     durable_record = store.get_batch_task(
         task_id,
         reconcile_expired=False,
@@ -579,24 +469,12 @@ def delete_history_item(task_id: str) -> bool:
 
     with suppress(OSError):
         os.remove(task_results_path(task_id))
-    with _history_lock:
-        legacy_history = _load_legacy_history_unlocked()
-        retained = [
-            item
-            for item in legacy_history
-            if not isinstance(item, dict) or str(item.get("task_id")) != str(task_id)
-        ]
-        with suppress(Exception):
-            _rewrite_legacy_history_unlocked(retained)
     return True
 
 
 def clear_history() -> bool:
     store = SqliteTaskStore(IDEMPOTENCY_DB_PATH)
     try:
-        # This also imports any legacy-only records before the terminal set is
-        # calculated, while SQLite remains authoritative for the final result.
-        load_history()
         durable_rows = store.list_batch_tasks(
             include_all=True,
             limit=100_000,
@@ -611,19 +489,6 @@ def clear_history() -> bool:
     except Exception as exc:
         print(f"[WARN] Failed to clear terminal batch history: {exc}")
         return False
-
-    with _history_lock:
-        legacy_history = _load_legacy_history_unlocked()
-        retained_history = [
-            item
-            for item in legacy_history
-            if not (
-                isinstance(item, dict)
-                and str(item.get("task_id")) in terminal_ids
-            )
-        ]
-        with suppress(Exception):
-            _rewrite_legacy_history_unlocked(retained_history)
 
     for task_id in terminal_ids:
         with suppress(OSError):
@@ -641,26 +506,18 @@ def cleanup_orphan_task_results(max_age_seconds: int = ORPHAN_RESULTS_MAX_AGE_SE
     """Remove stale JSONL result files no longer referenced by history.
 
     A crash can leave a task result file behind before its summary reaches
-    ``history.json``.  Only files older than the retention window are eligible,
-    so an in-flight or recently completed task remains recoverable.
+    SQLite. Only files older than the retention window are eligible, so an
+    in-flight or recently completed task remains recoverable.
     """
     if not os.path.isdir(RESULTS_DIR):
         return 0
     try:
         store = SqliteTaskStore(IDEMPOTENCY_DB_PATH)
-        # Ensure any legacy-only records are imported before collecting active IDs.
-        load_history()
         valid_ids = {
             str(row.get("task_id"))
             for row in store.list_batch_tasks(include_all=True, limit=100_000)
             if isinstance(row, dict) and row.get("task_id")
         }
-        with _history_lock:
-            valid_ids.update(
-                str(record.get("task_id"))
-                for record in _load_legacy_history_unlocked()
-                if isinstance(record, dict) and record.get("task_id")
-            )
     except Exception:
         # Fail closed on DB read failure: never delete files when valid IDs are unknown.
         return 0
@@ -854,38 +711,6 @@ def task_result_consistency(task_id: str) -> dict[str, Any]:
 
     file_count = 0
     try:
-        if indexed_count == 0:
-            # Legacy history rows may predate the SQLite result index.  Keep
-            # those readable, but a current durable task that already reports
-            # progress must fail closed when its index is empty.
-            malformed = False
-            with open(path, "rb") as handle:
-                for raw_line in handle:
-                    if not raw_line.strip():
-                        continue
-                    file_count += 1
-                    try:
-                        decoded = json.loads(raw_line.decode("utf-8"))
-                    except (UnicodeDecodeError, TypeError, ValueError):
-                        malformed = True
-                        continue
-                    if not isinstance(decoded, dict):
-                        malformed = True
-            consistent = not malformed and not current_task_has_results
-            return _result_consistency_result(
-                file_exists=True,
-                indexed_count=0,
-                file_count=file_count,
-                consistent=consistent,
-                error=(
-                    "结果文件存在但数据库索引缺失"
-                    if current_task_has_results
-                    else "结果文件包含无法解析的行"
-                    if malformed
-                    else None
-                ),
-            )
-
         expected_offset = 0
         with open(path, "rb") as handle:
             for row in indexed_rows:
@@ -1002,16 +827,12 @@ def count_task_results(task_id: str) -> int:
     path = task_results_path(task_id)
     if not os.path.isfile(path):
         return 0
-    indexed_count = 0
     with suppress(Exception):
-        indexed_count = SqliteTaskStore(IDEMPOTENCY_DB_PATH).count_batch_task_items(
+        return SqliteTaskStore(IDEMPOTENCY_DB_PATH).count_batch_task_items(
             task_id,
             result_uri=path,
         )
-    if indexed_count:
-        return indexed_count
-    with open(path, "r", encoding="utf-8") as handle:
-        return sum(1 for line in handle if line.strip())
+    return 0
 
 
 class BatchTask:
@@ -1294,14 +1115,11 @@ class TaskRunner:
         self,
         record: dict[str, Any],
         *,
-        fallback_items: list[dict] | None = None,
         idempotent_replay: bool = False,
         replay_only: bool | None = None,
     ) -> BatchTask:
         status = str(record.get("status") or "UNKNOWN")
         items = self._decode_task_items(record.get("items_json"))
-        if not items and fallback_items is not None:
-            items = list(fallback_items)
         config_snapshot = load_config()
         task = BatchTask(
             task_id=str(record["task_id"]),
@@ -1469,31 +1287,34 @@ class TaskRunner:
                 if local_task is not None:
                     local_task.idempotent_replay = True
                     return local_task
+                if str(existing.get("state") or "").upper() == "DELETED":
+                    deleted_task = BatchTask(
+                        task_id=str(existing["task_id"]),
+                        api_id=str(existing["api_id"]),
+                        items=items,
+                        delay_sec=float(existing["delay_sec"]),
+                        dry_run=bool(existing["dry_run"]),
+                        owner_id=owner_id,
+                        issuer=issuer,
+                        tenant_id=tenant_id,
+                        idempotent_replay=True,
+                        replay_only=True,
+                        database_path_override=IDEMPOTENCY_DB_PATH,
+                        environment_id=str(cfg.get("active_env_id") or ""),
+                    )
+                    deleted_task.status = "DELETED"
+                    self._cache_task(deleted_task)
+                    return deleted_task
                 record = self._store().get_batch_task(str(existing["task_id"]))
                 if record is None:
-                    record = {
-                        "task_id": str(existing["task_id"]),
-                        "api_id": str(existing["api_id"]),
-                        "issuer": issuer or "",
-                        "tenant_id": tenant_id or "",
-                        "owner_subject": owner_id or "",
-                        "status": str(existing.get("state") or "RESERVED"),
-                        "total": int(existing["total"]),
-                        "dry_run": int(bool(existing["dry_run"])),
-                        "request_hash": existing["request_hash"],
-                        "items_json": items_json,
-                        "environment_id": str(cfg.get("active_env_id") or ""),
-                        "created_at": float(existing["created_at"]),
-                        "updated_at": time.time(),
-                    }
-                    self._store().create_or_repair_batch_task(record)
+                    raise RuntimeError("幂等记录对应的批处理任务不存在")
                 task = self._hydrate_task(
                     record,
-                    fallback_items=items,
                     idempotent_replay=True,
                     replay_only=True,
                 )
                 task.delay_sec = float(existing["delay_sec"])
+                self._cache_task(task)
                 return task
 
         # 快照当前激活配置，确保任务执行期间不受全局环境切换影响，彻底做到凭证隔离
@@ -1619,11 +1440,6 @@ class TaskRunner:
         if task is None and recover_reserved:
             task = self.get_task(task_id)
         if not task:
-            if _idempotency_task_exists(task_id):
-                # Legacy rows created before ``batch_tasks`` existed have no
-                # input payload to recover.  They are safe to replay as an
-                # already-reserved handle, but this path never executes them.
-                return True
             raise ValueError(f"Task {task_id} not found")
 
         if task.replay_only:
@@ -1637,8 +1453,10 @@ class TaskRunner:
                 "FAILED",
                 "CANCELLED",
             }:
+                self.tasks.pop(task.task_id, None)
                 return True
             else:
+                self.tasks.pop(task.task_id, None)
                 return False
         if task.status in {"COMPLETED", "FAILED", "CANCELLED"}:
             return True

@@ -8,27 +8,20 @@
 
 这份 ADR 确定当前单机部署和未来 PostgreSQL + Redis 部署的共同数据边界。它不要求当前版本立即引入 Redis，也不把“所有文件都迁入 SQLite”作为目标。
 
-最近复审：2026-11-09。复审结论维持本 ADR 的单机边界，并补充 Docker 可重复构建、
+最近复审：2026-12-04。复审结论维持本 ADR 的单机边界，并补充 Docker 可重复构建、
 RAG 作用域键、BOT 准则并发模型和 Agent 实时状态的进程内限制。
 
 应用自身的运行时命名已经在 2026-11-08 由
-[ADR-0002：TC Studio 命名空间迁移与 TIM 兼容窗口](0002-tc-studio-namespace-compatibility.md)
-统一为 `TC_STUDIO_*`、`tc_studio.sqlite3` 和 `/var/lib/tc-studio`。本文中
-`TIM_*`、`tim.sqlite3` 和 `/var/lib/tim` 仅在描述旧部署、迁移源或历史方案时保留。
+[ADR-0002：TC Studio 运行命名空间收口](0002-tc-studio-namespace-compatibility.md)
+统一为 `TC_STUDIO_*`、`tc_studio.sqlite3` 和 `/var/lib/tc-studio`。`TIM_*`
+只作为环境变量读取兼容，旧数据库和旧结构化 JSON 不属于运行期事实源。
 
 ## 背景
 
-历史版本和当前运行期同时存在几种持久化方式。下面列出的 BOT/RAG JSON 路径是旧部署的迁移源或兼容回退源，不再是新的运行期结构化事实源：
+当前运行期的持久化边界如下：
 
-- `storage/batch_idempotency.sqlite3`：批处理幂等键。
-- `storage/history.json`：批处理历史摘要。
+- `storage/tc_studio.sqlite3`：统一 SQLite 主库。
 - `storage/batch_results/task_*.jsonl`：批处理明细。
-- `data/bots/*/bot.json`：旧 BOT 定义、owner 和可见性迁移源；当前事实在 `bots`。
-- `data/bots/*/history.json`、`history.jsonl`：旧 BOT 会话历史迁移源；当前事实在 `conversation_sessions` / `conversation_messages`。
-- `data/bots/*/memory.json`、`session_summary.json`：旧长期记忆和会话摘要迁移源；当前事实在 `bot_memories` / `bot_session_summaries`。
-- `data/bots/*/skills/*.json`：旧技能元数据迁移源；当前事实在 `bot_skills`，源码仍在 `.py` 文件。
-- `data/bots/*/knowledge/docs.json`、`chunks.json`：旧 RAG 文档和分块索引迁移源；当前事实在 `rag_documents` / `rag_chunks`。
-- `data/orchestrations.json`：旧多智能体协同流水迁移源；当前事实在 `orchestration_events`。
 - `data/bots/*/uploads/*`、`knowledge/files/*`：上传文件和生成文件。
 - `config.json`、`data/llm_config.json`：环境配置和大模型配置，其中可能包含密钥。
 - `withdraw_tasks.json/csv`、`withdraw_results.json/csv`：CLI 人工输入与导出文件；Web 批处理事实不依赖它们。
@@ -41,6 +34,10 @@ RAG 作用域键、BOT 准则并发模型和 Agent 实时状态的进程内限�
   `${TC_STUDIO_STORAGE_DIR}/catalogs/*_full_catalog.json` 和
   `${TC_STUDIO_STORAGE_DIR}/*_common_specs.json` / `*_data_types.json`。
 - `core/task_runner.py` 的 `TaskRunner.tasks` 和 `core/sync_task_manager.py` 的任务字典：运行期对象缓存，不能作为跨进程事实来源。
+
+旧的 `bot.json`、`memory.json`、`history.json`、`history.jsonl`、`session_summary.json`、
+技能 JSON、`docs.json`、`chunks.json`、`orchestrations.json`、`storage/history.json`
+和 `storage/batch_idempotency.sqlite3` 会被运行期忽略，部署方完成备份核验后可以清理。
 
 SQLite 过去只负责批处理幂等预留；当前阶段已经把任务事实、事件、同步任务状态和 BOT/RAG 结构化元数据纳入统一主库。它仍不能单独解决多主机、多 Pod 的队列调度和自动接管。
 
@@ -89,17 +86,14 @@ Python 版本由 `pyproject.toml` 固定为 `>=3.11,<3.14`，`.python-version` �
 storage/tc_studio.sqlite3
 ```
 
-现有单独的 `batch_idempotency.sqlite3` 应迁移为主数据库中的 `idempotency_keys` 表，避免一个系统同时维护多份 SQLite 事实库。
-
 数据库路径必须可配置，例如：
 
 ```text
 TC_STUDIO_DATABASE_URL=sqlite:////var/lib/tc-studio/tc_studio.sqlite3
 ```
 
-旧的 `TIM_DATABASE_URL`、`TIM_SQLITE_PATH` 和其他 `TIM_*` 变量仍可读取，但
-`TC_STUDIO_*` 始终优先；默认位置只有 `storage/tim.sqlite3` 时继续使用旧库，
-新旧库同时存在时只使用 `storage/tc_studio.sqlite3`，不会自动合并。
+应用只读取 `TC_STUDIO_DATABASE_URL`、`TC_STUDIO_SQLITE_PATH` 等当前命名空间变量。
+应用不会发现、导入或合并旧数据库。
 
 单机多进程允许使用 SQLite，但必须满足：
 
@@ -127,17 +121,15 @@ Redis 不是当前单机阶段的强制依赖。必须引入的是“共享、�
 截至 2026-11-07，已经落地第一阶段的存储骨架：
 
 - 新增 `core/persistence.py`，统一解析 `TC_STUDIO_DATABASE_URL` /
-  `TC_STUDIO_SQLITE_PATH`，并兼容旧的 `TIM_DATABASE_URL` / `TIM_SQLITE_PATH`。
-- 默认主库为 `storage/tc_studio.sqlite3`；只发现旧的 `storage/tim.sqlite3` 时会继续使用旧库。
+  `TC_STUDIO_SQLITE_PATH`，默认主库为 `storage/tc_studio.sqlite3`。
 - 配置文件路径支持 `TC_STUDIO_CONFIG_PATH`；生产单机可把带凭据的配置放在
   `/var/lib/tc-studio/config.json`，不必让运行期进程写代码发布目录。
 - SQLite 启用 WAL、外键检查、忙等待和 `0700/0600` 权限尝试。
-- 创建了 `schema_migrations`、`idempotency_keys`、`batch_tasks`、`batch_task_tombstones`、
+- 创建了 `idempotency_keys`、`batch_tasks`、`batch_task_tombstones`、
   `task_events`、`sync_jobs`、`app_settings`、`audit_events`、`orchestration_events`、
   BOT、文件和 RAG 元数据表。
 - 批处理幂等写入已经改用主库中的 `idempotency_keys`。
-- 旧的 `storage/batch_idempotency.sqlite3` 会在首次打开主库时导入，源文件保留，便于回滚和人工核对。
-- `IDEMPOTENCY_DB_PATH` 仍保留为兼容测试入口，但默认值已经指向统一主库。
+- `IDEMPOTENCY_DB_PATH` 仍作为任务运行时的 SQLite 路径配置入口，默认值指向统一主库。
 - `TaskRunner` 已将任务预留、输入快照、进度、租约、心跳、终态和 `task_events` 写入 SQLite；跨进程查询、SSE 事件回放和 pause/resume/stop 控制已走数据库。
 - 远程 stop 会写入终态时间并清理幂等租约；租约过期的任务进入 `UNKNOWN`，旧 Worker 不能把它覆盖成 `COMPLETED`。
 - `SyncTaskManager` 已将同步任务的预留、状态、结果和幂等重放写入 SQLite，另一个进程可以读取同一任务状态。
@@ -146,15 +138,15 @@ Redis 不是当前单机阶段的强制依赖。必须引入的是“共享、�
 - 批处理结果正文继续写 JSONL，但 SQLite 已保存逐条 sequence、状态、错误码、哈希、偏移、长度和结果 URI；结果文件缺失或索引不一致时导出接口拒绝伪造空结果。
 - `CurrentUser` 已从已验证 claims 提取 `issuer`、`tenant_id`；批处理和同步任务的幂等、查询和控制范围均包含 issuer、tenant、subject。
 - 已增加统一的审计写入适配器，批处理创建、幂等冲突、高危确认拒绝、任务控制、历史清理、同步启动和同步终态会写入脱敏事件。
-- 高危规则已经从 `security_config.json` 切换到 `app_settings`；旧 JSON 只做兼容导入，
+- 高危规则已经从 `security_config.json` 切换到 `app_settings`；旧 JSON 不再读取，
   管理员更新会写入 `audit_events`。`data/llm_config.json` 在创建、读取和保存时固定为
   `0600`，其中的 API Key 不进入普通 SQLite 设置表。
 - `core/file_storage.py` 为官方目录、文档缓存和公共规范提供跨进程锁、临时文件、
   `fsync` 和 `os.replace`；这些文件仍是可重建缓存，不是业务事实源。
 - 多智能体协同流水已经写入 `orchestration_events`；旧 `data/orchestrations.json`
-  只允许在 SQLite 表为空时做一次兼容导入，后续写入不会再整文件读改写。
-- 已提供 JSON 元数据只读扫描/追加迁移命令，以及 SQLite 备份、恢复和单机部署检查脚本。
-- BOT 定义、长期记忆、会话摘要、会话消息、技能元数据、文件引用、RAG 文档和 chunks 的运行期读写已经切换到 SQLite；旧 JSON/JSONL 只在迁移或缺少对应 SQLite 行时兼容读取，新写入不会创建这些旧结构化文件。
+  不会被读取。
+- SQLite 备份、恢复和单机部署检查脚本已提供。
+- BOT 定义、长期记忆、会话摘要、会话消息、技能元数据、文件引用、RAG 文档和 chunks 的运行期读写已经切换到 SQLite；旧 JSON/JSONL 不会被读取，新写入不会创建这些旧结构化文件。
 - `rag_documents` 使用内部 `document_key`，并以 `document_id + bot_id + issuer + tenant_id + owner_subject` 形成作用域唯一边界；`rag_chunks` 通过内部键关联文档并保留原始 `document_id` 兼容查询。
 - BOT 准则已经拆到 `bot_guidelines` 表，准则增删使用单行事务操作，不再通过整个 BOT JSON 读改写。
 - 上传原件、RAG 原文档、技能 Python 源码和大型批处理结果继续放在本地 Blob/文件层，SQLite 保存其归属、状态、哈希、大小、URI 和索引。
@@ -175,19 +167,11 @@ Redis 不是当前单机阶段的强制依赖。必须引入的是“共享、�
 完整的跨主机故障恢复或所有业务数据迁移：
 
 - `TaskRunner.tasks` 仍是运行期缓存；跨进程事实以 SQLite 为准。
-- `data/orchestrations.json` 仍可能作为旧版本兼容源存在，但不再接收新写入；
-  删除或归档旧快照不会影响 SQLite 中已经导入的协同事件。
-- 批处理历史 JSON 仍保留为兼容快照，但只允许向 SQLite 做一次性补缺导入；
-  新写入不再回写 JSON，删除会写 `batch_task_tombstones`，防止旧快照复活已删除任务。
-  批处理结果正文仍使用 JSONL/Blob；SQLite 保存任务状态、逐条索引、哈希、偏移、长度和结果 URI。
+- 批处理结果正文仍使用 JSONL/Blob；SQLite 保存任务状态、逐条索引、哈希、偏移、长度和结果 URI。
 - Worker 被杀死后的批处理目前进入 `UNKNOWN`，不会自动接管或重试；这条边界是为了避免外部请求已成功但响应丢失时产生重复副作用。
 - `SyncTaskManager` 的自动恢复只接管尚未开始执行且仍为 `PENDING` 的安全窗口；已经进入 `RUNNING` 后租约失效仍进入 `UNKNOWN`，不会自动重放外部写操作。
-- BOT、会话、记忆、技能和 RAG 的 SQLite 目标表、只读扫描和追加迁移已经接入运行期读写；旧 JSON/JSONL 只作为迁移/兼容源，新写路径不会回写旧结构化文件。
-- 历史 JSON 中重复的 RAG 文档 ID 会使用稳定的 `~legacy-<hash>` 后缀消歧，
-  原始 ID 会保存在文档元数据中，避免同一个 SQLite 主键覆盖另一份源文档。
-- 重复或非法的 RAG 切片序号会分配未使用的序号，并在切片元数据中保留原始序号；
-  无法通过 `doc_name/title` 唯一归属到重复文档的切片会跳过并进入迁移报告。
-- 具名公共 BOT 用户分区若没有可信 subject 映射会被迁移工具跳过，防止把无法归属的数据错误授予所有用户。
+- BOT、会话、记忆、技能和 RAG 的 SQLite 目标表已经接入运行期读写；旧 JSON/JSONL
+  不再作为迁移或兼容源。
 
 因此当前版本的准确定位是：**统一 SQLite 主库已经接入批处理事实、事件、控制、同步任务状态和
 BOT/RAG 结构化元数据；单机多进程的共享状态、幂等、控制、租约失效保护和双 HTTP 实例可见性
@@ -204,18 +188,12 @@ BOT/RAG 结构化元数据；单机多进程的共享状态、幂等、控制、
 
 | 遗留来源或当前事实 | SQLite 目标 | 优先级 | 原因 |
 | --- | --- | --- | --- |
-| `storage/batch_idempotency.sqlite3` | `idempotency_keys` | P0 | 已经是 SQLite，迁入统一主库，补充状态、租约和过期清理。 |
-| `storage/history.json` | `batch_tasks` + `batch_task_tombstones` | P0 | 只做兼容导入和观察期快照，运行期事实不能依赖跨进程 JSON 覆写；墓碑阻断旧任务复活。 |
 | `storage/batch_results/task_*.jsonl` 的索引和状态 | `batch_task_items`、`task_results` 元数据 | P0 | 需要分页、失败重试、断点恢复和结果状态。大结果正文可以留对象存储。 |
 | `TaskRunner.tasks` | `batch_tasks`、`task_leases` | P0 | 进程重启后必须能恢复任务状态。 |
 | `SyncTaskManager` 内存字典 | `sync_jobs`、`sync_idempotency_keys` | P1 | 目录同步不能只在当前进程内可见。 |
-| `data/bots/*/bot.json`（遗留迁移源） | `bots` | P1 | owner、visibility、租户归属和更新时间属于权限事实；当前运行期已由 SQLite 负责。 |
-| `memory.json`、`session_summary.json`（遗留迁移源） | `bot_memories`、`bot_session_summaries` | P1 | 需要按用户分区、并发更新和清理；当前运行期已由 SQLite 负责。 |
-| `skills/*.json`（遗留迁移源） | `bot_skills` | P1 | 技能名称、权限、版本和审计信息需要结构化查询；技能代码正文继续在文件层。 |
-| `data/bots/*/history.json`、`history.jsonl`（遗留迁移源） | `conversation_messages`、`conversation_sessions` | P1 | 会话分页、用户隔离、删除和审计由数据库事务保证。 |
-| `knowledge/docs.json`（遗留迁移源） | `rag_documents` | P1 | 文档 owner、BOT、状态、版本和删除状态需要事务保护。 |
-| `knowledge/chunks.json` 的索引和文本（遗留迁移源） | `rag_chunks` 或后续向量数据库 | P1 | 当前先放 SQLite；数据量和检索规模上升后再拆向量索引。 |
-| `data/orchestrations.json`（遗留迁移源） | `orchestration_events` | P1 | 多进程追加不能依赖读全量 JSON 后整文件覆写；拓扑和用户流水需要共享、限量、可按 owner 查询。 |
+| `BOT` 定义、记忆、会话和技能元数据 | `bots`、`bot_memories`、`conversation_messages`、`bot_script_skills` | P1 | owner、visibility、租户归属、版本和并发更新由 SQLite 事务保证。 |
+| RAG 文档和切片 | `rag_documents`、`rag_chunks` | P1 | 文档 owner、BOT、状态、版本和删除状态需要事务保护。 |
+| 协同事件 | `orchestration_events` | P1 | 多进程追加不能依赖读全量 JSON 后整文件覆写；拓扑和用户流水需要共享、限量、可按 owner 查询。 |
 | 文件引用关系 | `bot_files`、`rag_files` | P1 | 文件归属、哈希、大小、内容类型、删除状态和引用关系必须可验证。 |
 | 高危规则和非敏感应用设置 | `app_settings` | P2 | 避免多个进程读取不同版本的配置。 |
 | 审计事件 | `audit_events` | P0 | 高危调用、批处理、权限变更和数据迁移需要不可混淆的审计记录。 |
@@ -230,7 +208,7 @@ BOT/RAG 结构化元数据；单机多进程的共享状态、幂等、控制、
 | `knowledge/files/*` | 本地 Blob 目录 | 对象存储 | RAG 原文件需要保留、下载和重新解析。 |
 | 大型批处理 CSV/ZIP 导出 | 本地 Blob 目录 | 对象存储 | 结果正文大，数据库只保存 URI、哈希、大小和状态。 |
 | `${TC_STUDIO_STORAGE_DIR}/docs_cache/*` | 文件缓存 | 文件缓存或对象存储 | 可从官方来源重建，不是业务事实。 |
-| `${TC_STUDIO_STORAGE_DIR}/docs/*.json` | 文件缓存 | PostgreSQL/对象存储均可 | 若只读和整包刷新，继续文件；若需要按记录查询、增量更新和多实例同步，再迁入 `catalog_documents`。发布包 `storage/docs` 只作 fallback。 |
+| `${TC_STUDIO_STORAGE_DIR}/docs/*.json` | 文件缓存 | PostgreSQL/对象存储均可 | 若只读和整包刷新，继续文件；若需要按记录查询、增量更新和多实例同步，再迁入 `catalog_documents`。发布包 `storage/docs` 作为可选只读 fallback，研发期可以清空。 |
 | `official_live_tree.json` | 文件快照 | `catalog_snapshots` + Blob | 作为可回滚快照保存，不能成为唯一运行状态。 |
 | `core/*_catalog.json`、公共规范 JSON | 只读发布 fallback；运行期覆盖在 storage | PostgreSQL 缓存表或版本化 Blob | 这是公共目录缓存，不是用户私有数据。多进程读取运行期覆盖时按文件版本自动 reload。 |
 | `withdraw_tasks.json/csv`、`withdraw_results.json/csv` | CLI 输入/导出文件 | 对象存储或批处理 Blob | 这是人工操作的交换文件；Web 批处理已经以 SQLite 任务和结果索引为事实源。 |
@@ -308,7 +286,6 @@ SecretManagerStore
 第一版不追求一次性覆盖所有业务，先完成会影响正确性和安全性的表：
 
 ```text
-schema_migrations
 tenants
 users
 bots
@@ -317,7 +294,8 @@ bot_memories
 bot_session_summaries
 conversation_sessions
 conversation_messages
-bot_skills
+bot_script_skills
+bot_script_skill_versions
 bot_files
 rag_documents
 rag_chunks
@@ -367,13 +345,12 @@ updated_at
 
 在继续扩大 SQLite 使用前，先处理以下问题：
 
-1. **统一数据库路径**：把 `IDEMPOTENCY_DB_PATH`、任务事实和未来新表统一到 `TC_STUDIO_DATABASE_URL`。**已完成第一阶段，旧 `TIM_DATABASE_URL` 仍兼容读取。**
+1. **统一数据库路径**：把 `IDEMPOTENCY_DB_PATH`、任务事实和未来新表统一到 `TC_STUDIO_DATABASE_URL`。**已完成。**
 2. **补幂等记录状态**：增加 `RESERVED`、`RUNNING`、`COMPLETED`、`FAILED`、`UNKNOWN` 和 `EXPIRED`。**已完成批处理主链路。**
 3. **补任务租约和心跳**：进程崩溃后可以判断是否接管。**批处理和同步任务均已完成租约、心跳和 `UNKNOWN` 判定；只自动恢复尚未开始执行的安全预留，不自动重放已进入执行阶段的外部副作用。**
 4. **修复预留后崩溃窗口**：不能只看到幂等键存在就返回“成功重放”。**已完成 `RESERVED` 任务恢复边界。**
 5. **补跨进程任务查询和控制**：SSE、暂停、继续、终止不能只依赖 `TaskRunner.tasks`。**已完成批处理查询、事件回放和控制写入。**
-6. **补跨进程历史写入保护**：BOT 会话历史和批处理历史事实都已经使用 SQLite 事务；
-   批处理旧 JSON 只做兼容导入，删除墓碑阻断复活。
+6. **补跨进程历史写入保护**：BOT 会话历史和批处理历史事实都已经使用 SQLite 事务。
 7. **补幂等记录全量清理**：对 `created_at` 建索引，定期删除过期记录。**已完成安全清理；
    只删除终态可复用记录，`UNKNOWN` 不过期。**
 8. **修正错误码**：非法幂等键和任务参数返回 `422`，资源饱和返回 `503`，只有供应商限流返回 `429`。**批处理参数链路已覆盖，仍需继续核对全部接口。**
@@ -386,20 +363,17 @@ updated_at
 
 ### Phase 0：定义边界与备份
 
-- 增加 `schema_migrations`。
 - 定义 `TC_STUDIO_DATABASE_URL`、`TC_STUDIO_TENANT_MODE`，Blob 根目录由部署检查和文件层配置管理。
-- 导出当前 JSON、JSONL、RAG 元数据和文件清单。
-- 计算文件 SHA-256，记录迁移批次和源文件路径。
-- 迁移脚本必须可重复执行，不能覆盖已有用户数据。
+- 备份当前 SQLite、Blob 和批处理结果清单。
+- 对需要保留的文件计算 SHA-256，记录清理批次和文件路径。
 
 ### Phase 1：单机 SQLite 主库
 
 - 创建 `storage/tc_studio.sqlite3`。
-- 先迁移 `batch_idempotency`、批处理历史、任务状态和同步任务。
-- 再迁移 BOT 元数据、会话、记忆、技能和 RAG 元数据。
+- 直接创建统一 SQLite 主库并写入运行期事实。
 - 文件继续留在本地 Blob 目录，数据库只保存引用。
-- 新代码从 SQLite 读取和写入，旧文件只作为迁移回退或兼容源。
-- 已停止写 BOT/RAG 旧结构化 JSON，保留只读兼容窗口；上传原件、RAG 原文档和技能源码继续在文件层。
+- 新代码只从 SQLite 读取和写入；旧结构化文件完成备份后清理。
+- 上传原件、RAG 原文档和技能源码继续在文件层。
 
 ### Phase 2：单机多进程
 
@@ -520,5 +494,5 @@ Redis 中的数据必须可以从 PostgreSQL 重建，不能把 Redis 当作唯�
 - [core/config.py](../../core/config.py)：环境配置与敏感字段处理。
 - [app.py](../../app.py)：任务 API、SSE、暂停、继续、终止和导出接口。
 - [deploy/systemd/tc-studio-api@.service](../../deploy/systemd/tc-studio-api@.service)：单机多实例的
-  Linux 进程生命周期模板；旧的 `tim-api@.service` 仅作为兼容入口保留。
-- [core/namespace.py](../../core/namespace.py)：TC Studio 新命名空间与旧 TIM 配置兼容读取。
+  Linux 进程生命周期模板。
+- [core/namespace.py](../../core/namespace.py)：TC Studio 当前运行配置命名空间。

@@ -14,7 +14,7 @@ from fastapi import HTTPException
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from core.agent.engine import _install_sandbox_scope
+from core.agent.executor_runtime import _install_sandbox_scope
 from core.agent.tools import (
     CallAgentTool,
     CloudCallTool,
@@ -84,7 +84,7 @@ def test_local_executor_timeout_returns_without_waiting_for_finite_worker(monkey
     """The caller deadline is bounded, while the worker remains non-killable."""
     import time
 
-    from core.agent import engine as engine_module
+    from core.agent import executor_runtime
     from smolagents.local_python_executor import LocalPythonExecutor
 
     executor = LocalPythonExecutor(additional_authorized_imports=["time"], timeout_seconds=0.1)
@@ -95,14 +95,14 @@ def test_local_executor_timeout_returns_without_waiting_for_finite_worker(monkey
     assert elapsed < 0.15
     # This is deliberately a cooperative patch: the underlying thread is
     # still not killable and production hard isolation remains a process gate.
-    assert engine_module.MAX_SANDBOX_FOR_ITERATIONS == 100_000
+    assert executor_runtime.MAX_SANDBOX_FOR_ITERATIONS == 100_000
 
 
 def test_killable_executor_terminates_timed_out_code_and_preserves_state_boundary():
     """Main CodeAgent execution must not leave timed-out code running late."""
     import time
 
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
 
     executor = KillablePythonExecutor(["time"], timeout_seconds=0.1)
     executor.send_tools({})
@@ -127,7 +127,7 @@ def test_killable_executor_terminates_timed_out_code_and_preserves_state_boundar
 def test_killable_executor_routes_approval_to_parent_without_early_rejection():
     import time
 
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
 
     seen: list[dict] = []
     executor = KillablePythonExecutor([], timeout_seconds=0.2)
@@ -148,7 +148,7 @@ def test_killable_executor_routes_approval_to_parent_without_early_rejection():
 
 
 def test_killable_executor_forwards_nested_orchestration_events():
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
 
     records: list[dict] = []
     executor = KillablePythonExecutor([], timeout_seconds=1)
@@ -163,7 +163,7 @@ def test_killable_executor_forwards_nested_orchestration_events():
 
 def test_killable_executor_switches_to_spawn_when_called_from_multithreaded_host(monkeypatch):
     """Forking from an AgentRun worker must not inherit unrelated thread locks."""
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
 
     executor = KillablePythonExecutor([], timeout_seconds=1)
     original_active_count = threading.active_count
@@ -181,7 +181,7 @@ def test_killable_executor_uses_spawn_when_fork_is_unavailable(monkeypatch):
     """Windows-style start-method inventories remain runnable via spawn."""
     import multiprocessing
 
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
 
     monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: ["spawn"])
     executor = KillablePythonExecutor([], timeout_seconds=1)
@@ -194,7 +194,7 @@ def test_killable_executor_uses_spawn_when_fork_is_unavailable(monkeypatch):
 
 
 def test_spawn_executor_dispatches_parent_capabilities_without_pickling_tools(monkeypatch):
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
 
     executor = KillablePythonExecutor([], timeout_seconds=1)
     original_active_count = threading.active_count
@@ -225,7 +225,7 @@ def test_executor_worker_does_not_survive_parent_death(tmp_path, force_spawn):
     probe.write_text(
         "import os, sys, threading\n"
         "from pathlib import Path\n"
-        "from core.agent.engine import KillablePythonExecutor\n"
+        "from core.agent.executor_runtime import KillablePythonExecutor\n"
         "if sys.argv[2] == 'spawn':\n"
         "    threading.active_count = lambda: 2\n"
         "if __name__ == '__main__':\n"
@@ -264,27 +264,25 @@ def test_executor_worker_does_not_survive_parent_death(tmp_path, force_spawn):
 
 
 def test_production_executor_selection_fails_closed_without_nsjail(monkeypatch):
-    import core.agent.engine as engine_module
+    import core.agent.executor_runtime as executor_module
 
-    from core.agent.engine import _create_code_executor
-
-    monkeypatch.setattr(engine_module.sys, "platform", "linux")
-    monkeypatch.setattr(engine_module.os, "name", "posix")
-    monkeypatch.setenv("APP_ENV", "production")
-    monkeypatch.setenv("TIM_CODE_EXECUTOR_MODE", "fork")
-    with pytest.raises(RuntimeError, match="TIM_CODE_EXECUTOR_MODE=nsjail"):
-        _create_code_executor([])
+    monkeypatch.setattr(executor_module.sys, "platform", "linux")
+    monkeypatch.setattr(executor_module.os, "name", "posix")
+    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "fork")
+    with pytest.raises(RuntimeError, match="TC_STUDIO_CODE_EXECUTOR_MODE=nsjail"):
+        executor_module._create_code_executor([])
 
 
 def test_non_linux_production_uses_spawn_rpc_with_explicit_warning(monkeypatch, caplog):
-    import core.agent.engine as engine_module
+    import core.agent.executor_runtime as executor_module
 
-    monkeypatch.setattr(engine_module.sys, "platform", "darwin")
-    monkeypatch.setenv("APP_ENV", "production")
-    monkeypatch.setenv("TIM_CODE_EXECUTOR_MODE", "fork")
-    executor = engine_module._create_code_executor([])
+    monkeypatch.setattr(executor_module.sys, "platform", "darwin")
+    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "fork")
+    executor = executor_module._create_code_executor([])
     try:
-        assert isinstance(executor, engine_module.KillablePythonExecutor)
+        assert isinstance(executor, executor_module.KillablePythonExecutor)
         assert executor.force_spawn is True
         executor.send_tools({})
         assert executor._spawn_worker is True
@@ -296,34 +294,34 @@ def test_non_linux_production_uses_spawn_rpc_with_explicit_warning(monkeypatch, 
 
 
 def test_spawn_mode_selects_controlled_executor(monkeypatch):
-    import core.agent.engine as engine_module
+    import core.agent.executor_runtime as executor_module
 
-    monkeypatch.setattr(engine_module.sys, "platform", "darwin")
-    monkeypatch.setenv("APP_ENV", "production")
-    monkeypatch.setenv("TIM_CODE_EXECUTOR_MODE", "spawn")
-    executor = engine_module._create_code_executor([])
+    monkeypatch.setattr(executor_module.sys, "platform", "darwin")
+    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "spawn")
+    executor = executor_module._create_code_executor([])
     try:
-        assert isinstance(executor, engine_module.KillablePythonExecutor)
+        assert isinstance(executor, executor_module.KillablePythonExecutor)
         assert executor.force_spawn is True
     finally:
         executor.close()
 
 
 def test_non_linux_production_rejects_nsjail_mode(monkeypatch):
-    import core.agent.engine as engine_module
+    import core.agent.executor_runtime as executor_module
 
-    monkeypatch.setattr(engine_module.sys, "platform", "darwin")
-    monkeypatch.setenv("APP_ENV", "production")
-    monkeypatch.setenv("TIM_CODE_EXECUTOR_MODE", "nsjail")
+    monkeypatch.setattr(executor_module.sys, "platform", "darwin")
+    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "nsjail")
     with pytest.raises(RuntimeError, match="只支持 Linux 部署"):
-        engine_module._create_code_executor([])
+        executor_module._create_code_executor([])
 
 
 def test_executor_mode_rejects_unknown_value(monkeypatch):
-    from core.agent.engine import _create_code_executor
+    from core.agent.executor_runtime import _create_code_executor
 
-    monkeypatch.setenv("APP_ENV", "development")
-    monkeypatch.setenv("TIM_CODE_EXECUTOR_MODE", "docker")
+    monkeypatch.setenv("TC_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "docker")
     with pytest.raises(RuntimeError, match="fork 或 nsjail"):
         _create_code_executor([])
 
@@ -358,10 +356,10 @@ def test_agent_run_stop_invokes_process_executor_terminator():
 
 
 def test_local_executor_bounds_for_loop_iterations(monkeypatch):
-    from core.agent import engine as engine_module
+    from core.agent import executor_runtime
     from smolagents.local_python_executor import LocalPythonExecutor
 
-    monkeypatch.setattr(engine_module, "MAX_SANDBOX_FOR_ITERATIONS", 3)
+    monkeypatch.setattr(executor_runtime, "MAX_SANDBOX_FOR_ITERATIONS", 3)
     executor = LocalPythonExecutor(additional_authorized_imports=["itertools"], timeout_seconds=2)
     with pytest.raises(Exception, match="for-loop iterations"):
         executor("import itertools\nfor _ in itertools.count():\n    pass")
@@ -595,16 +593,16 @@ def test_batch_json_rejects_scalar_rows():
 
 
 def test_linux_production_allows_only_explicit_unconfined_spawn(monkeypatch, caplog):
-    import core.agent.engine as engine_module
+    import core.agent.executor_runtime as executor_module
 
-    monkeypatch.setattr(engine_module.sys, "platform", "linux")
-    monkeypatch.setattr(engine_module.os, "name", "posix")
-    monkeypatch.setenv("APP_ENV", "production")
-    monkeypatch.setenv("TIM_CODE_EXECUTOR_MODE", "fork")
-    monkeypatch.setenv("ALLOW_UNCONFINED_CODE_EXECUTOR", "true")
-    executor = engine_module._create_code_executor([])
+    monkeypatch.setattr(executor_module.sys, "platform", "linux")
+    monkeypatch.setattr(executor_module.os, "name", "posix")
+    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "fork")
+    monkeypatch.setenv("TC_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR", "true")
+    executor = executor_module._create_code_executor([])
     try:
-        assert isinstance(executor, engine_module.KillablePythonExecutor)
+        assert isinstance(executor, executor_module.KillablePythonExecutor)
         assert executor.force_spawn is True
     finally:
         executor.close()

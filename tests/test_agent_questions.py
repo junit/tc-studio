@@ -538,6 +538,7 @@ def test_ask_user_tool_forwards_normalized_questions_and_records_outcome():
 
 def test_engine_question_requester_refuses_forked_evaluator(monkeypatch, bot_manager):
     import core.agent.engine as module
+    import core.agent.executor_runtime as executor_module
     from core.agent.memory import memory_manager
 
     monkeypatch.setattr(module, "UniversalCloudClient", MagicMock())
@@ -556,8 +557,8 @@ def test_engine_question_requester_refuses_forked_evaluator(monkeypatch, bot_man
     executor = MagicMock()
     executor.state = {}
     executor._in_worker = False
-    monkeypatch.setattr(module, "_create_code_executor", lambda *args, **kwargs: executor)
-    monkeypatch.setattr(module, "_install_sandbox_scope", lambda *args: None)
+    monkeypatch.setattr(executor_module, "_create_code_executor", lambda *args, **kwargs: executor)
+    monkeypatch.setattr(executor_module, "_install_sandbox_scope", lambda *args: None)
     monkeypatch.setattr(memory_manager, "build_hierarchical_context", lambda **kwargs: SimpleNamespace(task_prompt="task"))
     monkeypatch.setattr(memory_manager, "on_turn_completed", lambda **kwargs: None)
     from smolagents.memory import FinalAnswerStep
@@ -578,7 +579,7 @@ def test_engine_question_requester_refuses_forked_evaluator(monkeypatch, bot_man
 
 
 def test_spawn_executor_does_not_charge_question_wait_to_code_budget():
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
     from core.agent.tools import AskUserTool
 
     def slow_user(_request):
@@ -621,7 +622,7 @@ class _FakeJail:
 
 
 def _bare_nsjail_executor(**overrides):
-    from core.agent.engine import NsJailPythonExecutor
+    from core.agent.executor_runtime import NsJailPythonExecutor
     from core.agent.file_capabilities import FileCapabilityBroker
 
     executor = NsJailPythonExecutor.__new__(NsJailPythonExecutor)
@@ -640,10 +641,12 @@ def _bare_nsjail_executor(**overrides):
 
 
 def test_nsjail_lifetime_is_independent_of_step_budget(monkeypatch):
-    from core.agent.engine import DEFAULT_NSJAIL_MAX_LIFETIME_SECONDS, _nsjail_lifetime_seconds
+    from core.agent.executor_runtime import (
+        DEFAULT_NSJAIL_MAX_LIFETIME_SECONDS,
+        _nsjail_lifetime_seconds,
+    )
 
     monkeypatch.delenv("TC_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS", raising=False)
-    monkeypatch.delenv("TIM_NSJAIL_MAX_LIFETIME_SECONDS", raising=False)
     assert _nsjail_lifetime_seconds(30) == DEFAULT_NSJAIL_MAX_LIFETIME_SECONDS == 3600
     monkeypatch.setenv("TC_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS", "900")
     assert _nsjail_lifetime_seconds(30) == 900
@@ -658,7 +661,7 @@ def test_nsjail_lifetime_is_independent_of_step_budget(monkeypatch):
 
 
 def test_nsjail_restarted_worker_receives_tool_proxies_again(monkeypatch):
-    import core.agent.engine as module
+    import core.agent.executor_runtime as module
 
     workers = []
 
@@ -713,7 +716,7 @@ def test_nsjail_restarted_worker_receives_tool_proxies_again(monkeypatch):
 
 @pytest.mark.parametrize("cancel_source", ["terminate", "inherited"])
 def test_cancelled_nsjail_executor_cannot_restart_or_dispatch(monkeypatch, cancel_source):
-    import core.agent.engine as module
+    import core.agent.executor_runtime as module
     from core.runtime_context import capability_cancellation
 
     def must_not_start(*args, **kwargs):
@@ -737,7 +740,7 @@ def test_cancelled_nsjail_executor_cannot_restart_or_dispatch(monkeypatch, cance
 
 
 def test_nsjail_reports_lost_capability_result_without_hiding_the_side_effect():
-    from core.agent.engine import _nsjail_recv, _nsjail_send
+    from core.agent.executor_runtime import _nsjail_recv, _nsjail_send
 
     parent, worker = socket.socketpair()
     process = _FakeJail()
@@ -799,7 +802,7 @@ def test_real_code_agent_question_round_trip_persists_interaction(bot_manager, m
             yield ChatMessageStreamDelta(content=message.content, token_usage=message.token_usage)
 
     monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
-    monkeypatch.delenv("TIM_CODE_EXECUTOR_MODE", raising=False)
+    monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
     monkeypatch.setattr(module, "UniversalCloudClient", MagicMock())
     engine = module.AgentEngine(bot_manager)
     monkeypatch.setattr(engine, "create_model", lambda cfg: ScriptedModel())

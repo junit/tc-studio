@@ -1,11 +1,9 @@
-import json
 from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
 
 from core.extensions import builds as build_module
-from core.extensions import quotas as quota_module
 from core.extensions.build_specs import BuildRequest, PackageBuild
 from core.extensions.builds import BuildCancelled, PackageBuilds
 from core.extensions.quotas import ExtensionQuotaExceeded
@@ -67,44 +65,6 @@ def test_new_subject_cannot_bypass_deployment_quota_through_a_shared_build(build
     with pytest.raises(ExtensionQuotaExceeded, match="元数据记录数"):
         builds.submit(other, request())
     assert builds.list(other) == []
-
-
-def test_build_accounting_upgrade_recounts_existing_rows_once(builds, monkeypatch):
-    specifications = quota_module._specifications
-    build_tables = {"extension_package_builds", "extension_build_intents",
-                    "extension_build_resolutions", "extension_build_artifacts"}
-    with builds.store.connection(write=True) as connection:
-        connection.execute("UPDATE extension_storage_meta SET value='old' WHERE key='accounting-version'")
-    # Re-create the real 1.6 ledger: existing build facts had no triggers or
-    # counters at all. Upgrading must count these facts, not just a marker.
-    with monkeypatch.context() as legacy:
-        legacy.setattr(quota_module, "ACCOUNTING_VERSION", "1.6")
-        legacy.setattr(quota_module, "_specifications",
-                       lambda: [spec for spec in specifications() if spec[0] not in build_tables])
-        builds = PackageBuilds(ExtensionStore(builds.store.path))
-        intent = builds.submit(ALICE, request())
-        job = builds.claim()
-        lock = {"packages": {"node_modules/example": {"version": "1.0.0"}}}
-        builds.save_resolution(job, lock)
-        builds.heartbeat(job, "packaging")
-        builds.finish(job, RUNTIME, {"lock": lock})
-        # A succeeded build with a queued subscriber is still waiting for
-        # publication and must be protected from retention. Make this an
-        # orphaned build before exercising collection.
-        builds.cancel(ALICE, intent["id"])
-        assert builds.store.storage_usage(ALICE, admin=True)["personal"]["records"] == 0
-    reopened = ExtensionStore(builds.store.path)
-    upgraded = reopened.storage_usage(ALICE, admin=True)
-    assert ExtensionStore(builds.store.path).storage_usage(ALICE, admin=True) == upgraded
-    assert upgraded["personal"]["records"] == 1
-    assert upgraded["deployment"]["metadata_bytes"] > len(json.dumps(lock))
-    # Child-delete counters must see their parent scope during collection.
-    reserved = PackageBuilds(reopened).reserve_collection(now=10**12)
-    PackageBuilds(reopened).collected(reserved)
-    remaining = reopened.storage_usage(ALICE, admin=True)
-    assert remaining["personal"]["records"] == 0
-    assert all(value >= 0 for scope in (remaining["personal"], remaining["deployment"])
-               for value in scope.values() if isinstance(value, int))
 
 
 @pytest.mark.parametrize("operation", ["heartbeat", "finish", "fail"])

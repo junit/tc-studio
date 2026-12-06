@@ -62,7 +62,7 @@ def test_app_settings_are_shared_and_audited(tmp_path):
     assert stat.S_IMODE(os.stat(data_dir / "llm_config.json").st_mode) == 0o600
 
 
-def test_history_sqlite_is_authoritative_and_deleted_rows_cannot_resurrect(
+def test_history_sqlite_is_authoritative_and_deleted_rows_stay_deleted(
     tmp_path,
     monkeypatch,
 ):
@@ -71,42 +71,34 @@ def test_history_sqlite_is_authoritative_and_deleted_rows_cannot_resurrect(
     database = tmp_path / "tim.sqlite3"
     storage = tmp_path / "storage"
     results = storage / "batch_results"
-    history = storage / "history.json"
     results.mkdir(parents=True)
     monkeypatch.setattr(task_runner, "IDEMPOTENCY_DB_PATH", str(database))
     monkeypatch.setattr(task_runner, "STORAGE_DIR", str(storage))
     monkeypatch.setattr(task_runner, "RESULTS_DIR", str(results))
-    monkeypatch.setattr(task_runner, "HISTORY_PATH", str(history))
 
-    history.write_text(
-        json.dumps(
-            [
-                {
-                    "task_id": "legacy-task",
-                    "api_id": "legacy_api",
-                    "status": "COMPLETED",
-                    "total": 1,
-                    "success": 1,
-                }
-            ]
-        ),
-        encoding="utf-8",
+    store = task_runner.SqliteTaskStore(str(database))
+    assert store.create_batch_task(
+        {
+            "task_id": "sqlite-task",
+            "api_id": "test_api",
+            "status": "COMPLETED",
+            "total": 1,
+            "success_count": 1,
+        }
     )
     assert task_runner.load_history()[0]["status"] == "COMPLETED"
 
-    store = task_runner.SqliteTaskStore(str(database))
     assert store.update_batch_task(
-        "legacy-task",
+        "sqlite-task",
         status="FAILED",
         success_count=0,
         failed_count=1,
     )
     assert task_runner.load_history()[0]["status"] == "FAILED"
 
-    assert task_runner.delete_history_item("legacy-task") is True
-    assert store.get_batch_task("legacy-task") is None
+    assert task_runner.delete_history_item("sqlite-task") is True
+    assert store.get_batch_task("sqlite-task") is None
     assert task_runner.load_history() == []
-    assert json.loads(history.read_text(encoding="utf-8")) == []
 
 
 def test_save_history_item_does_not_create_legacy_json(tmp_path, monkeypatch):
@@ -114,11 +106,9 @@ def test_save_history_item_does_not_create_legacy_json(tmp_path, monkeypatch):
 
     database = tmp_path / "tim.sqlite3"
     storage = tmp_path / "storage"
-    history = storage / "history.json"
     monkeypatch.setattr(task_runner, "IDEMPOTENCY_DB_PATH", str(database))
     monkeypatch.setattr(task_runner, "STORAGE_DIR", str(storage))
     monkeypatch.setattr(task_runner, "RESULTS_DIR", str(storage / "batch_results"))
-    monkeypatch.setattr(task_runner, "HISTORY_PATH", str(history))
 
     task_runner.save_history_item(
         {
@@ -128,7 +118,6 @@ def test_save_history_item_does_not_create_legacy_json(tmp_path, monkeypatch):
             "total": 0,
         }
     )
-    assert not history.exists()
     assert task_runner.SqliteTaskStore(str(database)).get_batch_task("sqlite-only")
 
 
@@ -247,7 +236,7 @@ def test_nonpersistent_sync_operation_factory_is_used(tmp_path):
     assert final["result"] == {"ok": True}
 
 
-def test_orchestration_events_are_sqlite_first_and_legacy_import_is_one_way(
+def test_orchestration_events_are_sqlite_only_and_legacy_files_are_ignored(
     tmp_path,
 ):
     from core.agent.bot_manager import BotManager
@@ -288,20 +277,17 @@ def test_orchestration_events_are_sqlite_first_and_legacy_import_is_one_way(
         ),
         encoding="utf-8",
     )
-    imported = second.get_orchestrations(limit=10, is_admin=True)
-    assert imported[0]["task"] == "跨实例事件"
-    assert all(item["task"] != "旧事件导入" for item in imported)
+    visible_with_legacy_file = second.get_orchestrations(limit=10, is_admin=True)
+    assert visible_with_legacy_file[0]["task"] == "跨实例事件"
+    assert all(item["task"] != "旧事件导入" for item in visible_with_legacy_file)
 
-    # A non-empty SQLite table prevents a late legacy snapshot from
-    # resurrecting records that were already deleted or superseded.
     connection = sqlite3.connect(first.database_path)
     try:
         connection.execute("DELETE FROM orchestration_events")
         connection.commit()
     finally:
         connection.close()
-    imported_after_empty = second.get_orchestrations(limit=10, is_admin=True)
-    assert imported_after_empty[0]["task"] == "旧事件导入"
+    assert second.get_orchestrations(limit=10, is_admin=True) == []
 
 
 def test_atomic_json_publish_keeps_previous_document_on_serialization_failure(tmp_path):

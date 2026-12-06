@@ -10,7 +10,7 @@ def test_config_path_can_be_moved_to_shared_runtime_directory(tmp_path):
     target = tmp_path / "config.json"
     project_root = Path(__file__).resolve().parents[1]
     environment = dict(os.environ)
-    environment["TIM_CONFIG_PATH"] = str(target)
+    environment["TC_STUDIO_CONFIG_PATH"] = str(target)
     completed = subprocess.run(
         [
             sys.executable,

@@ -1,6 +1,6 @@
 # Skills / MCP 扩展运行说明
 
-技能形态切换与恢复操作见 [迁移说明](SKILL_FORMS_MIGRATION.md)；脚本技能、技能包和 MCP 的当前用法见 [使用指南](SKILLS_AND_MCP_SUPPORT.md)。不保留旧模型工具、技能路由或能力标识别名。
+脚本技能、技能包和 MCP 的当前用法见 [使用指南](SKILLS_AND_MCP_SUPPORT.md)。不保留旧模型工具、技能路由或能力标识别名。
 
 适用：2026-11-15 工作区实现；单机多进程、共享本机 SQLite、不可变 Blob 目录和同一 Docker daemon。
 选型理由见 [开源选型](EXTENSION_OPEN_SOURCE_SELECTION.md)，通过与未验范围见 [实施记录](EXTENSION_IMPLEMENTATION.md)。

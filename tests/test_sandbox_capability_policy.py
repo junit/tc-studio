@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from core.agent.constants import AUTHORIZED_IMPORTS
-from core.agent.engine import KillablePythonExecutor
+from core.agent.executor_runtime import KillablePythonExecutor
 
 
 @pytest.mark.parametrize(

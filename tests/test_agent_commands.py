@@ -460,7 +460,7 @@ def test_http_catalog_requires_authentication(setup, api, monkeypatch):
 
 
 def test_host_side_command_authorization_uses_parent_approval_callback():
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
 
     executor = KillablePythonExecutor([])
     seen = []
@@ -513,7 +513,7 @@ def test_explicit_skill_reaches_real_agent_and_ask_user_round_trip(tmp_path, mon
 
     model = ScriptedModel()
     monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
-    monkeypatch.delenv("TIM_CODE_EXECUTOR_MODE", raising=False)
+    monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
     monkeypatch.setattr(module, "UniversalCloudClient", MagicMock())
     engine = module.AgentEngine(manager)
     monkeypatch.setattr(engine, "create_model", lambda _: model)
@@ -606,7 +606,7 @@ def test_timeout_late_answer_and_markdown_retry_reach_real_question_cards(tmp_pa
 
     monkeypatch.setattr(AgentRun, "request_question", short_first_wait)
     monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
-    monkeypatch.delenv("TIM_CODE_EXECUTOR_MODE", raising=False)
+    monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
     monkeypatch.setattr(module, "UniversalCloudClient", MagicMock())
     engine = module.AgentEngine(manager)
     model = ScriptedModel()

@@ -1,5 +1,4 @@
 import asyncio
-import json
 import os
 import sqlite3
 import sys
@@ -120,9 +119,9 @@ def test_batch_create_returns_503_when_local_sqlite_is_unavailable(monkeypatch):
 
 
 def test_production_fails_closed_when_auth_disabled(monkeypatch):
-    monkeypatch.setenv("APP_ENV", "production")
-    monkeypatch.setenv("AUTH_ENABLED", "false")
-    monkeypatch.delenv("ALLOW_INSECURE_LOCAL_AUTH", raising=False)
+    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.delenv("TC_STUDIO_ALLOW_INSECURE_LOCAL_AUTH", raising=False)
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/services")
     assert response.status_code == 503
@@ -130,34 +129,34 @@ def test_production_fails_closed_when_auth_disabled(monkeypatch):
 
 def test_unrecognized_environment_fails_closed_when_auth_disabled(monkeypatch):
     """未知/拼写错误的环境名（如 qa、preprod、prodcution）不得静默回到本地管理员模式。"""
-    monkeypatch.setenv("APP_ENV", "qa")
-    monkeypatch.setenv("AUTH_ENABLED", "false")
-    monkeypatch.delenv("ALLOW_INSECURE_LOCAL_AUTH", raising=False)
+    monkeypatch.setenv("TC_STUDIO_APP_ENV", "qa")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.delenv("TC_STUDIO_ALLOW_INSECURE_LOCAL_AUTH", raising=False)
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/services")
     assert response.status_code == 503
-    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("TC_STUDIO_APP_ENV", "development")
     auth.reload_auth_settings()
 
 
 def test_missing_auth_environment_fails_closed(monkeypatch):
-    monkeypatch.delenv("APP_ENV", raising=False)
-    monkeypatch.delenv("AUTH_ENABLED", raising=False)
+    monkeypatch.delenv("TC_STUDIO_APP_ENV", raising=False)
+    monkeypatch.delenv("TC_STUDIO_AUTH_ENABLED", raising=False)
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/services")
     assert response.status_code == 503
-    monkeypatch.setenv("APP_ENV", "development")
-    monkeypatch.setenv("AUTH_ENABLED", "false")
+    monkeypatch.setenv("TC_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
 
 def test_blank_auth_enabled_fails_closed(monkeypatch):
-    monkeypatch.setenv("APP_ENV", "development")
-    monkeypatch.setenv("AUTH_ENABLED", " ")
+    monkeypatch.setenv("TC_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", " ")
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/services")
     assert response.status_code == 503
-    monkeypatch.setenv("AUTH_ENABLED", "false")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
 
@@ -252,37 +251,37 @@ def test_regenerate_does_not_duplicate_user_message(monkeypatch, tmp_path):
 
 
 def test_auth_disabled_preserves_local_mode(monkeypatch):
-    monkeypatch.setenv("AUTH_ENABLED", "false")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/services")
     assert response.status_code == 200
 
 
 def test_oidc_mode_rejects_anonymous_api_request(monkeypatch):
-    monkeypatch.setenv("AUTH_ENABLED", "true")
-    monkeypatch.setenv("AUTH_PROVIDER", "oidc")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "true")
+    monkeypatch.setenv("TC_STUDIO_AUTH_PROVIDER", "oidc")
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/services")
     assert response.status_code == 401
     assert response.headers.get("www-authenticate") == "Bearer"
-    monkeypatch.setenv("AUTH_ENABLED", "false")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
 
 def test_archived_task_access_falls_back_to_history(monkeypatch):
-    monkeypatch.setenv("AUTH_ENABLED", "true")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "true")
     auth.reload_auth_settings()
     monkeypatch.setattr(app_module.task_runner, "get_task", lambda _task_id: None)
     monkeypatch.setattr(app_module, "load_history", lambda: [{"task_id": "old-1", "owner_id": "user-1"}])
     result = app_module.require_batch_task("old-1", CurrentUser("user-1", frozenset({"operator"})))
     assert isinstance(result, dict)
     assert result["task_id"] == "old-1"
-    monkeypatch.setenv("AUTH_ENABLED", "false")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
 
 def test_archived_task_denies_wrong_owner(monkeypatch):
-    monkeypatch.setenv("AUTH_ENABLED", "true")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "true")
     auth.reload_auth_settings()
 
 
@@ -300,12 +299,12 @@ def test_history_detail_paginates_result_rows(monkeypatch):
     monkeypatch.setattr(app_module, "load_history", lambda: [{"task_id": "old-2", "owner_id": "user-1"}])
     with pytest.raises(HTTPException):
         app_module.require_batch_task("old-2", CurrentUser("user-2", frozenset({"operator"})))
-    monkeypatch.setenv("AUTH_ENABLED", "false")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
 
 def test_disabled_mode_grants_local_admin_for_sensitive_dependency(monkeypatch):
-    monkeypatch.setenv("AUTH_ENABLED", "false")
+    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/agent/config")
     assert response.status_code == 200
@@ -330,60 +329,6 @@ def test_public_bot_history_is_partitioned(tmp_path):
         assert temp_bot_manager.get_history(bot.id)[0]["content"] == "bob-secret"
     finally:
         runtime_user_id.reset(second)
-
-
-def test_public_bot_legacy_state_is_migrated_per_user(tmp_path, monkeypatch):
-    """Pre-auth public state stays quarantined until an explicit migration."""
-    from apis import agent as agent_api
-    from core.agent.bot_manager import BotManager
-    from core.runtime_context import runtime_user_id
-
-    manager = BotManager(data_dir=str(tmp_path / "data"))
-    bot = manager.create_bot("legacy_public", "公共助手", owner_id=None, visibility="public")
-    legacy_dir = manager._bot_dir(bot.id)
-    os.makedirs(os.path.join(legacy_dir, "uploads"), exist_ok=True)
-    legacy_message = {
-        "id": "legacy-1",
-        "role": "assistant",
-        "content": "历史报告已保留",
-        "metadata": {"attachments": [{"saved_name": "f_1_report.txt", "name": "report.txt"}]},
-        "timestamp": "2026-01-01T00:00:00+00:00",
-    }
-    with open(os.path.join(legacy_dir, "history.json"), "w", encoding="utf-8") as stream:
-        json.dump([legacy_message], stream)
-    with open(os.path.join(legacy_dir, "memory.json"), "w", encoding="utf-8") as stream:
-        json.dump([{"key": "legacy-fact", "content": "历史事实"}], stream)
-    legacy_file = os.path.join(legacy_dir, "uploads", "f_1_report.txt")
-    with open(legacy_file, "w", encoding="utf-8") as stream:
-        stream.write("legacy report")
-
-    monkeypatch_target = runtime_user_id.set("alice")
-    try:
-        assert manager.get_history(bot.id) == []
-        assert manager.list_memories(bot.id) == []
-        assert manager.list_bot_files(bot.id) == []
-        manager.migrate_legacy_state(bot.id, "alice")
-        assert manager.get_history(bot.id)[0]["content"] == "历史报告已保留"
-        assert manager.list_memories(bot.id)[0].key == "legacy-fact"
-        assert manager.list_bot_files(bot.id)[0]["name"] == "f_1_report.txt"
-        partition_file = os.path.join(manager._uploads_dir(bot.id), "f_1_report.txt")
-        assert os.path.isfile(partition_file)
-        # The API file path resolves through the same migrated user partition.
-        monkeypatch.setattr(agent_api, "bot_manager", manager)
-        response = agent_api.get_bot_file(bot.id, "f_1_report.txt")
-        assert response.path == partition_file
-        assert manager.delete_bot_file(bot.id, "f_1_report.txt") is True
-        assert manager.list_bot_files(bot.id) == []
-    finally:
-        runtime_user_id.reset(monkeypatch_target)
-
-    bob_token = runtime_user_id.set("bob")
-    try:
-        assert manager.get_history(bot.id) == []
-        assert manager.list_memories(bot.id) == []
-        assert manager.list_bot_files(bot.id) == []
-    finally:
-        runtime_user_id.reset(bob_token)
 
 
 def test_auth_middleware_keeps_user_context_until_stream_finishes(monkeypatch):

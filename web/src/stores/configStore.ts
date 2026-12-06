@@ -57,7 +57,6 @@ interface ConfigState {
   switchEnvironment: (envId: string) => Promise<boolean>
   saveEnvironment: (env: Partial<Environment>) => Promise<{ success: boolean; data?: Environment; message?: string }>
   deleteEnvironment: (envId: string) => Promise<{ success: boolean; message?: string }>
-  updateConfig: (cfg: Partial<TimConfig>) => Promise<boolean>
   testConnection: (envId?: string, service?: string) => Promise<void>
 }
 
@@ -177,45 +176,10 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     }
   },
 
-  updateConfig: async (partialCfg: Partial<TimConfig>) => {
-    // If activeEnv exists, save to activeEnv
-    const currentActive = get().activeEnv
-    if (currentActive) {
-      const updated = {
-        ...currentActive,
-        ...partialCfg,
-      }
-      const res = await get().saveEnvironment(updated)
-      return res.success
-    }
-
-    // Fallback to legacy /api/config
-    const newConfig = { ...get().config, ...partialCfg }
-    set({ isSaving: true })
-    try {
-      const res = await fetch('/api/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newConfig),
-      })
-      const json = await res.json()
-      if (json.status === 'success') {
-        await get().fetchEnvironments()
-        set({ isSaving: false })
-        return true
-      }
-    } catch (e) {
-      console.error('Save config failed', e)
-    } finally {
-      set({ isSaving: false })
-    }
-    return false
-  },
-
   testConnection: async (envId?: string, service?: string) => {
     set({ isTesting: true, testResult: null })
     try {
-      const res = await fetch('/api/config/test', {
+      const res = await fetch('/api/environments/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -1,6 +1,6 @@
 # 脚本技能、技能包与 MCP：当前使用指南
 
-更新：2026-11-19。架构决定见 [ADR-0004](adr/0004-script-skills-and-skill-packages.md)，本次验证见 [实施与验收](SKILL_FORMS_IMPLEMENTATION.md)，升级及恢复见 [迁移说明](SKILL_FORMS_MIGRATION.md)。
+更新：2026-11-19。架构决定见 [ADR-0004](adr/0004-script-skills-and-skill-packages.md)，本次验证见 [实施与验收](SKILL_FORMS_IMPLEMENTATION.md)。
 本文件描述当前工作区的契约；切换前的调查和阶段记录保存在 [历史归档](SKILLS_AND_MCP_SUPPORT_HISTORY.md)。
 
 ## 三种独立的能力

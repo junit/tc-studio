@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext, suppress
-from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
 import base64
 import json
 import math
@@ -19,7 +18,7 @@ from core.runtime_context import AuthScope
 from .quotas import QuotaPolicy, enforce_quotas, initialize_accounting, offending_usage
 
 _schema_lock = threading.RLock()
-_schema_versions = OrderedDict()
+_initialized_files: set[tuple[str, int, int]] = set()
 
 
 class ExtensionNotFound(ValueError):
@@ -200,174 +199,17 @@ class ExtensionStore:
         self.quota_policy = QuotaPolicy.from_environment()
         self._quota_ready = False
         with _schema_lock, self.connection() as connection:
-            from .quotas import ACCOUNTING_VERSION
-            version = connection.execute("PRAGMA schema_version").fetchone()[0]
             stat = os.stat(self.path)
-            key = (os.getpid(), self.path, stat.st_dev, stat.st_ino)
-            marker = None
-            if _schema_versions.get(key) == (version, ACCOUNTING_VERSION):
-                marker = connection.execute("SELECT value FROM extension_storage_meta WHERE key='accounting-version'").fetchone()
-            if not marker or marker[0] != ACCOUNTING_VERSION:
+            file_key = (self.path, stat.st_dev, stat.st_ino)
+            if file_key not in _initialized_files:
                 connection.executescript(SCHEMA)
                 from .build_schema import SCHEMA as BUILD_SCHEMA
-                self._migrate_build_intents(connection)
                 connection.executescript(BUILD_SCHEMA)
-                self._migrate_audit_names(connection)
                 initialize_accounting(connection)
-                self._migrate_skill_asset_kind(connection)
                 from .package_pins import SCHEMA as PACKAGE_PIN_SCHEMA
                 connection.executescript(PACKAGE_PIN_SCHEMA)
-                from core.skill_migrations import migrate_validation_targets
-                migrate_validation_targets(connection)
-                version = connection.execute("PRAGMA schema_version").fetchone()[0]
-            _schema_versions[key] = (version, ACCOUNTING_VERSION)
-            _schema_versions.move_to_end(key)
-            while len(_schema_versions) > 256:
-                _schema_versions.popitem(last=False)
+                _initialized_files.add(file_key)
         self._quota_ready = True
-
-    @staticmethod
-    def _migrate_skill_asset_kind(connection: sqlite3.Connection) -> None:
-        """Rename the persisted package discriminator once, without changing IDs.
-
-        ``skill`` was the original storage value for Agent Skills packages. It
-        is an internal discriminator, but keeping it would make the split
-        between script skills and skill packages leak back into APIs and
-        policy code. SQLite cannot alter a CHECK constraint in place, so
-        rebuild only this table while foreign-key checks are temporarily
-        disabled. Child rows keep the same asset IDs.
-        """
-        schema = connection.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='extension_assets'"
-        ).fetchone()
-        if not schema or "'skill'" not in schema[0]:
-            return
-        connection.execute("PRAGMA foreign_keys = OFF")
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            # Another process may have migrated while this process waited.
-            schema = connection.execute(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='extension_assets'"
-            ).fetchone()
-            if not schema or "'skill'" not in schema[0]:
-                connection.commit()
-                return
-            definitions = connection.execute(
-                "SELECT sql FROM sqlite_master WHERE tbl_name='extension_assets' "
-                "AND type IN ('index','trigger') AND sql IS NOT NULL"
-            ).fetchall()
-            connection.execute("DROP INDEX IF EXISTS idx_extension_asset_name")
-            connection.execute(
-                """
-                CREATE TABLE extension_assets_new (
-                    id TEXT PRIMARY KEY,
-                    issuer TEXT NOT NULL, tenant_id TEXT NOT NULL, owner_subject TEXT NOT NULL,
-                    kind TEXT NOT NULL CHECK(kind IN ('skill_package','mcp','stdio_template','source')),
-                    name TEXT NOT NULL, visibility TEXT NOT NULL CHECK(visibility IN ('personal','shared')),
-                    config_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
-                    version INTEGER NOT NULL DEFAULT 1, credential_version INTEGER NOT NULL DEFAULT 0,
-                    deleted INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL
-                )
-                """
-            )
-            connection.execute(
-                """
-                INSERT INTO extension_assets_new(
-                    id,issuer,tenant_id,owner_subject,kind,name,visibility,config_json,
-                    enabled,version,credential_version,deleted,created_at,updated_at
-                )
-                SELECT id,issuer,tenant_id,owner_subject,
-                       CASE WHEN kind='skill' THEN 'skill_package' ELSE kind END,
-                       name,visibility,config_json,enabled,version,credential_version,
-                       deleted,created_at,updated_at
-                FROM extension_assets
-                """
-            )
-            connection.execute("DROP TABLE extension_assets")
-            connection.execute("ALTER TABLE extension_assets_new RENAME TO extension_assets")
-            for definition in definitions:
-                connection.execute(definition[0])
-            connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_extension_asset_name "
-                               "ON extension_assets(issuer,tenant_id,owner_subject,kind,name) WHERE deleted=0")
-            with suppress(sqlite3.OperationalError):
-                connection.execute(
-                    "UPDATE extension_audit SET asset_kind='skill_package' WHERE asset_kind='skill'"
-                )
-            if connection.execute("PRAGMA foreign_key_check").fetchone():
-                raise ValueError("技能包迁移外键检查失败")
-            connection.commit()
-        except BaseException:
-            with suppress(Exception):
-                connection.rollback()
-            raise
-        finally:
-            connection.execute("PRAGMA foreign_keys = ON")
-
-    @staticmethod
-    def _migrate_audit_names(connection: sqlite3.Connection) -> None:
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(extension_audit)")}
-        if {"asset_kind", "asset_name"} <= columns:
-            return
-        # Concurrent workers may start against the old schema at the same time.
-        # Recheck under the writer lock; no network or user payload is involved.
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(extension_audit)")}
-            for column in ("asset_kind", "asset_name"):
-                if column not in columns:
-                    connection.execute(f"ALTER TABLE extension_audit ADD COLUMN {column} TEXT")
-            connection.execute(
-                "UPDATE extension_audit SET (asset_kind,asset_name)=(SELECT a.kind,a.name FROM extension_assets a "
-                "WHERE a.id=extension_audit.asset_id AND a.issuer=extension_audit.issuer AND a.tenant_id=extension_audit.tenant_id "
-                "AND (a.owner_subject=extension_audit.owner_subject OR a.visibility='shared')) WHERE asset_kind IS NULL"
-            )
-            connection.commit()
-        except BaseException:
-            connection.rollback()
-            raise
-
-    @staticmethod
-    def _migrate_build_intents(connection: sqlite3.Connection) -> None:
-        """Add target fields used by safe shared-template runtime repair."""
-        if not connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='extension_build_intents'"
-        ).fetchone():
-            return
-        columns = {
-            row[1]
-            for row in connection.execute("PRAGMA table_info(extension_build_intents)")
-        }
-        required = {
-            "intent_kind": "TEXT NOT NULL DEFAULT 'install'",
-            "target_asset_id": "TEXT",
-            "target_version": "INTEGER",
-        }
-        missing = [(column, definition) for column, definition in required.items() if column not in columns]
-        if not missing:
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_build_template_recovery "
-                "ON extension_build_intents(target_asset_id,intent_kind,state)"
-            )
-            return
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            columns = {
-                row[1]
-                for row in connection.execute("PRAGMA table_info(extension_build_intents)")
-            }
-            for column, definition in missing:
-                if column not in columns:
-                    connection.execute(
-                        f"ALTER TABLE extension_build_intents ADD COLUMN {column} {definition}"
-                    )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_build_template_recovery "
-                "ON extension_build_intents(target_asset_id,intent_kind,state)"
-            )
-            connection.commit()
-        except BaseException:
-            connection.rollback()
-            raise
 
     @contextmanager
     def connection(self, *, write: bool = False, accounting_only: bool = False) -> Iterator[sqlite3.Connection]:

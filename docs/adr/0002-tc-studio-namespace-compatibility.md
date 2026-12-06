@@ -1,77 +1,45 @@
-# ADR-0002：TC Studio 命名空间迁移与 TIM 兼容窗口
+# ADR-0002：TC Studio 运行命名空间收口
 
-- 状态：已接受
-- 日期：2026-11-08
-- 范围：应用运行时命名、环境变量、单机 SQLite 默认文件和 systemd 部署路径
+- 状态：已完成
+- 日期：2026-12-06
+- 范围：应用运行时环境变量、SQLite 路径和部署目录
 
 ## 背景
 
-产品品牌已经是 **TC Studio**，但运行时仍有一组历史 `TIM_*` 环境变量、
-`tim.sqlite3` 文件名以及 `/var/lib/tim`、`/etc/tim`、`/opt/tim` 部署路径。
-其中 `TIM` 还是真实的腾讯云即时通信 IM 服务标识，不能把业务标识、API
-目录和服务标签一起改名。
+产品名称已经是 TC Studio。腾讯云即时通信 IM 仍然使用 `TIM` 作为业务标识，
+包括 IM API、`console.tim.qq.com` 和供应商协议字段。
 
-这次迁移的目标是让 TC Studio 成为应用自身命名的唯一新标准，同时保证已经
-运行的单机实例可以继续启动、继续读取已有凭据和 SQLite 数据。
+研发期允许清理旧配置、旧数据库和旧运行目录，因此应用可以直接使用当前命名空间，
+无需在运行期继续识别旧部署。
 
 ## 决策
 
-### 1. 新命名空间
+应用自有运行配置统一使用 `TC_STUDIO_*` 前缀。常用配置包括：
 
-应用自有运行配置统一使用 `TC_STUDIO_*` 前缀：
+- `TC_STUDIO_DATABASE_URL`
+- `TC_STUDIO_SQLITE_PATH`
+- `TC_STUDIO_CONFIG_PATH`
+- `TC_STUDIO_DATA_DIR`
+- `TC_STUDIO_STORAGE_DIR`
+- `TC_STUDIO_RESULTS_DIR`
+- `TC_STUDIO_APP_ENV`
+- `TC_STUDIO_AUTH_ENABLED`
+- `TC_STUDIO_AUTH_PROVIDER`
+- `TC_STUDIO_AUTH_REQUIRED_ROLE`
+- `TC_STUDIO_CODE_EXECUTOR_MODE`
+- `TC_STUDIO_NSJAIL_*`
+- `TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS`
+- `TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS`
 
-| 旧名称 | 新名称 |
-| --- | --- |
-| `TIM_DATABASE_URL` | `TC_STUDIO_DATABASE_URL` |
-| `TIM_SQLITE_PATH` | `TC_STUDIO_SQLITE_PATH` |
-| `TIM_CONFIG_PATH` | `TC_STUDIO_CONFIG_PATH` |
-| `TIM_DATA_DIR` | `TC_STUDIO_DATA_DIR` |
-| `TIM_STORAGE_DIR` | `TC_STUDIO_STORAGE_DIR` |
-| `TIM_RESULTS_DIR` | `TC_STUDIO_RESULTS_DIR` |
-| `TIM_HISTORY_PATH` | `TC_STUDIO_HISTORY_PATH` |
-| `TIM_CODE_EXECUTOR_MODE` | `TC_STUDIO_CODE_EXECUTOR_MODE` |
-| `TIM_NSJAIL_BIN` | `TC_STUDIO_NSJAIL_BIN` |
-| `TIM_NSJAIL_ROOT` | `TC_STUDIO_NSJAIL_ROOT` |
-| `TIM_NSJAIL_PYTHON` | `TC_STUDIO_NSJAIL_PYTHON` |
-| `TIM_NSJAIL_SECCOMP_POLICY` | `TC_STUDIO_NSJAIL_SECCOMP_POLICY` |
-| `TIM_NSJAIL_RLIMIT_AS_MB` | `TC_STUDIO_NSJAIL_RLIMIT_AS_MB` |
-| `TIM_NSJAIL_RLIMIT_NOFILE` | `TC_STUDIO_NSJAIL_RLIMIT_NOFILE` |
-| `TIM_NSJAIL_RLIMIT_NPROC` | `TC_STUDIO_NSJAIL_RLIMIT_NPROC` |
-| `TIM_SDKAPPID` | `TC_STUDIO_SDKAPPID` |
-| `TIM_SECRET_KEY` | `TC_STUDIO_SECRET_KEY` |
-| `TIM_USERSIG` | `TC_STUDIO_USERSIG` |
-| `ALLOW_UNCONFINED_CODE_EXECUTOR` | `TC_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR` |
-| `APP_ENV` | `TC_STUDIO_APP_ENV` |
-| `AUTH_ENABLED` | `TC_STUDIO_AUTH_ENABLED` |
-| `ALLOW_INSECURE_LOCAL_AUTH` | `TC_STUDIO_ALLOW_INSECURE_LOCAL_AUTH` |
-| `CORS_ALLOWED_ORIGINS` | `TC_STUDIO_CORS_ALLOWED_ORIGINS` |
-| `ALLOW_PRIVATE_MODEL_HOSTS` | `TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS` |
-| `LOCAL_MODEL_ALLOWED_PORTS` | `TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS` |
+运行期只读取这些当前变量。`TIM_*`、无前缀旧变量以及旧数据库路径不会被自动发现、
+转换或导入。直接启动 `app.py` 时，程序只会为缺失的 `TC_STUDIO_APP_ENV` 和
+`TC_STUDIO_AUTH_ENABLED` 写入本地开发默认值。
 
-新变量存在时始终优先。旧变量只作为读取兼容，不会被程序自动写回、覆盖或
-转换；新旧同时存在且值不同，程序使用新值并记录不含配置值的告警。
+`TIM` 作为即时通信 IM 的业务代码、接口标签、供应商域名和目录文件名继续保留。
+OIDC 的 `OIDC_ISSUER_URL`、`OIDC_AUDIENCE`、`OIDC_CLIENT_ID` 和 `OIDC_JWKS_URL`
+属于外部身份系统契约，继续使用外部约定的名称。
 
-`TIM_*` 只有在这里表示应用运行配置时才属于旧命名。`TIM` 作为即时通信
-IM 的业务代码、接口标签、域名 `console.tim.qq.com` 和目录文件名仍然保留。
-
-### 2. SQLite 文件名
-
-全新安装的默认主库名改为：
-
-```text
-storage/tc_studio.sqlite3
-```
-
-如果默认位置只有旧的 `storage/tim.sqlite3`，应用继续使用旧文件并记录迁移
-提示。若新旧文件同时存在，应用只使用 `tc_studio.sqlite3`，不会自动合并、
-覆盖或删除 `tim.sqlite3`。这是为了避免两个 SQLite 文件同时写入造成事实分叉。
-
-指定了 `TC_STUDIO_DATABASE_URL` 或 `TC_STUDIO_SQLITE_PATH` 时，显式路径优先；
-对应的旧 `TIM_*` 变量仍然可用。
-
-### 3. 部署路径
-
-新部署使用：
+部署使用以下目录约定：
 
 ```text
 /opt/tc-studio
@@ -80,30 +48,18 @@ storage/tc_studio.sqlite3
 tc-studio-api@.service
 ```
 
-旧的 `tim-api@.service`、`/opt/tim`、`/var/lib/tim` 和 `/etc/tim/tim.env`
-保留为兼容部署边界。旧服务不应与新服务同时指向同一个 SQLite 文件，迁移时
-应先停旧服务、备份并验真，再切换到新服务。
+应用不会自动发现或合并 `tim.sqlite3`。清理旧数据后，当前 SQLite schema 直接创建
+`tc_studio.sqlite3` 和当前运行目录。
 
-## 不采用的方案
+## 清理结果
 
-- 不在启动时自动复制或重命名 SQLite。自动复制会产生两个看似都有效的主库，
-  之后的写入无法合并。
-- 不把所有包含 `TIM` 的代码标识符改成 `TC_STUDIO`。即时通信 IM 的 API、
-  `TIM` 标签和腾讯云域名是业务事实，不是应用命名空间。
-- 不把 OIDC 的 `aud` 值自动从 `tim-studio` 改成 `tc-studio`。Audience 是
-  身份提供方和部署方共同约定的安全配置，必须单独变更并重新验签。
+- 删除 `TIM_*` 和无前缀变量读取回退。
+- 删除旧 namespace 自动迁移脚本和旧迁移测试。
+- 更新 Docker、Compose、脚本、测试和运行手册，只保留 `TC_STUDIO_*`。
+- 保留腾讯云 IM 的 `TIM` 业务标识和外部供应商协议。
 
-## 验证要求
+## 验证
 
-- 新变量单独设置时能启动并使用指定路径。
-- 只有旧变量时仍能启动，并产生迁移告警。
-- 新旧变量冲突时新变量胜出，日志不包含密钥值。
-- 只有旧 SQLite 文件时不会创建第二个主库。
-- 新旧 SQLite 同时存在时不会自动合并。
-- 新 systemd 模板使用 TC Studio 路径，旧模板仍保持旧路径兼容。
-
-## 迁移窗口
-
-本兼容窗口至少覆盖一个完整发布周期。实际删除 `TIM_*` 读取和旧部署模板
-前，必须先检查生产环境变量、systemd unit、容器编排文件和备份脚本，并完成
-一次可恢复演练。
+- canonical namespace 测试确认只读取 `TC_STUDIO_*`。
+- 本地开发启动测试确认默认值只写入 canonical 变量。
+- SQLite 和多进程验收脚本只使用 canonical 路径变量。

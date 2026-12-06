@@ -186,7 +186,8 @@ def test_reviewed_extension_binds_all_contexts_without_executor_changes(manager)
         with CapabilitySession(CapabilityContext("default_assistant", manager, TimClient(), kind=kind, snapshot=snapshot)) as session:
             assert session.scope["render_sample"]("hi") == {"sample": "hi"}
             if kind != "script_skill":
-                from core.agent.engine import KillablePythonExecutor, _install_sandbox_scope
+                from core.agent.executor_runtime import _install_sandbox_scope
+                from core.agent.executor_runtime import KillablePythonExecutor
                 executor = KillablePythonExecutor([], force_spawn=True, timeout_seconds=3)
                 try:
                     _install_sandbox_scope(SimpleNamespace(python_executor=executor, state={}), session.scope)
@@ -224,7 +225,7 @@ def execute(save_file, create_pdf_report):
 
 
 @pytest.mark.parametrize("code", [
-    "result = cloud_call('probe', {})", "result = tim_call('probe', {})", "result = live_call('probe', {})",
+    "result = cloud_call('probe', {})", "result = im_call('probe', {})", "result = live_call('probe', {})",
     "result = cloud_client.invoke_api('probe', {})", "result = tim_client('probe', {})",
 ])
 def test_skill_worker_cannot_use_disabled_cloud_aliases_or_legacy_clients(manager, code):
@@ -247,10 +248,11 @@ def test_standalone_skill_cannot_run_when_skills_disabled_and_rejects_array_args
 
 def test_stream_and_delegate_cleanup_when_agent_constructor_fails(manager, monkeypatch):
     import core.agent.engine as engine_module
+    import core.agent.executor_runtime as executor_module
     engine = AgentEngine(manager)
     monkeypatch.setattr(engine, "create_model", lambda _cfg: object())
     closed = []
-    original_factory = engine_module._create_code_executor
+    original_factory = executor_module._create_code_executor
 
     def factory(*args, **kwargs):
         executor = original_factory(*args, **kwargs)
@@ -264,7 +266,7 @@ def test_stream_and_delegate_cleanup_when_agent_constructor_fails(manager, monke
     def fail(**_kwargs):
         raise RuntimeError("synthetic constructor failure")
 
-    monkeypatch.setattr(engine_module, "_create_code_executor", factory)
+    monkeypatch.setattr(executor_module, "_create_code_executor", factory)
     monkeypatch.setattr(engine_module, "CodeAgent", fail)
     events = list(engine.run_agent_stream("default_assistant", "probe"))
     assert events[-1]["event"] == "error"

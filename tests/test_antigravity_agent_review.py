@@ -43,6 +43,7 @@ def manager(tmp_path):
 @pytest.fixture
 def agent_harness(manager, monkeypatch):
     import core.agent.engine as module
+    import core.agent.executor_runtime as executor_module
     from core.agent.memory import memory_manager
 
     monkeypatch.setattr(module, "UniversalCloudClient", MagicMock())
@@ -59,8 +60,8 @@ def agent_harness(manager, monkeypatch):
     monkeypatch.setattr(module, "CapabilitySession", lambda *args, **kwargs: capabilities)
     executor = MagicMock()
     executor.state = {}
-    monkeypatch.setattr(module, "_create_code_executor", lambda *args, **kwargs: executor)
-    monkeypatch.setattr(module, "_install_sandbox_scope", lambda *args: None)
+    monkeypatch.setattr(executor_module, "_create_code_executor", lambda *args, **kwargs: executor)
+    monkeypatch.setattr(executor_module, "_install_sandbox_scope", lambda *args: None)
     monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(memory_manager, "build_hierarchical_context", lambda **kwargs: SimpleNamespace(task_prompt="task"))
     monkeypatch.setattr(memory_manager, "on_turn_completed", lambda **kwargs: None)
@@ -257,9 +258,9 @@ def test_deleting_missing_upload_removes_metadata_and_releases_quota(manager):
                               stored_name="f_missing_report.txt", content_type="text/plain",
                               size_bytes=10, sha256=None)
     scope = manager._metadata_scope(bot_id)
-    assert manager.metadata_store.find_file(bot_id, "report.txt", **scope)
-    assert manager.delete_bot_file(bot_id, "report.txt")
-    assert manager.metadata_store.find_file(bot_id, "report.txt", **scope) is None
+    assert manager.metadata_store.find_file(bot_id, "f_missing_report.txt", **scope)
+    assert manager.delete_bot_file(bot_id, "f_missing_report.txt")
+    assert manager.metadata_store.find_file(bot_id, "f_missing_report.txt", **scope) is None
 
 
 def test_suffix_upload_deletion_cleans_metadata(manager):
@@ -270,67 +271,9 @@ def test_suffix_upload_deletion_cleans_metadata(manager):
     path.write_text("synthetic")
     manager.register_bot_file(bot_id, file_id="suffix-file", original_name="different.txt",
                               stored_name=stored_name, content_type="text/plain", size_bytes=9, sha256=None)
-    assert manager.delete_bot_file(bot_id, "report.txt")
+    assert manager.delete_bot_file(bot_id, stored_name)
     assert not path.exists()
     assert manager.metadata_store.list_files(bot_id, **manager._metadata_scope(bot_id)) == []
-
-
-def legacy_rag_database(*, repaired=False):
-    connection = sqlite3.connect(":memory:")
-    connection.row_factory = sqlite3.Row
-    key = "" if repaired else "PRIMARY KEY"
-    connection.executescript(f"""
-        CREATE TABLE bots (bot_id TEXT PRIMARY KEY);
-        INSERT INTO bots VALUES ('a'), ('b');
-        CREATE TABLE rag_documents (
-            document_id TEXT {key}, bot_id TEXT NOT NULL, issuer TEXT, tenant_id TEXT,
-            owner_subject TEXT, name TEXT, blob_uri TEXT, status TEXT, version INTEGER,
-            metadata_json TEXT, created_at TEXT, updated_at TEXT
-        );
-        CREATE TABLE rag_chunks (
-            document_id TEXT NOT NULL, chunk_index INTEGER, content TEXT,
-            metadata_json TEXT, created_at TEXT,
-            PRIMARY KEY (document_id, chunk_index)
-        );
-    """)
-    return connection
-
-
-def legacy_document(connection, doc_id, bot_id):
-    connection.execute("INSERT INTO rag_documents VALUES (?, ?, 'issuer', 'tenant', 'owner', ?, NULL, 'ready', 1, '{}', 'now', 'now')",
-                       (doc_id, bot_id, f"{doc_id}.txt"))
-
-
-def test_supported_legacy_rag_schema_prevents_duplicate_ids_and_migrates_safely():
-    from core.persistence import _migrate_rag_documents_to_scoped_keys
-    with legacy_rag_database() as connection:
-        legacy_document(connection, "shared-id", "a")
-        with pytest.raises(sqlite3.IntegrityError):
-            legacy_document(connection, "shared-id", "b")
-        legacy_document(connection, "second-id", "b")
-        connection.execute("INSERT INTO rag_chunks VALUES ('shared-id', 0, 'only a', '{}', 'now')")
-        connection.execute("INSERT INTO rag_chunks VALUES ('second-id', 0, 'only b', '{}', 'now')")
-        connection.commit()
-        _migrate_rag_documents_to_scoped_keys(connection)
-        _migrate_rag_documents_to_scoped_keys(connection)
-        rows = connection.execute("SELECT d.bot_id, c.content FROM rag_documents d JOIN rag_chunks c USING(document_key) ORDER BY d.bot_id").fetchall()
-        assert [tuple(row) for row in rows] == [("a", "only a"), ("b", "only b")]
-        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-
-
-@pytest.mark.parametrize("second_bot", ["a", "b"])
-def test_ambiguous_repaired_legacy_rag_fails_without_reassigning_chunks(second_bot):
-    from core.persistence import _migrate_rag_documents_to_scoped_keys
-    with legacy_rag_database(repaired=True) as connection:
-        legacy_document(connection, "shared-id", "a")
-        legacy_document(connection, "shared-id", second_bot)
-        connection.execute("INSERT INTO rag_chunks VALUES ('shared-id', 0, 'ambiguous ownership', '{}', 'now')")
-        connection.commit()
-        with pytest.raises(ValueError, match="重复文档标识"):
-            _migrate_rag_documents_to_scoped_keys(connection)
-        assert connection.execute("SELECT COUNT(*) FROM rag_documents").fetchone()[0] == 2
-        assert connection.execute("SELECT content FROM rag_chunks").fetchone()[0] == "ambiguous ownership"
-        assert not connection.execute("SELECT 1 FROM sqlite_master WHERE name LIKE '%_v2'").fetchall()
 
 
 def test_zip_export_uses_published_files_and_original_names(manager, monkeypatch):

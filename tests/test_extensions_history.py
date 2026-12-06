@@ -5,7 +5,6 @@ from core.auth import CurrentUser
 from core.extensions.inputs import McpInputs
 from core.extensions.observation_store import McpActivities
 from core.extensions.marketplace import MarketNetworkError
-from core.extensions.store import ExtensionStore
 from tests.test_extensions_api import client as api_client
 
 client = api_client
@@ -143,23 +142,6 @@ def test_history_keeps_safe_asset_name_and_type_after_physical_asset_collection(
     page = http.get("/api/extensions/history?family=mcp").json()
     assert len(page["records"]) == 2
     assert all(item["asset_name"] == "Retained audit name" and item["kind"] == "mcp" and item["asset_status"] == "unavailable" for item in page["records"])
-
-
-def test_history_migrates_old_audit_schema_and_backfill_respects_full_identity(client):
-    _http, actor, _manager, service = client
-    scope, store = actor[0].auth_scope, service.store
-    asset = service.save_mcp(scope, name="Historical name", config={"url": "https://example.org/mcp"})
-    with store.connection(write=True) as connection:
-        connection.execute("ALTER TABLE extension_audit DROP COLUMN asset_kind")
-        connection.execute("ALTER TABLE extension_audit DROP COLUMN asset_name")
-        connection.execute("INSERT INTO extension_audit(issuer,tenant_id,owner_subject,asset_id,action,created_at) VALUES('other-issuer',?,?,?,'save',?)",
-                           (scope.tenant_id, scope.subject, asset["id"], time.time()))
-    upgraded = ExtensionStore(store.path)
-    assert upgraded.list_history(scope)["records"][0]["asset_name"] == "Historical name"
-    with upgraded.connection() as connection:
-        foreign = connection.execute("SELECT asset_kind,asset_name FROM extension_audit WHERE issuer='other-issuer'").fetchone()
-        assert tuple(foreign) == (None, None)
-    assert ExtensionStore(store.path).list_history(scope) == upgraded.list_history(scope)
 
 
 def test_market_network_error_api_is_structured_and_does_not_echo_query_or_network_details(client, monkeypatch):

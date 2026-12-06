@@ -3,7 +3,8 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from core.agent.bot_manager import BotManager
-from core.agent.engine import AgentEngine, _confined_open, _save_generated_file
+from core.agent.engine import AgentEngine
+from core.agent.file_workspace import _confined_open, _save_generated_file
 from core.agent.generated_files import GeneratedFileSession
 from core.agent.rag_manager import RagManager
 from core.auth import CurrentUser

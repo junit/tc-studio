@@ -190,7 +190,7 @@ TC Studio 的智能体并非传统打字聊天的对话机器人，而是**以�
 │   ├── sync_task_manager.py          # 文档/目录同步任务的持久化状态机
 │   ├── doc_syncer.py                 # 官方文档抓取与解析引擎
 │   └── tree_syncer.py                # 官方目录树在线同步引擎
-├── data/                             # Blob/文件层与旧格式迁移源
+├── data/                             # Blob/文件层
 │   ├── bots/<bot>/uploads/           # 上传原件与生成文件
 │   ├── bots/<bot>/knowledge/files/   # RAG 原始文档
 │   ├── bots/<bot>/script_skills/*.py # 不可变脚本源码（公共智能体按身份分区）
@@ -209,7 +209,6 @@ TC Studio 的智能体并非传统打字聊天的对话机器人，而是**以�
 │   └── assets/                       # 编译后的极轻 JS/CSS 单包
 ├── storage/                          # 本地运行期存储
 │   ├── tc_studio.sqlite3             # 统一 SQLite 主库（运行期生成）
-│   ├── tim.sqlite3                   # 旧版主库（仅兼容发现，不与新库合并）
 │   ├── batch_results/                 # 大型批处理结果正文（JSONL/Blob）
 │   ├── docs/                         # 官方全量 427+ API 离线结构化文档库 (JSON)
 │   ├── catalogs/                     # 运行期目录覆盖（同步任务写入，发布包目录保持只读）
@@ -345,7 +344,7 @@ TC_STUDIO_APP_ENV=development TC_STUDIO_AUTH_ENABLED=false uv run --locked pytho
 - **通义千问 / OpenAI / vLLM / 兼容服务**：
   - 填入对应 Base URL、API Key 与 Model Name 即可，支持点击动态探测下拉列表一键匹配。
 
-企业局域网中的 Ollama、vLLM 或 OpenAI 兼容模型默认仍会被出站 SSRF 守卫拦截。部署方明确批准后，可用逗号分隔的精确主机名、IP 或 CIDR 配置 `TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS`，例如 `TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS=10.20.0.15,gpu.internal,192.168.20.0/24`；域名解析到的所有地址都必须是私有地址，通配符和 `host:port` 不受支持。Ollama 以外的端口可另用 `TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS` 配置。旧的无前缀变量仍兼容读取。
+企业局域网中的 Ollama、vLLM 或 OpenAI 兼容模型默认仍会被出站 SSRF 守卫拦截。部署方明确批准后，可用逗号分隔的精确主机名、IP 或 CIDR 配置 `TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS`，例如 `TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS=10.20.0.15,gpu.internal,192.168.20.0/24`；域名解析到的所有地址都必须是私有地址，通配符和 `host:port` 不受支持。Ollama 以外的端口可另用 `TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS` 配置。
 
 > 💡 **代理/TUN 模式免配置支持 (Out-of-the-Box)**：若本地开启了 Clash / Surge / Shadowrocket 等代理客户端的 TUN 增强模式（Fake-IP），公网域名可能会被操作系统映射为 `198.18.0.0/15` 保留网段。系统已内置主流官方大模型域名（DeepSeek、通义千问、OpenAI、Anthropic、Moonshot、Zhipu、SiliconFlow 等）在 Fake-IP 下的自动信任与放行，**无需配置任何环境变量，开箱即用**。`TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS` 仅用于企业局域网内的自建内网服务器。
 
@@ -389,7 +388,7 @@ pytest
 
 ## 🔐 可插拔企业级认证（本地开发 / OIDC / Keycloak / Authentik）
 
-系统提供可插拔鉴权机制，并对缺失配置 fail-closed。必须显式设置 `TC_STUDIO_APP_ENV` 与 `TC_STUDIO_AUTH_ENABLED`；本地开发可设置 `TC_STUDIO_APP_ENV=development`、`TC_STUDIO_AUTH_ENABLED=false`，生产环境必须设置 `TC_STUDIO_APP_ENV=production`、`TC_STUDIO_AUTH_ENABLED=true` 以及完整 OIDC 配置。旧的 `APP_ENV`、`AUTH_ENABLED` 和 `ALLOW_INSECURE_LOCAL_AUTH` 仍兼容读取，任何未配置环境变量或非本地环境关闭认证的请求都会被拒绝。
+系统提供可插拔鉴权机制，并对缺失配置 fail-closed。必须显式设置 `TC_STUDIO_APP_ENV` 与 `TC_STUDIO_AUTH_ENABLED`；本地开发可设置 `TC_STUDIO_APP_ENV=development`、`TC_STUDIO_AUTH_ENABLED=false`，生产环境必须设置 `TC_STUDIO_APP_ENV=production`、`TC_STUDIO_AUTH_ENABLED=true` 以及完整 OIDC 配置。任何未配置环境变量或非本地环境关闭认证的请求都会被拒绝。
 
 ### 1. 环境变量配置指南
 
@@ -409,7 +408,7 @@ export OIDC_CLIENT_ID=tim-studio
 
 # 可选：自定义 JWKS 公钥验签端点（默认自动取 Keycloak 标准端点）
 export OIDC_JWKS_URL=https://sso.example.com/realms/ops/protocol/openid-connect/certs
-# 旧 AUTH_PROVIDER / TIM_AUTH_PROVIDER 仍兼容读取；OIDC_* 名称保持外部身份系统契约
+# OIDC_* 名称属于外部身份系统契约，保持原名
 
 # 启动服务
 uv run --locked --no-dev uvicorn app:app --host 0.0.0.0 --port 8000 --workers 1
@@ -421,7 +420,7 @@ uv run --locked --no-dev uvicorn app:app --host 0.0.0.0 --port 8000 --workers 1
 
 模块导入集合由 `sandbox_policy.py` 显式固定；`run_script_skill` 与技能包 Python 共享受控执行基础设施，各自的 Runner 负责权限、契约和资源边界。
 脚本技能用于当前智能体的个人自动化，技能包用于 SKILL.md 多文件复用；模型工具、能力开关和安装流程各自独立。
-当前入口见 [技能与 MCP 使用指南](docs/SKILLS_AND_MCP_SUPPORT.md)，破坏性命名切换见 [迁移说明](docs/SKILL_FORMS_MIGRATION.md)。
+当前入口见 [技能与 MCP 使用指南](docs/SKILLS_AND_MCP_SUPPORT.md)。
 文件、PDF、云 API、受控网页读取等统一由能力目录注册，按声明的上下文绑定到主会话、协同和技能 worker。
 网页读取默认关闭；管理员可在网络访问中选择指定网站或所有公网 HTTPS，配置允许/拒绝域名及子域通配。仅 HTTPS/443，通过固定连接地址的 TLS 和可终止网络进程执行，
 不跟随跳转、不下载文件、不携带凭据；并发和分钟配额通过 SQLite 跨服务进程共享。
@@ -465,9 +464,9 @@ export TC_STUDIO_NSJAIL_SECCOMP_POLICY=/opt/tc-studio/nsjail-python.policy
 uv run --locked --no-dev uvicorn app:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-nsjail worker 只接收工具名和 RPC 代理；云客户端、BotManager、AgentEngine 以及审批回调留在父进程。nsjail profile 应将应用代码与 Python 运行时以只读方式挂载，将 `/tmp` 设为临时文件系统，启用网络、PID/IPC/UTS 命名空间隔离，并设置 CPU、地址空间、文件描述符和墙钟时间上限。`TC_STUDIO_NSJAIL_SECCOMP_POLICY` 是宿主机上的 Kafel 策略文件路径。nsjail 的 `--time_limit` 与 `RLIMIT_CPU` 限制的是整个常驻 worker 的寿命，由 `TC_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS` 控制（默认 3600 秒，不能小于单步执行上限加 5 秒）；单步代码超时由父进程计时，等待人工审批或回答提问的时间不计入单步上限。worker 到期退出后，下一步会自动重启并重新下发工具代理；若能力已执行但结果未能送回，模型会收到“该调用可能已经执行”的提示。未安装 nsjail、未配置 rootfs 或缺少 seccomp 策略时，生产请求会 fail-closed；旧的 `TIM_NSJAIL_*` 变量仍可兼容读取。
+nsjail worker 只接收工具名和 RPC 代理；云客户端、BotManager、AgentEngine 以及审批回调留在父进程。nsjail profile 应将应用代码与 Python 运行时以只读方式挂载，将 `/tmp` 设为临时文件系统，启用网络、PID/IPC/UTS 命名空间隔离，并设置 CPU、地址空间、文件描述符和墙钟时间上限。`TC_STUDIO_NSJAIL_SECCOMP_POLICY` 是宿主机上的 Kafel 策略文件路径。nsjail 的 `--time_limit` 与 `RLIMIT_CPU` 限制的是整个常驻 worker 的寿命，由 `TC_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS` 控制（默认 3600 秒，不能小于单步执行上限加 5 秒）；单步代码超时由父进程计时，等待人工审批或回答提问的时间不计入单步上限。worker 到期退出后，下一步会自动重启并重新下发工具代理；若能力已执行但结果未能送回，模型会收到“该调用可能已经执行”的提示。未安装 nsjail、未配置 rootfs 或缺少 seccomp 策略时，生产请求会 fail-closed。
 
-macOS/Windows 生产环境没有本项目支持的 nsjail 部署契约。此时应显式设置 `TC_STUDIO_CODE_EXECUTOR_MODE=spawn`；历史配置 `fork` 也会被强制切换为 spawn + JSON RPC，并在启动时记录安全警告：子进程只拿工具名称和代理，真实工具调用留在父进程，超时、父死通知和进程树回收仍有效。该路径**不提供 nsjail 的操作系统级隔离**，没有 seccomp、namespace 或 rootfs 边界，不能宣称等同于沙箱；面向公网或高风险租户的生产部署应迁移到 Linux `nsjail`。旧的 `TIM_CODE_EXECUTOR_MODE` 仍可兼容读取。
+macOS/Windows 生产环境没有本项目支持的 nsjail 部署契约。此时应显式设置 `TC_STUDIO_CODE_EXECUTOR_MODE=spawn`；该路径使用 spawn + JSON RPC，子进程只拿工具名称和代理，真实工具调用留在父进程，超时、父死通知和进程树回收仍有效。该路径**不提供 nsjail 的操作系统级隔离**，没有 seccomp、namespace 或 rootfs 边界，不能宣称等同于沙箱；面向公网或高风险租户的生产部署应迁移到 Linux `nsjail`。
 
 ### 3. RBAC 角色与权限矩阵
 
@@ -482,8 +481,8 @@ macOS/Windows 生产环境没有本项目支持的 nsjail 部署契约。此时�
 ### 4. 生产部署与单点登录（SSO）接入推荐
 
 TC Studio 前端为纯静态轻量单页应用（SPA），支持在请求头中自动携带 `Authorization: Bearer <token>`：
-* **Token 注入**：前端加载时会自动读取 `sessionStorage` 中的 `tc_studio_access_token`；
-  升级期间也会兼容读取旧的 `tim_access_token`，并附加到所有同源 `/api/` 请求中；
+* **Token 注入**：前端加载时会自动读取 `sessionStorage` 中的 `tc_studio_access_token`，
+  并附加到所有同源 `/api/` 请求中；
 * **生产推荐架构**：TC Studio 本身不内置 OAuth 授权码重定向页面。生产环境推荐前置部署 **[oauth2-proxy](https://oauth2-proxy.github.io/oauth2-proxy/)**、API 网关（如 APISIX/Traefik）或企业反向代理：
   ```text
   [ 浏览器客户端 ]
@@ -520,22 +519,20 @@ TC Studio 前端为纯静态轻量单页应用（SPA），支持在请求头中�
 当前单机阶段默认使用 `storage/tc_studio.sqlite3` 作为统一 SQLite 主库，也可以通过
 `TC_STUDIO_DATABASE_URL=sqlite:////var/lib/tc-studio/tc_studio.sqlite3` 指定持久化路径；
 生产环境可通过 `TC_STUDIO_CONFIG_PATH=/var/lib/tc-studio/config.json` 把带凭据配置放在
-受限运行期目录。旧版 `storage/batch_idempotency.sqlite3` 会自动导入主库并保留源文件。
+受限运行期目录。
 
-应用自有运行配置统一使用 `TC_STUDIO_*` 命名空间。旧的 `TIM_*` 变量仍按兼容优先级读取：
-新变量优先，旧变量仅在新变量缺失时生效；冲突时只记录变量名，不记录密钥值。默认位置
-只有 `storage/tim.sqlite3` 时，应用会继续使用旧库并提示迁移；新旧数据库同时存在时只使用
-`tc_studio.sqlite3`，不会自动合并或删除旧库。完整变量对照、数据库复制和回滚步骤见
-[TC Studio 命名空间迁移说明](docs/operations/tc-studio-namespace-migration.md)。
+应用自有运行配置只使用 `TC_STUDIO_*` 命名空间。应用只使用 `tc_studio.sqlite3` 或显式配置的
+SQLite 路径，不会发现、合并或导入旧数据库。研发期可以直接清理旧数据库、旧 JSON 和旧运行目录，
+重新启动后由当前 schema 和默认目录建立空环境。
 
-BOT/RAG 和协同流水的结构化元数据已经 SQLite-first：BOT 定义、owner/visibility、长期记忆、会话摘要、会话消息、技能元数据、文件引用、RAG 文档、chunks、跨 BOT 协同事件都由 SQLite 保存和读取。新写入不会创建新的 `bot.json`、`memory.json`、`history.json`、`history.jsonl`、`session_summary.json`、技能 JSON、`docs.json`、`chunks.json` 或 `orchestrations.json`；旧 JSON/JSONL 只用于一次性迁移或没有 SQLite 行时的兼容回退。上传原件、RAG 原文档、技能 Python 源码和大型批处理结果仍在 Blob/文件层，SQLite 只保存归属、状态、哈希、大小、路径引用和索引。
+BOT/RAG 和协同流水的结构化元数据已经 SQLite-only：BOT 定义、owner/visibility、长期记忆、会话摘要、会话消息、技能元数据、文件引用、RAG 文档、chunks、跨 BOT 协同事件都由 SQLite 保存和读取。运行期会忽略旧的 `bot.json`、`memory.json`、`history.json`、`history.jsonl`、`session_summary.json`、技能 JSON、`docs.json`、`chunks.json` 和 `orchestrations.json`，也不会从这些文件恢复数据。上传原件、RAG 原文档、技能 Python 源码和大型批处理结果仍在 Blob/文件层，SQLite 只保存归属、状态、哈希、大小、路径引用和索引。
 
 批处理任务事实、租约、事件、幂等状态和同步任务状态也已经进入主库。单机多进程必须共享同一个本地持久化磁盘、`TC_STUDIO_CONFIG_PATH`、`TC_STUDIO_DATA_DIR` 和 SQLite 文件；多主机部署再切换 PostgreSQL，并按实时调度需求引入 Redis。
 
 批处理状态、幂等键、SSE 回放、跨进程控制和历史清理语义见
 [批处理持久化 API 契约](docs/api/batch-task-persistence-contract.md)。
 
-单机部署、SQLite WAL/权限检查、备份恢复、旧 JSON 元数据迁移和生产验收边界见
+单机部署、SQLite WAL/权限检查、备份恢复和生产验收边界见
 [SQLite 单机运行与验收手册](docs/operations/sqlite-single-host-runbook.md)。
 
 容器化单机部署可以直接使用仓库中的 `Dockerfile` 和 `compose.yaml`：
@@ -559,7 +556,6 @@ Compose 默认使用 Python 3.13、Node 22、`uv.lock`、`web/pnpm-lock.yaml`，
 PYTHONPATH=. python scripts/check_sqlite_deployment.py --database /var/lib/tc-studio/tc_studio.sqlite3 --blob-root /var/lib/tc-studio/blobs --results-root /var/lib/tc-studio/storage/batch_results --backup-root /var/lib/tc-studio/backups --data-root /var/lib/tc-studio/data --storage-root /var/lib/tc-studio/storage --min-free-bytes 10737418240
 PYTHONPATH=. python scripts/backup_sqlite.py --database /var/lib/tc-studio/tc_studio.sqlite3
 PYTHONPATH=. python scripts/restore_sqlite.py /var/lib/tc-studio/backups/tc-studio-<timestamp>.sqlite3 --database /var/lib/tc-studio/tc_studio.sqlite3 --force
-PYTHONPATH=. python scripts/migrate_json_metadata_to_sqlite.py --data-root /var/lib/tc-studio/data --database /var/lib/tc-studio/tc_studio.sqlite3
 PYTHONPATH=. python scripts/acceptance_sqlite_multiprocess.py --work-dir /var/lib/tc-studio/acceptance/sqlite-multiprocess --timeout 60
 PYTHONPATH=. python scripts/acceptance_sqlite_multiprocess.py --work-dir /var/lib/tc-studio/acceptance/sqlite-hard-faults --timeout 60 --hard-kill --file-faults --hard-kill-lease-seconds 5
 PYTHONPATH=. python scripts/acceptance_http_multiprocess.py --work-dir /var/lib/tc-studio/acceptance/http-multiprocess --timeout 60

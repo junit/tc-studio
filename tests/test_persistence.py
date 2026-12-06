@@ -20,7 +20,6 @@ def test_unified_sqlite_schema_is_created_with_safe_pragmas(tmp_path):
             )
         }
         assert {
-            "schema_migrations",
             "idempotency_keys",
             "batch_tasks",
             "audit_events",
@@ -33,7 +32,7 @@ def test_unified_sqlite_schema_is_created_with_safe_pragmas(tmp_path):
         connection.close()
 
 
-def test_legacy_idempotency_database_is_imported_without_deleting_source(tmp_path):
+def test_legacy_idempotency_database_is_ignored_without_deleting_source(tmp_path):
     from core.persistence import open_database
 
     legacy = tmp_path / "batch_idempotency.sqlite3"
@@ -78,10 +77,10 @@ def test_legacy_idempotency_database_is_imported_without_deleting_source(tmp_pat
             FROM idempotency_keys
             """
         ).fetchone()
-        assert tuple(row) == ("alice", "legacy-key", "task-1", "batch", "RESERVED")
     finally:
         connection.close()
 
+    assert row is None
     assert legacy.exists()
 
 
@@ -362,10 +361,8 @@ def test_clear_history_preserves_active_and_unknown_tasks(tmp_path, monkeypatch)
     storage = tmp_path / "storage"
     results = storage / "batch_results"
     results.mkdir(parents=True)
-    history_path = storage / "history.json"
     monkeypatch.setattr(task_runner_module, "IDEMPOTENCY_DB_PATH", str(database))
     monkeypatch.setattr(task_runner_module, "STORAGE_DIR", str(storage))
-    monkeypatch.setattr(task_runner_module, "HISTORY_PATH", str(history_path))
     monkeypatch.setattr(task_runner_module, "RESULTS_DIR", str(results))
 
     store = task_runner_module.SqliteTaskStore(str(database))
@@ -386,17 +383,6 @@ def test_clear_history_preserves_active_and_unknown_tasks(tmp_path, monkeypatch)
         )
         (results / f"task_{task_id}.jsonl").write_text("{}\n", encoding="utf-8")
 
-    history_path.write_text(
-        json.dumps(
-            [
-                {"task_id": "completed-task", "status": "COMPLETED"},
-                {"task_id": "running-task", "status": "RUNNING"},
-                {"task_id": "unknown-task", "status": "UNKNOWN"},
-            ]
-        ),
-        encoding="utf-8",
-    )
-
     assert task_runner_module.clear_history() is True
     assert store.get_batch_task("completed-task") is None
     assert store.get_batch_task("running-task")["status"] == "RUNNING"
@@ -404,10 +390,6 @@ def test_clear_history_preserves_active_and_unknown_tasks(tmp_path, monkeypatch)
     assert not (results / "task_completed-task.jsonl").exists()
     assert (results / "task_running-task.jsonl").exists()
     assert (results / "task_unknown-task.jsonl").exists()
-    assert {
-        item["task_id"]
-        for item in json.loads(history_path.read_text(encoding="utf-8"))
-    } == {"running-task", "unknown-task"}
     assert store.delete_batch_task("running-task") is False
 
 

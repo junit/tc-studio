@@ -84,7 +84,7 @@ def test_agent_sandbox_cannot_inspect_host_extension_clients_or_credentials(setu
 
 def test_standard_skill_uses_real_spawned_agent_rpc_without_host_objects(setup):
     from core.agent.constants import AUTHORIZED_IMPORTS
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
 
     scope, service, context = setup
     created = service.create_skill_package(scope, "---\nname: synthetic\ndescription: RPC fixture\n---\nSynthetic instructions\n")

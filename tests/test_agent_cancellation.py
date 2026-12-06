@@ -311,7 +311,7 @@ def test_subscriber_receives_required_before_a_concurrent_stop(monkeypatch):
 
 
 def test_step_timeout_can_recover_but_explicit_cancellation_cannot():
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
     from smolagents.local_python_executor import ExecutionTimeoutError
 
     executor = KillablePythonExecutor([], force_spawn=True, timeout_seconds=0.1)
@@ -328,7 +328,7 @@ def test_step_timeout_can_recover_but_explicit_cancellation_cannot():
 
 
 def test_worker_rpc_keeps_parent_cancellation_when_cloud_tool_starts():
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
 
     cancelled = threading.Event()
     calls = []

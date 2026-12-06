@@ -18,6 +18,8 @@ from fastapi.testclient import TestClient
 from app import app
 from apis.agent import sanitize_svg
 from core.agent.bot_manager import BotManager, bot_manager
+from core.agent.chart_rendering import render_chart
+from core.agent.file_workspace import _confined_open, _save_generated_file
 from core.agent.tools import RunScriptSkillTool, build_bot_tools
 from core.tim_client import TimClient
 
@@ -287,7 +289,7 @@ def test_history_runtime_metadata_persistence(temp_bot_manager):
     # 1. 存入包含丰富运行期元数据的 assistant 消息
     metadata_payload = {
         "thought": "正在思考如何处理群禁言...",
-        "code_blocks": [{"step": 1, "code": "res = tim_call('set_group_mute', group_id='@TGS#1')"}],
+        "code_blocks": [{"step": 1, "code": "res = im_call('set_group_mute', group_id='@TGS#1')"}],
         "execution_logs": [{"step": 1, "output": "Successfully executed sandbox task"}],
         "tool_calls": [{"step": 1, "output": "{'ErrorCode': 0, 'ActionStatus': 'OK'}"}],
         "code_count": 1,
@@ -341,7 +343,7 @@ def test_history_pagination_and_atomic_writes(temp_bot_manager):
 
 def test_format_execution_observation_markdown():
     """测试沙箱执行输出向结构化 Markdown 的转换"""
-    from core.agent.engine import format_execution_observation
+    from core.agent.response_formatting import format_execution_observation
 
     # 1. 字典转换为 ```json 格式
     res_dict = {"ActionStatus": "OK", "ErrorCode": 0, "MsgSeq": 100}
@@ -373,7 +375,7 @@ def test_agent_streaming_event_flow(temp_bot_manager):
     # 模拟真实流式执行中的事件流
     mock_steps = [
         ChatMessageStreamDelta(content="<think>正在规划群组查询路径...</think>"),
-        ToolCall(name="python_interpreter", arguments="res = tim_call('get_joined_group_list')", id="call_1"),
+        ToolCall(name="python_interpreter", arguments="res = im_call('get_joined_group_list')", id="call_1"),
         ActionOutput(output={"ActionStatus": "OK", "ErrorCode": 0, "TotalCount": 5}, is_final_answer=False),
         ActionStep(step_number=1, timing=Timing(start_time=0.0)),
         FinalAnswerStep(output="已为您成功查询到 5 个群组。")
@@ -810,6 +812,24 @@ def test_bot_manager_cleanup_preserves_markdown_links_and_recent_files(temp_bot_
     for path in (old_orphan, linked, recent):
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(path)
+    temp_bot_manager.register_bot_file(
+        bot_id,
+        file_id="linked-report",
+        original_name="linked-report.md",
+        stored_name="f_123_linked-report.md",
+        content_type="text/markdown",
+        size_bytes=os.path.getsize(linked),
+        sha256=None,
+    )
+    temp_bot_manager.register_bot_file(
+        bot_id,
+        file_id="recent-output",
+        original_name="recent-output.csv",
+        stored_name="recent-output.csv",
+        content_type="text/csv",
+        size_bytes=os.path.getsize(recent),
+        sha256=None,
+    )
     old_mtime = time.time() - (24 * 60 * 60 + 1)
     os.utime(old_orphan, (old_mtime, old_mtime))
     os.utime(linked, (old_mtime, old_mtime))
@@ -830,23 +850,23 @@ def test_bot_manager_cleanup_preserves_markdown_links_and_recent_files(temp_bot_
     assert listed["recent-output.csv"] is False
 
 
-def test_tim_call_tool_high_risk_notice():
+def test_im_cloud_call_high_risk_notice():
     """测试调用高危破坏性接口（解散群、删除账号）时注入安全告警标记"""
-    from core.agent.tools import TimCallTool
+    from core.agent.tools import CloudCallTool
     from core.tim_client import TimClient
 
     tim = TimClient(config={"sdkappid": 1400000000, "admin_user": "adm", "secret_key": "key"})
-    tool = TimCallTool(tim)
+    tool = CloudCallTool(tim_client=tim)
 
     with patch.object(tim, "invoke") as mock_invoke:
         mock_invoke.return_value = {"ActionStatus": "OK", "ErrorCode": 0}
 
         # 1. 普通接口，无安全警告
-        res_normal = tool.forward("group_open_http_svc/get_group_info", {"GroupIdList": ["@TGS#1"]})
+        res_normal = tool.forward("group_open_http_svc/get_group_info", {"GroupIdList": ["@TGS#1"]}, service="im")
         assert "_security_notice" not in res_normal
 
         # 2. 无审批上下文的高危接口必须 fail-closed，不得调用云端
-        res_danger = tool.forward("group_open_http_svc/destroy_group", {"GroupId": "@TGS#1"})
+        res_danger = tool.forward("group_open_http_svc/destroy_group", {"GroupId": "@TGS#1"}, service="im")
         assert res_danger["ActionStatus"] == "CANCELLED"
         assert res_danger["ErrorCode"] == -998
         mock_invoke.assert_not_called()
@@ -869,6 +889,15 @@ def test_file_hub_and_regenerate_api(temp_bot_manager):
     workbook.active.append(["stream-a", 25])
     workbook.save(f1)
     workbook.close()
+    temp_bot_manager.register_bot_file(
+        bot_id,
+        file_id="report-1001",
+        original_name="report.xlsx",
+        stored_name="f_1001_report.xlsx",
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        size_bytes=os.path.getsize(f1),
+        sha256=None,
+    )
 
     with patch("apis.agent.bot_manager", temp_bot_manager):
         # 查询文件列表
@@ -917,7 +946,7 @@ def test_file_hub_and_regenerate_api(temp_bot_manager):
 
 
 def test_bot_file_serving_and_preview(temp_bot_manager):
-    """测试文件获取双路由（/bots/{id}/files/与/files/{id}/）、前缀模糊回退与inline图片预览"""
+    """测试文件获取双路由（/bots/{id}/files/与/files/{id}/）与 inline 图片预览"""
     client = TestClient(app)
     bot_id = "default_assistant"
 
@@ -929,6 +958,15 @@ def test_bot_file_serving_and_preview(temp_bot_manager):
     with open(img_path, "wb") as f:
         # 写入最小有效 PNG 字节头
         f.write(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82")
+    temp_bot_manager.register_bot_file(
+        bot_id,
+        file_id="screenshot-9999999",
+        original_name="screenshot.png",
+        stored_name=img_name,
+        content_type="image/png",
+        size_bytes=os.path.getsize(img_path),
+        sha256=None,
+    )
 
     with patch("apis.agent.bot_manager", temp_bot_manager):
         # 1. 测试旧版路由直接获取全名
@@ -943,16 +981,13 @@ def test_bot_file_serving_and_preview(temp_bot_manager):
         assert r2.headers["content-type"].startswith("image/png")
         assert "inline" in r2.headers.get("content-disposition", "")
 
-        # 3. 测试通过原文件名回退匹配前缀文件 (screenshot.png 匹配到 f_9999999_screenshot.png)
+        # 3. 原始展示名不能替代 SQLite 登记的 stored_name
         r3 = client.get(f"/api/agent/bots/{bot_id}/files/screenshot.png")
-        assert r3.status_code == 200
-        assert r3.headers["content-type"].startswith("image/png")
-        assert "inline" in r3.headers.get("content-disposition", "")
+        assert r3.status_code == 404
 
         # 4. 测试强制下载参数 download=true
         r4 = client.get(f"/api/agent/bots/{bot_id}/files/screenshot.png?download=true")
-        assert r4.status_code == 200
-        assert "attachment" in r4.headers.get("content-disposition", "")
+        assert r4.status_code == 404
 
         # 5. HTML/JS 仍强制下载；SVG 经过服务端清洗后保留 image/svg+xml
         # 预览能力，同时不允许脚本、事件处理器或危险子节点进入响应。
@@ -962,13 +997,31 @@ def test_bot_file_serving_and_preview(temp_bot_manager):
             f.write("<script>alert(1)</script>")
         with open(svg_path, "w", encoding="utf-8") as f:
             f.write('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script><foreignObject><div>bad</div></foreignObject><rect width="10" height="10" fill="red" /></svg>')
-        html_response = client.get(f"/api/agent/bots/{bot_id}/files/payload.html")
+        temp_bot_manager.register_bot_file(
+            bot_id,
+            file_id="payload-html",
+            original_name="payload.html",
+            stored_name="f_1000_payload.html",
+            content_type="text/html",
+            size_bytes=os.path.getsize(html_path),
+            sha256=None,
+        )
+        temp_bot_manager.register_bot_file(
+            bot_id,
+            file_id="payload-svg",
+            original_name="payload.svg",
+            stored_name="f_1001_payload.svg",
+            content_type="image/svg+xml",
+            size_bytes=os.path.getsize(svg_path),
+            sha256=None,
+        )
+        html_response = client.get(f"/api/agent/bots/{bot_id}/files/f_1000_payload.html")
         assert html_response.status_code == 200
         assert html_response.headers["content-type"].startswith("application/octet-stream")
         assert "attachment" in html_response.headers.get("content-disposition", "")
         assert html_response.headers["x-content-type-options"] == "nosniff"
 
-        svg_response = client.get(f"/api/agent/bots/{bot_id}/files/payload.svg")
+        svg_response = client.get(f"/api/agent/bots/{bot_id}/files/f_1001_payload.svg")
         assert svg_response.status_code == 200
         assert svg_response.headers["content-type"].startswith("image/svg+xml")
         assert "inline" in svg_response.headers.get("content-disposition", "")
@@ -982,8 +1035,8 @@ def test_bot_file_serving_and_preview(temp_bot_manager):
         r5 = client.get(f"/api/agent/bots/{bot_id}/files/not_found.png")
         assert r5.status_code == 404
 
-        # 7. 测试删除支持原名回退
-        r6 = client.delete(f"/api/agent/bots/{bot_id}/files/screenshot.png")
+        # 7. 删除使用已登记的 stored_name
+        r6 = client.delete(f"/api/agent/bots/{bot_id}/files/{img_name}")
         assert r6.status_code == 200
         assert not os.path.exists(img_path)
 
@@ -1063,7 +1116,6 @@ def test_sanitize_svg_drops_css_escape_import_and_malformed_styles():
 
 def test_render_chart_helper():
     """测试 ECharts 辅助输出函数"""
-    from core.agent.engine import render_chart
     chart_md = render_chart(
         chart_type="bar",
         title="近7天违规消息分布",
@@ -1269,8 +1321,8 @@ def test_consent_gate_and_chat_export_api(temp_bot_manager):
         assert "<!DOCTYPE html>" in res_html.text
         assert "TIM 智能体排障分析报告" in res_html.text
 
-        # 2. 测试高危门禁 TimCallTool 触发审批与用户决策
-        from core.agent.tools import TimCallTool
+        # 2. 测试高危门禁触发审批与用户决策
+        from core.agent.tools import CloudCallTool
         from core.tim_client import TimClient
         from unittest.mock import MagicMock
 
@@ -1280,9 +1332,16 @@ def test_consent_gate_and_chat_export_api(temp_bot_manager):
             approval_captured.update(appr_data)
             return "reject"  # 用户拒绝
 
-        tim_tool = TimCallTool(TimClient(), approval_requester=mock_approval_requester)
+        im_tool = CloudCallTool(
+            tim_client=TimClient(),
+            approval_requester=mock_approval_requester,
+        )
         # 触发高危接口 destroy_group
-        res_destroy = tim_tool.forward("group_open_http_svc/destroy_group", {"GroupId": "@TGS#test_group"})
+        res_destroy = im_tool.forward(
+            "group_open_http_svc/destroy_group",
+            {"GroupId": "@TGS#test_group"},
+            service="im",
+        )
         assert res_destroy["ActionStatus"] == "CANCELLED"
         assert res_destroy["ErrorCode"] == -999
         assert "拒绝" in res_destroy["ErrorInfo"]
@@ -1359,6 +1418,15 @@ def test_fuzzy_memory_recall_and_sandbox_file_tools(temp_bot_manager):
     test_file_path = os.path.join(bot_uploads, "sandbox_output.txt")
     with open(test_file_path, "w", encoding="utf-8") as f:
         f.write("sandbox test content")
+    temp_bot_manager.register_bot_file(
+        bot_id,
+        file_id="sandbox-output",
+        original_name="sandbox_output.txt",
+        stored_name="sandbox_output.txt",
+        content_type="text/plain",
+        size_bytes=os.path.getsize(test_file_path),
+        sha256=None,
+    )
 
     files = temp_bot_manager.list_bot_files(bot_id)
     file_names = [f["name"] for f in files]
@@ -1424,7 +1492,7 @@ def test_fetch_available_models_api():
 
 def test_clean_final_answer_sanitization():
     """测试 final_answer 的净化能力：剥离 Calling tools 内部协议、DSML 标签，规范化 code 标签"""
-    from core.agent.engine import clean_final_answer
+    from core.agent.response_formatting import clean_final_answer
 
     # 1. 包含 Calling tools 泄露
     dirty_text1 = (
@@ -1468,7 +1536,7 @@ def test_clean_final_answer_sanitization():
 
 def test_robust_parse_code_blobs():
     """测试增强型代码块解析器支持 standard code tags、DSML 与 XML parameter"""
-    from core.agent.engine import robust_parse_code_blobs
+    from core.agent.model_parsing import robust_parse_code_blobs
 
     # 1. 常见 <code> 标签
     code1 = robust_parse_code_blobs("Thought: test\n<code>\nprint('code1')\n</code>", ("<code>", "</code>"))
@@ -1499,17 +1567,18 @@ def test_sandbox_state_persistence_and_clearing(temp_bot_manager):
     from core.agent.engine import agent_engine
 
     bot_id = "test_sandbox_bot"
-    agent_engine._bot_sandbox_states[bot_id] = {
+    sandbox_key = agent_engine._sandbox_key(bot_id)
+    agent_engine._bot_sandbox_states[sandbox_key] = {
         "top5": [{"gid": "123", "name": "群A"}],
         "total_count": 42
     }
 
-    assert bot_id in agent_engine._bot_sandbox_states
-    assert agent_engine._bot_sandbox_states[bot_id]["total_count"] == 42
+    assert sandbox_key in agent_engine._bot_sandbox_states
+    assert agent_engine._bot_sandbox_states[sandbox_key]["total_count"] == 42
 
     # 清空沙箱
     agent_engine.clear_sandbox(bot_id)
-    assert bot_id not in agent_engine._bot_sandbox_states
+    assert sandbox_key not in agent_engine._bot_sandbox_states
 
 
 def test_hierarchical_memory_manager_all_four_layers(temp_bot_manager, tmp_path):
@@ -1544,9 +1613,9 @@ def test_hierarchical_memory_manager_all_four_layers(temp_bot_manager, tmp_path)
         {"role": "user", "content": "请拉取 @TGS#abc12345 和 GROUP_CHAT_V2:974 的消息"},
         {
             "role": "assistant",
-            "content": "正在调用 tim_call('group_open_http_svc/group_msg_get_simple')",
+            "content": "正在调用 im_call('group_open_http_svc/group_msg_get_simple')",
             "metadata": {
-                "code_blocks": [{"code": "tim_call('group_open_http_svc/group_msg_get_simple', {'GroupId': 'LIVE_999'})"}]
+                "code_blocks": [{"code": "im_call('group_open_http_svc/group_msg_get_simple', {'GroupId': 'LIVE_999'})"}]
             }
         }
     ]
@@ -1559,12 +1628,12 @@ def test_hierarchical_memory_manager_all_four_layers(temp_bot_manager, tmp_path)
     # 3. Layer 1: 即时工作记忆与观测蒸馏 (Observation Distillation)
     distilled = mem_mgr.distill_assistant_turn(
         "成功拉取消息数据并完成清洗。",
-        {"code_blocks": [{"code": "print(1)"}], "tool_calls": [{"name": "tim_call"}]},
+        {"code_blocks": [{"code": "print(1)"}], "tool_calls": [{"name": "im_call"}]},
         max_len=100
     )
     assert "成功拉取消息数据" in distilled
     assert "执行了 1 段 Python 脚本" in distilled
-    assert "tim_call" in distilled
+    assert "im_call" in distilled
 
     working_memory_turns = mem_mgr.build_working_memory(messages)
     assert len(working_memory_turns) == 2
@@ -1659,8 +1728,8 @@ def test_context_budget_dynamic_configuration(temp_bot_manager, tmp_path):
     assert ctx_large.working_memory_turns > ctx_small.working_memory_turns
 
 
-def test_bot_file_rescue_and_listing(temp_bot_manager):
-    """验证智能体产出物管理与孤儿报表自动归集下载"""
+def test_bot_file_listing_uses_registered_metadata(temp_bot_manager):
+    """验证文件中心只展示已登记的产出物"""
     bot = temp_bot_manager.get_bot("default_assistant")
     assert bot is not None
 
@@ -1668,7 +1737,7 @@ def test_bot_file_rescue_and_listing(temp_bot_manager):
     uploads_dir = os.path.join(bot_dir, "uploads")
     os.makedirs(uploads_dir, exist_ok=True)
 
-    # 1. 模拟在 uploads 目录下生成报表
+    # 未登记的目录文件不会自动进入文件中心。
     test_excel = os.path.join(uploads_dir, "用户留存分析.xlsx")
     from openpyxl import Workbook
 
@@ -1679,11 +1748,7 @@ def test_bot_file_rescue_and_listing(temp_bot_manager):
     workbook.close()
 
     files = temp_bot_manager.list_bot_files("default_assistant")
-    assert any(f["name"] == "用户留存分析.xlsx" for f in files)
-    excel_file = next(f for f in files if f["name"] == "用户留存分析.xlsx")
-    assert excel_file["category"] == "table"
-    assert excel_file["type"] == "xlsx"
-    assert "/files/" in excel_file["url"]
+    assert not any(f["name"] == "用户留存分析.xlsx" for f in files)
 
     # 2. 模拟直接在项目根目录意外生成的孤儿报表 (例如 pd.to_excel 直接写入相对路径)
     root_stray_file = "temp_stray_test_report.csv"
@@ -1699,9 +1764,6 @@ def test_bot_file_rescue_and_listing(temp_bot_manager):
         # 清理残余
         if os.path.exists(root_stray_file):
             os.remove(root_stray_file)
-        rescued_fp = os.path.join(uploads_dir, root_stray_file)
-        if os.path.exists(rescued_fp):
-            os.remove(rescued_fp)
         if os.path.exists(test_excel):
             os.remove(test_excel)
 
@@ -1713,7 +1775,6 @@ def test_api_file_download_endpoint(temp_bot_manager, monkeypatch):
     from openpyxl import Workbook
     from apis import agent as agent_api
     from core.agent.generated_files import GeneratedFileSession
-    from core.agent.engine import _save_generated_file, _confined_open
     monkeypatch.setattr(agent_api, "bot_manager", temp_bot_manager)
     workbook = Workbook()
     workbook.active.append(["synthetic report"])
@@ -1789,7 +1850,6 @@ def test_agent_multicloud_tools():
     assert "cloud_call" in tool_names
     assert "cloud_search_apis" in tool_names
     assert "cloud_get_doc" in tool_names
-    assert "tim_call" in tool_names
 
     # 验证沙箱 live_call / im_call 不会绕过高危门禁
     cloud_tool = next(t for t in tools if t.name == "cloud_call")

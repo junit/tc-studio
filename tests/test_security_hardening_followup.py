@@ -8,45 +8,15 @@ import pytest
 from pydantic import ValidationError
 
 
-def test_public_bot_does_not_inherit_quarantined_legacy_state(tmp_path):
-    from core.agent.bot_manager import BotManager
-    from core.runtime_context import runtime_user_id
-
-    manager = BotManager(data_dir=str(tmp_path / "data"))
-    bot = manager.create_bot("public-legacy", "Public legacy", visibility="public")
-    legacy_dir = manager._bot_dir(bot.id)
-    os.makedirs(os.path.join(legacy_dir, "uploads"), exist_ok=True)
-    with open(os.path.join(legacy_dir, "history.json"), "w", encoding="utf-8") as stream:
-        stream.write('[{"id":"legacy","role":"assistant","content":"private old data"}]')
-
-    token = runtime_user_id.set("alice")
-    try:
-        assert manager.get_history(bot.id) == []
-        manager.migrate_legacy_state(bot.id, "alice")
-        assert manager.get_history(bot.id)[0]["content"] == "private old data"
-    finally:
-        runtime_user_id.reset(token)
-
-    token = runtime_user_id.set("bob")
-    try:
-        assert manager.get_history(bot.id) == []
-    finally:
-        runtime_user_id.reset(token)
-
-
-def test_legacy_state_migration_api_is_admin_only_and_requires_target(tmp_path, monkeypatch):
+def test_legacy_state_migration_api_is_removed(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
     from apis import agent as agent_api
     from app import app
     from core.agent.bot_manager import BotManager
-    from core.auth import CurrentUser
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("legacy-api", "Legacy API", visibility="public")
-    legacy_dir = manager._bot_dir(bot.id)
-    with open(os.path.join(legacy_dir, "history.json"), "w", encoding="utf-8") as stream:
-        stream.write('[{"id":"legacy","role":"assistant","content":"admin-selected legacy state"}]')
     monkeypatch.setattr(agent_api, "bot_manager", manager)
 
     client = TestClient(app)
@@ -54,42 +24,7 @@ def test_legacy_state_migration_api_is_admin_only_and_requires_target(tmp_path, 
         f"/api/agent/bots/{bot.id}/legacy-state/migrate",
         json={"target_user_id": "alice"},
     )
-    assert response.status_code == 200
-    assert response.json()["target_user_id"] == "alice"
-    migrated = manager.metadata_store.read_conversation(
-        bot_id=bot.id,
-        limit=10,
-        issuer="",
-        tenant_id="",
-        owner_subject="alice",
-    )
-    assert migrated["history"][0]["content"] == "admin-selected legacy state"
-    assert not os.path.exists(manager._history_path(bot.id, "alice"))
-
-    missing_target = client.post(
-        f"/api/agent/bots/{bot.id}/legacy-state/migrate",
-        json={},
-    )
-    assert missing_target.status_code == 422
-
-    blank_target = client.post(
-        f"/api/agent/bots/{bot.id}/legacy-state/migrate",
-        json={"target_user_id": " "},
-    )
-    assert blank_target.status_code == 422
-
-    app.dependency_overrides[agent_api.current_user] = lambda: CurrentUser(
-        "operator-only",
-        frozenset({"operator"}),
-    )
-    try:
-        non_admin = client.post(
-            f"/api/agent/bots/{bot.id}/legacy-state/migrate",
-            json={"target_user_id": "bob"},
-        )
-        assert non_admin.status_code == 403
-    finally:
-        app.dependency_overrides.pop(agent_api.current_user, None)
+    assert response.status_code == 404
 
 
 def test_public_bot_prompt_contains_only_current_users_personal_knowledge(tmp_path, monkeypatch):
@@ -191,7 +126,7 @@ def test_batch_idempotency_is_deduplicated_and_conflicts_are_rejected(tmp_path, 
     monkeypatch.setattr(
         task_runner_module,
         "IDEMPOTENCY_DB_PATH",
-        str(storage_dir / "batch_idempotency.sqlite3"),
+        str(storage_dir / "tc_studio.sqlite3"),
     )
 
     first_runner = task_runner_module.TaskRunner()
@@ -317,6 +252,12 @@ def test_pdf_and_read_file_limits_are_enforced(tmp_path):
     uploads = tmp_path / "uploads"
     uploads.mkdir()
     (uploads / "large.txt").write_text("x" * 1000, encoding="utf-8")
-    tool = ReadFileTool("bot", SimpleNamespace(_uploads_dir=lambda _bot_id: str(uploads)))
+    tool = ReadFileTool(
+        "bot",
+        SimpleNamespace(
+            _uploads_dir=lambda _bot_id: str(uploads),
+            list_bot_files=lambda _bot_id: [{"name": "large.txt"}],
+        ),
+    )
     assert "max_chars" in tool.forward("large.txt", -1)
     assert len(tool.forward("large.txt", 10)) <= 10 + 100

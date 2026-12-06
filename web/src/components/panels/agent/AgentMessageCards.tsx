@@ -205,17 +205,17 @@ export function analyzePythonScript(code: string) {
   const lines = clean.split('\n')
   const lineCount = lines.length
 
-  // 匹配所有泛化接口调用 (cloud_call, live_call, im_call, tim_call, 及任意 {service}_call)
+  // 匹配所有泛化接口调用 (cloud_call, live_call, im_call 及任意 {service}_call)
   const apiMatches = Array.from(
     clean.matchAll(/(?:cloud_call|[a-zA-Z0-9_]+_call)\(\s*['"]([^'"]+)['"]/g)
   ).map((m) => m[1])
   const uniqueApis = Array.from(new Set(apiMatches))
 
   const toolsUsed: string[] = []
-  if (clean.includes('cloud_search_apis') || clean.includes('tim_search_apis') || clean.includes('search_apis')) {
+  if (clean.includes('cloud_search_apis') || clean.includes('search_apis')) {
     toolsUsed.push('search_apis')
   }
-  if (clean.includes('cloud_get_doc') || clean.includes('tim_get_doc') || clean.includes('get_doc')) {
+  if (clean.includes('cloud_get_doc') || clean.includes('get_doc')) {
     toolsUsed.push('get_doc')
   }
   if (clean.includes('save_memory')) toolsUsed.push('save_memory')
@@ -254,9 +254,9 @@ export function analyzePythonScript(code: string) {
     stepTitle = '查看已关联技能包'
   } else if (clean.includes('list_mcp_connections')) {
     stepTitle = '查看已关联 MCP 连接'
-  } else if (clean.includes('cloud_search_apis') || clean.includes('tim_search_apis') || clean.includes('search_apis')) {
+  } else if (clean.includes('cloud_search_apis') || clean.includes('search_apis')) {
     stepTitle = '检索腾讯云多业务接口'
-  } else if (clean.includes('cloud_get_doc') || clean.includes('tim_get_doc') || clean.includes('get_doc')) {
+  } else if (clean.includes('cloud_get_doc') || clean.includes('get_doc')) {
     stepTitle = '查阅官方接口文档规范'
   } else if (clean.includes('save_script_skill')) {
     stepTitle = '沉淀并保存自动化技能'

@@ -7,9 +7,9 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 import uuid
 import weakref
-from collections import deque
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -23,16 +23,14 @@ except ImportError:  # pragma: no cover - Windows keeps the thread lock fallback
 from core.runtime_context import runtime_auth_scope, runtime_is_admin, runtime_user_id, runtime_user_partition
 from core.namespace import (
     CANONICAL_DATABASE_FILENAME,
-    LEGACY_DATABASE_FILENAME,
     get_env,
-    select_canonical_or_legacy_path,
 )
 from core.persistence import (
+    MetadataQuotaExceeded,
     SqliteAppSettingsStore,
     SqliteAuditStore,
     SqliteBotMetadataStore,
     SqliteOrchestrationStore,
-    _sanitize_audit_metadata,
     database_path as resolve_database_path,
 )
 from core.file_storage import atomic_write_json
@@ -50,19 +48,29 @@ from .models import (
 
 MAX_HISTORY_MESSAGE_BYTES = 2 * 1024 * 1024
 MAX_HISTORY_METADATA_BYTES = 2 * 1024 * 1024
-MAX_HISTORY_TOTAL_BYTES = 32 * 1024 * 1024
-MAX_RUNTIME_FILES = 1000
 MAX_RUNTIME_TOTAL_FILE_BYTES = 512 * 1024 * 1024
 MAX_MEMORY_KEY_CHARS = 256
 MAX_MEMORY_CONTENT_CHARS = 16_384
+MAX_MEMORIES_PER_SCOPE = 200
 MAX_GUIDELINE_INSTRUCTION_CHARS = 16_384
 MAX_GUIDELINE_REASON_CHARS = 4_096
+MAX_GUIDELINES_PER_SCOPE = 100
+MAX_BOTS_PER_SCOPE = 50
 MAX_SKILLS_PER_SCOPE = 100
 MAX_SKILL_METADATA_BYTES = 32 * 1024
 
 
 class BotIdConflict(ValueError):
     """A concurrent creator already claimed the globally unique BOT ID."""
+
+
+class ResourceQuotaExceeded(ValueError):
+    """A mutable BOT resource has reached its scope quota."""
+
+
+def normalize_guideline_instruction(value: Any) -> str:
+    normalized = unicodedata.normalize("NFKC", str(value or ""))
+    return " ".join(normalized.split()).casefold()
 
 
 def _truncate_history_text(value: Any, limit: int = MAX_HISTORY_MESSAGE_BYTES) -> str:
@@ -89,53 +97,6 @@ def _bound_history_metadata(metadata: dict | None) -> dict[str, Any]:
     }
 
 
-def _estimate_history_entry_bytes(message: dict[str, Any]) -> int:
-    """Estimate persisted size without materializing the complete history."""
-    content_size = len(str(message.get("content") or "").encode("utf-8"))
-    try:
-        metadata_size = len(
-            json.dumps(
-                message.get("metadata") or {},
-                ensure_ascii=False,
-                default=str,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        )
-    except (TypeError, ValueError):
-        metadata_size = MAX_HISTORY_METADATA_BYTES
-    return content_size + metadata_size + 256
-
-
-def _trim_history_to_budget(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    total = sum(_estimate_history_entry_bytes(item) for item in history)
-    while len(history) > 1 and total > MAX_HISTORY_TOTAL_BYTES:
-        total -= _estimate_history_entry_bytes(history.pop(0))
-    return history
-
-
-def _atomic_dump_json(filepath: str, data: Any, indent: int = 2, default: Any | None = None) -> None:
-    """原子化安全写入 JSON：先写入临时文件，确保序列化完全成功后再原子替换目标文件。
-    彻底避免因异常、不可序列化对象或意外断电导致历史会话文件被清空截断为 0 字节。
-    """
-    parent_dir = os.path.dirname(filepath)
-    os.makedirs(parent_dir, mode=0o700, exist_ok=True)  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
-    with suppress(OSError):
-        os.chmod(parent_dir, 0o700)
-    tmp_path = f"{filepath}.{os.getpid()}.{threading.get_ident()}.{int(time.time() * 1000)}.tmp"
-    try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=indent, default=default)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, filepath)
-    except Exception:
-        with suppress(OSError):
-            os.remove(tmp_path)
-        raise
-
-
 class BotManager:
     def __init__(self, data_dir: str | None = None):
         base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -148,11 +109,7 @@ class BotManager:
         self.bots_dir = os.path.join(self.data_dir, "bots")
         self.llm_config_path = os.path.join(self.data_dir, "llm_config.json")
         database_target = (
-            select_canonical_or_legacy_path(
-                os.path.join(self.data_dir, CANONICAL_DATABASE_FILENAME),
-                os.path.join(self.data_dir, LEGACY_DATABASE_FILENAME),
-                label="智能体 SQLite 主库",
-            )
+            os.path.join(self.data_dir, CANONICAL_DATABASE_FILENAME)
             if explicit_data_dir
             else resolve_database_path()
         )
@@ -235,31 +192,6 @@ class BotManager:
                     )
                 )
 
-        # 旧 JSON 只做一次兼容导入，不再作为后续多进程读取源。
-        sec_path = os.path.join(self.data_dir, "security_config.json")
-        if os.path.exists(sec_path):
-            try:
-                with suppress(OSError):
-                    os.chmod(sec_path, 0o600)
-                with open(sec_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                kws = data.get("high_risk_keywords") if isinstance(data, dict) else None
-                if isinstance(kws, list) and kws:
-                    clean_kws = list(
-                        dict.fromkeys(
-                            str(keyword).strip().lower()
-                            for keyword in kws
-                            if str(keyword).strip()
-                        )
-                    )
-                    self.settings_store.set(
-                        "security.high_risk_keywords",
-                        clean_kws,
-                        updated_by="legacy-security-config",
-                    )
-                    return clean_kws
-            except Exception:
-                pass
         return list(HIGH_RISK_API_KEYWORDS)
 
     def set_high_risk_keywords(
@@ -427,34 +359,6 @@ class BotManager:
         admin = runtime_is_admin.get() if is_admin is None else is_admin
         return admin or (bot.visibility != "public" and bot.owner_id == subject)
 
-    def _legacy_bot_data(self, bot_id: str) -> dict[str, Any] | None:
-        bot_json = os.path.join(self._bot_dir(bot_id), "bot.json")
-        if not os.path.isfile(bot_json):
-            return None
-        try:
-            with open(bot_json, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict) or not data.get("id"):
-                return None
-            safe_data = _sanitize_audit_metadata(data)
-            # A JSON read is a one-way compatibility import.  Once the row
-            # exists, future reads never consult this file again.
-            self.metadata_store.upsert_bot(
-                {
-                    "bot_id": str(safe_data["id"]),
-                    "issuer": str(safe_data.get("issuer") or ""),
-                    "tenant_id": str(safe_data.get("tenant_id") or ""),
-                    "owner_subject": safe_data.get("owner_id"),
-                    "visibility": safe_data.get("visibility") or "private",
-                    "definition": safe_data,
-                    "created_at": safe_data.get("created_at"),
-                    "updated_at": safe_data.get("updated_at"),
-                }
-            )
-            return safe_data
-        except Exception:
-            return None
-
     def _runtime_dir(self, bot_id: str, user_id: str | None = None) -> str:
         """Return per-user mutable state directory for public Bots."""
         bot_dir = self._bot_dir(bot_id)
@@ -464,16 +368,6 @@ class BotManager:
         if bot and bot.visibility == "public" and partition is not None:
             return os.path.join(bot_dir, "users", partition)
         return bot_dir
-
-    def _history_path(self, bot_id: str, user_id: str | None = None) -> str:
-        return os.path.join(self._runtime_dir(bot_id, user_id), "history.json")
-
-    def _history_jsonl_path(self, bot_id: str, user_id: str | None = None) -> str:
-        """Append-only session history path used by new writes."""
-        return os.path.join(self._runtime_dir(bot_id, user_id), "history.jsonl")
-
-    def _history_index_path(self, bot_id: str, user_id: str | None = None) -> str:
-        return f"{self._history_jsonl_path(bot_id, user_id)}.idx"
 
     def _history_session_lock(self, bot_id: str, user_id: str | None = None) -> threading.RLock:
         """Return a stable lock for one bot/user history stream."""
@@ -518,520 +412,8 @@ class BotManager:
                     with suppress(OSError):
                         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
-    def _rebuild_history_index_unlocked(self, jsonl_path: str, index_path: str | None = None) -> None:
-        index_path = index_path or f"{jsonl_path}.idx"
-        tmp_path = f"{index_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        try:
-            with open(jsonl_path, "rb") as source, open(tmp_path, "w", encoding="utf-8") as index:
-                while True:
-                    offset = source.tell()
-                    raw = source.readline()
-                    if not raw:
-                        break
-                    try:
-                        item = json.loads(raw.decode("utf-8"))
-                    except (UnicodeDecodeError, TypeError, ValueError):
-                        continue
-                    if not isinstance(item, dict):
-                        continue
-                    index.write(json.dumps({"id": item.get("id", ""), "offset": offset, "end": source.tell()}, ensure_ascii=False))
-                    index.write("\n")
-                index.flush()
-                os.fsync(index.fileno())
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, index_path)
-        except Exception:
-            with suppress(OSError):
-                os.remove(tmp_path)
-            raise
-
-    def _load_history_index_unlocked(
-        self, jsonl_path: str, index_path: str | None = None, *, rebuild_on_error: bool = True
-    ) -> list[dict[str, Any]]:
-        index_path = index_path or f"{jsonl_path}.idx"
-        try:
-            file_size = os.path.getsize(jsonl_path)
-            entries: list[dict[str, Any]] = []
-            with open(index_path, "r", encoding="utf-8") as index:
-                for line in index:
-                    item = json.loads(line)
-                    if isinstance(item, dict) and isinstance(item.get("offset"), int) and isinstance(item.get("end"), int):
-                        entries.append(item)
-            previous_end = 0
-            for item in entries:
-                offset = item["offset"]
-                end = item["end"]
-                if offset < previous_end or end <= offset or end > file_size:
-                    raise ValueError("history index is invalid")
-                previous_end = end
-            last_end = entries[-1].get("end", 0) if entries else 0
-            incomplete_tail = False
-            if last_end != file_size:
-                # A process can die after appending a partial final JSON row
-                # but before the index fsync.  Keep the valid prefix readable;
-                # a complete malformed line is still treated as corruption.
-                with open(jsonl_path, "rb") as source:
-                    source.seek(last_end)
-                    trailing = source.read()
-                incomplete_tail = bool(trailing) and b"\n" not in trailing
-                if not incomplete_tail:
-                    # A malformed final line (or a newline-only torn write)
-                    # can be discarded safely because it is not represented
-                    # by the index.  A valid JSON object after the indexed
-                    # prefix means the index is genuinely stale and must be
-                    # rebuilt instead.
-                    trailing_has_valid_row = False
-                    for raw in trailing.splitlines():
-                        if not raw.strip():
-                            continue
-                        try:
-                            candidate = json.loads(raw.decode("utf-8"))
-                        except (UnicodeDecodeError, TypeError, ValueError):
-                            continue
-                        if isinstance(candidate, dict):
-                            trailing_has_valid_row = True
-                            break
-                    if trailing_has_valid_row:
-                        raise ValueError("history index is stale")
-                    incomplete_tail = True
-                # Remove only the unindexed partial tail so the next append
-                # starts at a valid line boundary.
-                with open(jsonl_path, "r+b") as source:
-                    source.truncate(last_end)
-                    source.flush()
-                    os.fsync(source.fileno())
-                file_size = last_end
-            if not entries and file_size and not incomplete_tail:
-                raise ValueError("history index is empty")
-            return entries
-        except (OSError, TypeError, ValueError, json.JSONDecodeError):
-            if not rebuild_on_error:
-                raise
-            self._rebuild_history_index_unlocked(jsonl_path, index_path)
-            return self._load_history_index_unlocked(jsonl_path, index_path, rebuild_on_error=False)
-
-    def _read_history_page_from_index_unlocked(
-        self, jsonl_path: str, entries: list[dict[str, Any]], start: int, limit: int
-    ) -> list[dict[str, Any]]:
-        if not entries or start >= len(entries):
-            return []
-        page: list[dict[str, Any]] = []
-        with open(jsonl_path, "rb") as stream:
-            for index in range(start, min(len(entries), start + limit)):
-                expected = entries[index]
-                stream.seek(max(0, int(expected.get("offset", 0))))
-                raw = stream.readline()
-                if not raw:
-                    raise ValueError("history JSONL is shorter than its index")
-                if stream.tell() != expected.get("end"):
-                    raise ValueError("history index end mismatch")
-                try:
-                    item = json.loads(raw.decode("utf-8"))
-                except (UnicodeDecodeError, TypeError, ValueError) as exc:
-                    raise ValueError("history JSONL contains an invalid row") from exc
-                if not isinstance(item, dict) or item.get("id", "") != expected.get("id", ""):
-                    raise ValueError("history index row mismatch")
-                page.append(item)
-        return page
-
-    def _migrate_history_to_jsonl_unlocked(self, bot_id: str, user_id: str | None = None) -> str:
-        """Create the append-only history beside a legacy JSON snapshot.
-
-        The migration is deliberately additive: the old JSON file remains as a
-        rollback/compatibility snapshot, while all subsequent appends go to
-        JSONL.  It runs under ``self._lock`` and only once per runtime path.
-        """
-        jsonl_path = self._history_jsonl_path(bot_id, user_id)
-        if os.path.exists(jsonl_path):
-            return jsonl_path
-        legacy_path = self._history_path(bot_id, user_id)
-        if not os.path.isfile(legacy_path):
-            return jsonl_path
-        try:
-            with open(legacy_path, "r", encoding="utf-8") as stream:
-                history = json.load(stream)
-            if not isinstance(history, list):
-                return jsonl_path
-            parent = os.path.dirname(jsonl_path)
-            os.makedirs(parent, mode=0o700, exist_ok=True)
-            tmp_path = f"{jsonl_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-            with open(tmp_path, "w", encoding="utf-8") as output:
-                for item in history:
-                    if isinstance(item, dict):
-                        output.write(json.dumps(item, ensure_ascii=False, default=str, separators=(",", ":")))
-                        output.write("\n")
-                output.flush()
-                os.fsync(output.fileno())
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, jsonl_path)
-            self._rebuild_history_index_unlocked(jsonl_path)
-        except (OSError, TypeError, ValueError):
-            with suppress(OSError):
-                os.remove(locals().get("tmp_path", ""))
-        return jsonl_path
-
-    def _compact_history_jsonl_unlocked(self, jsonl_path: str) -> None:
-        """Compact an oversized JSONL file while retaining recent messages."""
-        try:
-            recent: deque[dict[str, Any]] = deque(maxlen=5000)
-            total_bytes = 0
-            with open(jsonl_path, "r", encoding="utf-8") as stream:
-                for line in stream:
-                    try:
-                        item = json.loads(line)
-                    except (TypeError, ValueError):
-                        continue
-                    if isinstance(item, dict):
-                        recent.append(item)
-            # Calculate from newest to oldest so the retained tail fits the
-            # same byte budget as the legacy JSON implementation.
-            retained: list[dict[str, Any]] = []
-            total_bytes = 0
-            for item in reversed(recent):
-                size = _estimate_history_entry_bytes(item)
-                if retained and total_bytes + size > MAX_HISTORY_TOTAL_BYTES:
-                    break
-                retained.append(item)
-                total_bytes += size
-            retained.reverse()
-            tmp_path = f"{jsonl_path}.{os.getpid()}.{threading.get_ident()}.compact.tmp"
-            with open(tmp_path, "w", encoding="utf-8") as output:
-                for item in retained:
-                    output.write(json.dumps(item, ensure_ascii=False, default=str, separators=(",", ":")))
-                    output.write("\n")
-                output.flush()
-                os.fsync(output.fileno())
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, jsonl_path)
-            self._rebuild_history_index_unlocked(jsonl_path)
-        except (OSError, TypeError, ValueError):
-            with suppress(OSError):
-                os.remove(locals().get("tmp_path", ""))
-
-    def _replace_history_jsonl_unlocked(self, jsonl_path: str, history: list[dict[str, Any]]) -> None:
-        tmp_path = f"{jsonl_path}.{os.getpid()}.{threading.get_ident()}.replace.tmp"
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as output:
-                for item in history:
-                    output.write(json.dumps(item, ensure_ascii=False, default=str, separators=(",", ":")))
-                    output.write("\n")
-                output.flush()
-                os.fsync(output.fileno())
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, jsonl_path)
-            self._rebuild_history_index_unlocked(jsonl_path)
-        except Exception:
-            with suppress(OSError):
-                os.remove(tmp_path)
-            raise
-
-    def _read_history_jsonl_unlocked(
-        self,
-        jsonl_path: str,
-        limit: int,
-        before_id: str | None = None,
-    ) -> dict[str, Any]:
-        try:
-            entries = self._load_history_index_unlocked(jsonl_path)
-        except (OSError, ValueError, TypeError):
-            return {"history": [], "total": 0, "has_more": False}
-        total = len(entries)
-        if not total:
-            return {"history": [], "total": 0, "has_more": False}
-
-        page_limit = max(1, int(limit))
-        if before_id is None:
-            target = total
-        else:
-            target = next((idx for idx, item in enumerate(entries) if item.get("id") == before_id), -1)
-            if target < 0:
-                return {"history": [], "total": total, "has_more": False}
-        start = max(0, target - page_limit)
-        try:
-            page = self._read_history_page_from_index_unlocked(jsonl_path, entries, start, target - start)
-        except (OSError, ValueError, TypeError):
-            # A crash or manual edit can leave a same-sized but stale index.
-            # Rebuild once and retry the requested page from the repaired map.
-            try:
-                self._rebuild_history_index_unlocked(jsonl_path)
-                entries = self._load_history_index_unlocked(jsonl_path)
-                total = len(entries)
-                if before_id is None:
-                    target = total
-                else:
-                    target = next((idx for idx, item in enumerate(entries) if item.get("id") == before_id), -1)
-                    if target < 0:
-                        return {"history": [], "total": total, "has_more": False}
-                start = max(0, target - page_limit)
-                page = self._read_history_page_from_index_unlocked(jsonl_path, entries, start, target - start)
-            except (OSError, ValueError, TypeError):
-                return {"history": [], "total": 0, "has_more": False}
-        return {"history": page, "total": total, "has_more": start > 0}
-
-    def _read_legacy_history_unlocked(
-        self,
-        bot_id: str,
-        limit: int,
-        before_id: str | None = None,
-        user_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Read a legacy snapshot without making it the live write target."""
-        jsonl_path = self._history_jsonl_path(bot_id, user_id)
-        if os.path.isfile(jsonl_path):
-            return self._read_history_jsonl_unlocked(jsonl_path, limit, before_id)
-
-        hist_path = self._history_path(bot_id, user_id)
-        if not os.path.isfile(hist_path):
-            return {"history": [], "total": 0, "has_more": False}
-        try:
-            if os.path.getsize(hist_path) > MAX_HISTORY_TOTAL_BYTES:
-                return {
-                    "history": [],
-                    "total": 0,
-                    "has_more": False,
-                    "truncated": True,
-                }
-            with open(hist_path, "r", encoding="utf-8") as f:
-                raw_history = json.load(f)
-        except Exception:
-            return {"history": [], "total": 0, "has_more": False}
-        if not isinstance(raw_history, list):
-            return {"history": [], "total": 0, "has_more": False}
-        history = [item for item in raw_history if isinstance(item, dict)]
-        total = len(history)
-        page_limit = max(1, int(limit))
-        if before_id:
-            target = next(
-                (index for index, item in enumerate(history) if item.get("id") == before_id),
-                -1,
-            )
-            if target <= 0:
-                return {"history": [], "total": total, "has_more": False}
-            start = max(0, target - page_limit)
-            return {
-                "history": history[start:target],
-                "total": total,
-                "has_more": start > 0,
-            }
-        start = max(0, total - page_limit)
-        return {
-            "history": history[start:],
-            "total": total,
-            "has_more": start > 0,
-        }
-
-    def _migrate_legacy_history_if_needed(
-        self,
-        bot_id: str,
-        *,
-        user_id: str | None = None,
-    ) -> dict[str, str]:
-        bot = self.get_bot(bot_id)
-        scope = self._metadata_scope(bot_id, user_id=user_id, bot=bot)
-        current = self.metadata_store.read_conversation(
-            bot_id=bot_id,
-            limit=1,
-            **scope,
-        )
-        if current.get("storage_exists"):
-            return scope
-
-        legacy = self._read_legacy_history_unlocked(
-            bot_id,
-            limit=5000,
-            user_id=user_id,
-        )
-        messages = legacy.get("history") or []
-        if messages:
-            self.metadata_store.replace_conversation(
-                session_id=self.metadata_store.session_id(bot_id, **scope),
-                bot_id=bot_id,
-                messages=messages,
-                **scope,
-            )
-        return scope
-
     def _uploads_dir(self, bot_id: str, user_id: str | None = None) -> str:
         return os.path.join(self._runtime_dir(bot_id, user_id), "uploads")
-
-    def ensure_legacy_state(self, bot_id: str, user_id: str | None = None) -> None:
-        """Keep pre-auth public BOT state quarantined.
-
-        The old root directory may contain data created before user
-        authentication existed.  Its owner cannot be proven from the files, so
-        authenticated requests must never copy it into a user's partition.
-        This compatibility hook intentionally does nothing; local mode still
-        reads the legacy root through ``_runtime_dir``.
-        """
-        return
-
-    def migrate_legacy_state(self, bot_id: str, target_user_id: str) -> None:
-        """Explicitly migrate legacy state for an administrator-led operation.
-
-        Regular request paths never call this method.  A future administrative
-        migration workflow must provide the concrete destination subject so the
-        old data is assigned deliberately rather than inherited by every user.
-        """
-        if not target_user_id or target_user_id == "local":
-            raise ValueError("迁移旧版智能体数据必须指定明确的用户 subject")
-        self._migrate_legacy_state_to_user(bot_id, target_user_id)
-
-    def _migrate_legacy_state_to_user(self, bot_id: str, user_id: str | None = None) -> None:
-        """Copy quarantined pre-auth state only for an explicit destination."""
-        bot = self.get_bot(bot_id)
-        effective_user_id = runtime_user_id.get() if user_id is None else str(user_id)
-        if not bot or bot.visibility != "public" or effective_user_id == "local":
-            return
-
-        bot_dir = self._bot_dir(bot_id)
-        partition_dir = self._runtime_dir(bot_id, effective_user_id)
-        if partition_dir == bot_dir:
-            return
-
-        legacy_history = os.path.join(bot_dir, "history.json")
-        legacy_memory = os.path.join(bot_dir, "memory.json")
-        legacy_uploads = os.path.join(bot_dir, "uploads")
-        target_uploads = os.path.join(partition_dir, "uploads")
-        migration_marker = os.path.join(partition_dir, ".legacy_state_migrated")
-        scope = self._metadata_scope(
-            bot_id,
-            user_id=effective_user_id,
-            bot=bot,
-        )
-
-        with self._lock:
-            if os.path.exists(migration_marker):
-                return
-            legacy_state_exists = (
-                os.path.isfile(legacy_history)
-                or os.path.isfile(legacy_memory)
-                or os.path.isdir(legacy_uploads)
-            )
-            if not legacy_state_exists:
-                return
-
-            # The explicit migration target is now a SQLite scope.  Do not
-            # create new history.json/memory.json files for the target user;
-            # those files were the old structured metadata format.
-            if os.path.isfile(legacy_history):
-                try:
-                    with open(legacy_history, "r", encoding="utf-8") as f:
-                        history = json.load(f)
-                    if isinstance(history, list):
-                        bounded_history = []
-                        for item in history[-5000:]:
-                            if not isinstance(item, dict):
-                                continue
-                            bounded = dict(item)
-                            bounded["content"] = _truncate_history_text(bounded.get("content"))
-                            bounded["metadata"] = _bound_history_metadata(bounded.get("metadata"))
-                            bounded_history.append(bounded)
-                        bounded_history = _trim_history_to_budget(bounded_history)
-                        target_history = self.metadata_store.read_conversation(
-                            bot_id=bot_id,
-                            limit=1,
-                            **scope,
-                        )
-                        if bounded_history and not target_history.get("storage_exists"):
-                            self.metadata_store.replace_conversation(
-                                session_id=self.metadata_store.session_id(
-                                    bot_id,
-                                    **scope,
-                                ),
-                                bot_id=bot_id,
-                                messages=bounded_history,
-                                **scope,
-                            )
-                except (OSError, ValueError, TypeError):
-                    # A corrupt legacy file must not make an authenticated BOT
-                    # unusable; the normal empty-history path will recover.
-                    pass
-
-            if os.path.isfile(legacy_memory):
-                try:
-                    with open(legacy_memory, "r", encoding="utf-8") as f:
-                        memories = json.load(f)
-                    if isinstance(memories, list):
-                        if not self.metadata_store.has_memory_scope(bot_id, **scope):
-                            for item in memories:
-                                if isinstance(item, dict):
-                                    self.metadata_store.upsert_memory(
-                                        bot_id=bot_id,
-                                        memory=item,
-                                        **scope,
-                                    )
-                except (OSError, ValueError, TypeError):
-                    pass
-
-            if os.path.isdir(legacy_uploads):
-                try:
-                    os.makedirs(target_uploads, exist_ok=True)
-                    os.chmod(target_uploads, 0o700)
-                    copied_count = 0
-                    copied_bytes = 0
-                    for filename in os.listdir(legacy_uploads):
-                        source = os.path.join(legacy_uploads, filename)
-                        target = os.path.join(target_uploads, filename)
-                        # Legacy files are local persistence, but skip links and
-                        # directories so migration cannot copy outside the BOT.
-                        if os.path.islink(source) or not os.path.isfile(source):
-                            continue
-                        if os.path.exists(target):
-                            copied_size = os.path.getsize(target)
-                        else:
-                            try:
-                                source_size = os.path.getsize(source)
-                            except OSError:
-                                continue
-                            if copied_count >= MAX_RUNTIME_FILES or copied_bytes + source_size > MAX_RUNTIME_TOTAL_FILE_BYTES:
-                                break
-                            try:
-                                shutil.copy2(source, target)
-                                copied_count += 1
-                                copied_bytes += source_size
-                            except OSError:
-                                continue
-                            copied_size = source_size
-                        try:
-                            digest = hashlib.sha256()
-                            with open(target, "rb") as target_file:
-                                for chunk in iter(lambda: target_file.read(1024 * 1024), b""):
-                                    digest.update(chunk)
-                            stat = os.stat(target)
-                        except OSError:
-                            continue
-                        file_id = hashlib.sha256(
-                            (
-                                f"{bot_id}|{scope['issuer']}|{scope['tenant_id']}|"
-                                f"{scope['owner_subject']}|{filename}|{digest.hexdigest()}"
-                            ).encode("utf-8")
-                        ).hexdigest()[:32]
-                        relative_target = os.path.relpath(target, self.data_dir).replace(
-                            os.sep,
-                            "/",
-                        )
-                        self.metadata_store.upsert_file(
-                            {
-                                "file_id": file_id,
-                                "bot_id": bot_id,
-                                "blob_uri": f"local://{relative_target}",
-                                "original_name": re.sub(r"^f_\d+_", "", filename),
-                                "stored_name": filename,
-                                "content_type": None,
-                                "size_bytes": int(stat.st_size or copied_size),
-                                "sha256": digest.hexdigest(),
-                                **scope,
-                            }
-                        )
-                except OSError:
-                    pass
-
-            # The marker prevents a user who explicitly deleted an inherited
-            # file/history from seeing it resurrected on the next request.
-            try:
-                _atomic_dump_json(migration_marker, {"version": 1}, default=str)
-            except OSError:
-                pass
 
     def _ensure_default_bot(self):
         default_id = "default_assistant"
@@ -1065,8 +447,7 @@ class BotManager:
             except BotIdConflict:
                 pass
         else:
-            # 升级已有 default_assistant 的描述与人设，平滑扩展多云业务，
-            # 统一通过 SQLite 保存定义，旧 bot.json 只作为迁移源。
+            # 升级已有 default_assistant 的描述与人设，平滑扩展多云业务。
             existing = self.get_bot(default_id)
             if existing:
                 previous_definition = existing.model_dump()
@@ -1111,14 +492,6 @@ class BotManager:
                 pass
 
     def list_bots(self, user_id: str | None = None) -> list[dict[str, Any]]:
-        # Import old definitions only when the SQLite row is absent.  This
-        # keeps a pre-migration deployment usable without making JSON the live
-        # source after the first read.
-        if os.path.isdir(self.bots_dir):
-            for entry in os.listdir(self.bots_dir):  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
-                if self.metadata_store.get_bot(entry) is None:
-                    self._legacy_bot_data(entry)
-
         result = []
         active_scope = runtime_auth_scope.get()
         for data in self.metadata_store.list_bots():
@@ -1337,8 +710,6 @@ class BotManager:
 
     def get_bot(self, bot_id: str) -> BotConfig | None:
         data = self.metadata_store.get_bot(bot_id)
-        if data is None:
-            data = self._legacy_bot_data(bot_id)
         if not isinstance(data, dict):
             return None
         try:
@@ -1389,24 +760,38 @@ class BotManager:
             tenant_id=active_scope.tenant_id if tenant_id is None else str(tenant_id or ""),
             visibility=visibility,
         )
+        bot_directory = self._bot_dir(bot.id)
+        bot_directory_existed = os.path.isdir(bot_directory)
         with self._lock:
-            b_dir = self._bot_dir(bot.id)
-            os.makedirs(b_dir, exist_ok=True)  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
-            bot.updated_at = now_iso()
-            inserted = self.metadata_store.insert_bot(
-                {
-                    "bot_id": bot.id,
-                    "owner_subject": bot.owner_id,
-                    "issuer": bot.issuer,
-                    "tenant_id": bot.tenant_id,
-                    "visibility": bot.visibility,
-                    "definition": bot.model_dump(),
-                    "created_at": bot.created_at,
-                    "updated_at": bot.updated_at,
-                }
-            )
-            if not inserted:
-                raise BotIdConflict(f"智能体 ID 已被其他创建请求占用: {bot.id}")
+            try:
+                os.makedirs(bot_directory, exist_ok=True)  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
+                bot.updated_at = now_iso()
+                inserted = self.metadata_store.insert_bot(
+                    {
+                        "bot_id": bot.id,
+                        "owner_subject": bot.owner_id,
+                        "issuer": bot.issuer,
+                        "tenant_id": bot.tenant_id,
+                        "visibility": bot.visibility,
+                        "definition": bot.model_dump(),
+                        "created_at": bot.created_at,
+                        "updated_at": bot.updated_at,
+                    },
+                    max_scope_items=(
+                        MAX_BOTS_PER_SCOPE
+                        if bot.visibility != "public"
+                        else None
+                    ),
+                )
+                if not inserted:
+                    raise BotIdConflict(f"智能体 ID 已被其他创建请求占用: {bot.id}")
+            except MetadataQuotaExceeded as exc:
+                if not bot_directory_existed:
+                    with suppress(OSError):
+                        shutil.rmtree(bot_directory)
+                raise ResourceQuotaExceeded(
+                    f"每个认证作用域最多创建 {MAX_BOTS_PER_SCOPE} 个私有智能体，请先删除不再使用的智能体"
+                ) from exc
         return bot
 
     def save_bot(self, bot: BotConfig):
@@ -1607,17 +992,37 @@ class BotManager:
             raise ValueError(
                 f"强化原因不能超过 {MAX_GUIDELINE_REASON_CHARS} 个字符"
             )
+        instruction_key = normalize_guideline_instruction(instruction)
         guideline = LearnedGuideline(
-            id=f"g-{uuid.uuid4().hex}",
+            id=f"g-{hashlib.sha256(instruction_key.encode('utf-8')).hexdigest()[:32]}",
             instruction=instruction,
             reason=reason,
         )
-        self.metadata_store.insert_guideline(
-            bot_id=bot_id,
-            guideline=guideline.model_dump(),
-            **self._guideline_scope(bot),
+        try:
+            inserted = self.metadata_store.insert_guideline(
+                bot_id=bot_id,
+                guideline=guideline.model_dump(),
+                max_scope_items=MAX_GUIDELINES_PER_SCOPE,
+                **self._guideline_scope(bot),
+            )
+        except MetadataQuotaExceeded as exc:
+            raise ResourceQuotaExceeded(
+                f"每个认证作用域最多保存 {MAX_GUIDELINES_PER_SCOPE} 条行为准则，请先清理不再适用的准则"
+            ) from exc
+        if inserted:
+            return guideline
+        refreshed = self.get_bot(bot_id)
+        duplicate = next(
+            (
+                item
+                for item in (refreshed.learned_guidelines if refreshed else [])
+                if normalize_guideline_instruction(item.instruction) == instruction_key
+            ),
+            None,
         )
-        return guideline
+        if duplicate:
+            return duplicate
+        raise ValueError("行为准则保存失败，请重新读取后重试")
 
     def remove_learned_guideline(self, bot_id: str, guideline_id: str) -> bool:
         bot = self.get_bot(bot_id)
@@ -1631,6 +1036,58 @@ class BotManager:
             **self._guideline_scope(bot),
         )
 
+    def list_learned_guidelines(self, bot_id: str) -> list[LearnedGuideline]:
+        bot = self.get_bot(bot_id)
+        if not bot or not self.can_access_bot(bot):
+            return []
+        return list(bot.learned_guidelines)
+
+    def replace_learned_guideline(
+        self,
+        bot_id: str,
+        guideline_id: str,
+        instruction: str,
+        reason: str = "",
+        *,
+        expected_instruction: str | None = None,
+    ) -> LearnedGuideline | None:
+        bot = self.get_bot(bot_id)
+        if not bot:
+            return None
+        if not self.can_edit_bot_definition(bot):
+            raise PermissionError("无权修改该智能体的共享定义")
+        instruction = str(instruction or "").strip()
+        reason = str(reason or "").strip()
+        if not instruction:
+            raise ValueError("准则内容不能为空")
+        if len(instruction) > MAX_GUIDELINE_INSTRUCTION_CHARS:
+            raise ValueError(
+                f"准则内容不能超过 {MAX_GUIDELINE_INSTRUCTION_CHARS} 个字符"
+            )
+        if len(reason) > MAX_GUIDELINE_REASON_CHARS:
+            raise ValueError(
+                f"强化原因不能超过 {MAX_GUIDELINE_REASON_CHARS} 个字符"
+            )
+        updated = self.metadata_store.update_guideline(
+            bot_id,
+            guideline_id,
+            instruction,
+            reason,
+            expected_instruction=expected_instruction,
+            **self._guideline_scope(bot),
+        )
+        if not updated:
+            return None
+        refreshed = self.get_bot(bot_id)
+        return next(
+            (
+                item
+                for item in (refreshed.learned_guidelines if refreshed else [])
+                if item.id == guideline_id
+            ),
+            None,
+        )
+
     # -------------------------------------------------------------
     # 长期事实记忆系统 (Memory System)
     # -------------------------------------------------------------
@@ -1640,26 +1097,6 @@ class BotManager:
             return []
         scope = self._metadata_scope(bot_id, bot=bot)
         rows = self.metadata_store.list_memories(bot_id, **scope)
-        if not rows and not self.metadata_store.has_memory_scope(bot_id, **scope):
-            # Compatibility fallback is permitted only when SQLite has no
-            # rows for this scope.  Import once so subsequent reads are
-            # SQLite-only.
-            legacy_path = os.path.join(self._runtime_dir(bot_id), "memory.json")
-            if os.path.isfile(legacy_path):
-                try:
-                    with open(legacy_path, "r", encoding="utf-8") as f:
-                        raw = json.load(f)
-                    if isinstance(raw, list):
-                        for item in raw:
-                            if isinstance(item, dict):
-                                self.metadata_store.upsert_memory(
-                                    bot_id=bot_id,
-                                    memory=item,
-                                    **scope,
-                                )
-                        rows = self.metadata_store.list_memories(bot_id, **scope)
-                except Exception:
-                    rows = []
         try:
             return [MemoryItem(**item) for item in rows]
         except Exception:
@@ -1696,13 +1133,17 @@ class BotManager:
                 created_at=str(existing.get("created_at") if existing else now_str),
                 updated_at=now_str,
             )
-            self.metadata_store.upsert_memory(
-                bot_id=bot_id,
-                memory=target_item.model_dump(),
-                **scope,
-            )
-            with suppress(OSError):
-                os.remove(os.path.join(self._runtime_dir(bot_id), "memory.json"))
+            try:
+                self.metadata_store.upsert_memory(
+                    bot_id=bot_id,
+                    memory=target_item.model_dump(),
+                    max_scope_items=MAX_MEMORIES_PER_SCOPE,
+                    **scope,
+                )
+            except MetadataQuotaExceeded as exc:
+                raise ResourceQuotaExceeded(
+                    f"每个认证作用域最多保存 {MAX_MEMORIES_PER_SCOPE} 条长期记忆，请先删除不再使用的记忆"
+                ) from exc
             return target_item
 
     def delete_memory(self, bot_id: str, key: str) -> bool:
@@ -1710,18 +1151,11 @@ class BotManager:
             bot = self.get_bot(bot_id)
             if not bot:
                 return False
-            # Force the one-time compatibility import before deleting.  The
-            # SQLite tombstone then prevents a leftover legacy JSON snapshot
-            # from recreating the fact on a later read.
-            self.list_memories(bot_id)
             removed = self.metadata_store.delete_memory(
                 bot_id,
                 key,
                 **self._metadata_scope(bot_id, bot=bot),
             )
-            if removed:
-                with suppress(OSError):
-                    os.remove(os.path.join(self._runtime_dir(bot_id), "memory.json"))
             return removed
 
     # -------------------------------------------------------------
@@ -1733,45 +1167,13 @@ class BotManager:
         os.chmod(s_dir, 0o700)
         return s_dir
 
-    def _legacy_script_skills_dir(self, bot_id: str) -> str:
-        """Read-only location used once when importing pre-split script data."""
-        return os.path.join(self._runtime_dir(bot_id), "skills")
-
     def _script_skill_source_path(self, bot_id: str, metadata: dict[str, Any]) -> str:
-        """Resolve an immutable source within this identity's skill directory.
-
-        Old name.py files inside this same identity's directory may be imported
-        only with a matching recorded hash. Unowned root files are never a
-        source for authenticated public users, even with an old scoped SQL row.
-        """
+        """Resolve an immutable source within this identity's skill directory."""
         directory = self._script_skills_dir(bot_id)
-        legacy_directory = self._legacy_script_skills_dir(bot_id)
         expected = str(metadata.get("code_sha256") or "").lower()
-        name = str(metadata.get("name") or "")
-        if not re.fullmatch(r"[a-zA-Z0-9_]{1,128}", name):
-            raise ValueError("技能名称不合法")
         if not re.fullmatch(r"[0-9a-f]{64}", expected):
-            for candidate in (os.path.join(directory, f"{name}.py"), os.path.join(legacy_directory, f"{name}.py")):
-                if not os.path.islink(candidate) and os.path.isfile(candidate):
-                    return candidate
-            return os.path.join(directory, f"{name}.py")
-        destination = os.path.join(directory, f"s_{expected}.py")
-        if os.path.isfile(destination):
-            return destination
-        # This fallback is only reachable with an existing scoped SQL row.
-        for old_path in (
-            os.path.join(directory, f"{name}.py"),
-            os.path.join(legacy_directory, f"s_{expected}.py"),
-            os.path.join(legacy_directory, f"{name}.py"),
-        ):
-            if os.path.islink(old_path) or not os.path.isfile(old_path):
-                continue
-            with open(old_path, "rb") as source:
-                code = source.read(64 * 1024 + 1)
-            if len(code) <= 64 * 1024 and hashlib.sha256(code).hexdigest() == expected:
-                self._write_script_skill_source(destination, code)
-                break
-        return destination
+            raise ValueError("技能元数据缺少有效源码哈希")
+        return os.path.join(directory, f"s_{expected}.py")
 
     @staticmethod
     def _write_script_skill_source(destination: str, code: bytes) -> None:
@@ -1823,43 +1225,6 @@ class BotManager:
     def _list_script_skills_unlocked(self, bot_id: str, bot: BotConfig) -> list[ScriptSkillItem]:
         scope = self._metadata_scope(bot_id, bot=bot)
         rows = self.metadata_store.list_script_skills(bot_id, **scope)
-        if not rows:
-            # One-time data import for pre-split script metadata.  Source
-            # Python remains in the file layer and is never copied into SQL.
-            directories = [self._script_skills_dir(bot_id)]
-            legacy_directory = self._legacy_script_skills_dir(bot_id)
-            if os.path.isdir(legacy_directory) and legacy_directory not in directories:
-                directories.append(legacy_directory)
-            for s_dir in directories:
-                for file in os.listdir(s_dir):  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
-                    if not file.endswith(".json"):
-                        continue
-                    try:
-                        with open(os.path.join(s_dir, file), "r", encoding="utf-8") as f:
-                            meta = json.load(f)
-                        if meta.get("schema_format", "legacy-description") == "legacy-description":
-                            meta["schema_format"] = "description-map"
-                        name = str(meta.get("name") or "")
-                        if not re.fullmatch(r"[a-zA-Z0-9_]{1,128}", name):
-                            continue
-                        py_file = os.path.join(s_dir, f"{name}.py")
-                        code = ""
-                        if os.path.isfile(py_file) and not os.path.islink(py_file):
-                            with open(py_file, "r", encoding="utf-8", newline="") as pf:
-                                code = pf.read(64 * 1024 + 1)
-                        if len(code.encode("utf-8")) > 64 * 1024:
-                            continue
-                        self.metadata_store.upsert_script_skill(
-                            bot_id=bot_id,
-                            skill=meta,
-                            code_uri=f"local://data/bots/{bot_id}/script_skills/{name}.py",
-                            code_sha256=hashlib.sha256(code.encode("utf-8")).hexdigest() if code else None,
-                            **scope,
-                        )
-                        os.remove(os.path.join(s_dir, file))
-                    except Exception:
-                        continue
-            rows = self.metadata_store.list_script_skills(bot_id, **scope)
         result = []
         for meta in rows:
             try:
@@ -1917,7 +1282,6 @@ class BotManager:
                 raise ValueError("智能体不存在")
             if not self.can_access_bot(bot):
                 raise PermissionError("无权访问该智能体的技能")
-            s_dir = self._script_skills_dir(bot_id)
             clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
             if not re.fullmatch(r"[a-zA-Z0-9_]{1,128}", clean_name):
                 raise ValueError("技能名称长度必须为 1 到 128 个字符")
@@ -1925,6 +1289,7 @@ class BotManager:
             if len(code_bytes) > 64 * 1024:
                 raise ValueError("技能代码超过 64 KiB 限制")
             digest = hashlib.sha256(code_bytes).hexdigest()
+            s_dir = self._script_skills_dir(bot_id)
             py_file = os.path.join(s_dir, f"s_{digest}.py")
             scope = self._metadata_scope(bot_id, bot=bot)
             previous = self.metadata_store.get_script_skill(bot_id, clean_name, **scope)
@@ -2014,7 +1379,13 @@ class BotManager:
             return self.save_script_skill(bot_id, name, version.get("description", ""), code, version.get("input_schema", {}),
                                    schema_format=version.get("schema_format", "description-map"), expected_revision=expected_revision)
 
-    def delete_script_skill(self, bot_id: str, name: str) -> bool:
+    def delete_script_skill(
+        self,
+        bot_id: str,
+        name: str,
+        *,
+        expected_revision: int | None = None,
+    ) -> bool:
         with self._history_storage_lock(bot_id), self._lock:
             bot = self.get_bot(bot_id)
             if not bot or not self.can_access_bot(bot):
@@ -2024,6 +1395,13 @@ class BotManager:
             existing = self.get_script_skill(bot_id, clean_name)
             if existing is None:
                 return False
+            if (
+                expected_revision is not None
+                and existing.revision != expected_revision
+            ):
+                from core.extensions.store import ExtensionConflict
+
+                raise ExtensionConflict("技能已变更，请重新读取后删除")
             scope = self._metadata_scope(bot_id, bot=bot)
             metadata = self.metadata_store.get_script_skill(bot_id, clean_name, **scope)
             versions = self.metadata_store.list_script_skill_versions(bot_id, clean_name, **scope)
@@ -2032,8 +1410,6 @@ class BotManager:
                 clean_name,
                 **scope,
             )
-            with suppress(OSError):
-                os.remove(os.path.join(s_dir, f"{clean_name}.json"))
             if removed and metadata:
                 self._prune_script_skill_source(bot_id, str(metadata.get("code_sha256") or ""))
                 for version in versions:
@@ -2051,11 +1427,7 @@ class BotManager:
         """分页获取会话历史，返回 history, total 以及 has_more 状态供前端无限滚动"""
         with self._history_storage_lock(bot_id, user_id):
             with self._lock:
-                self.ensure_legacy_state(bot_id, user_id)
-                scope = self._migrate_legacy_history_if_needed(
-                    bot_id,
-                    user_id=user_id,
-                )
+                scope = self._metadata_scope(bot_id, user_id=user_id)
                 stored = self.metadata_store.read_conversation(
                     bot_id=bot_id,
                     limit=limit,
@@ -2064,23 +1436,12 @@ class BotManager:
                 )
                 if stored.get("storage_exists"):
                     return stored
-                # No SQLite session and no legacy rows: return an empty
-                # compatibility result.  New writes create the session row.
-                return self._read_legacy_history_unlocked(
-                    bot_id,
-                    limit,
-                    before_id,
-                    user_id,
-                )
+                return {"history": [], "total": 0, "has_more": False}
 
     def append_history(self, bot_id: str, role: str, content: str, metadata: dict | None = None, user_id: str | None = None):
         with self._history_storage_lock(bot_id, user_id):
             with self._lock:
-                self.ensure_legacy_state(bot_id, user_id)
-                scope = self._migrate_legacy_history_if_needed(
-                    bot_id,
-                    user_id=user_id,
-                )
+                scope = self._metadata_scope(bot_id, user_id=user_id)
                 msg = {
                     "id": f"msg-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}",
                     "role": role,
@@ -2104,22 +1465,11 @@ class BotManager:
             with self._lock:
                 runtime_dir = self._runtime_dir(bot_id, user_id)
                 self._history_clear_epochs[runtime_dir] = self._history_clear_epochs.get(runtime_dir, 0) + 1
-                self.ensure_legacy_state(bot_id, user_id)
-                scope = self._migrate_legacy_history_if_needed(
-                    bot_id,
-                    user_id=user_id,
-                )
+                scope = self._metadata_scope(bot_id, user_id=user_id)
                 self.metadata_store.clear_conversation(
                     bot_id=bot_id,
                     **scope,
                 )
-                for legacy_path in (
-                    self._history_path(bot_id, user_id),
-                    self._history_jsonl_path(bot_id, user_id),
-                    self._history_index_path(bot_id, user_id),
-                ):
-                    with suppress(OSError):
-                        os.remove(legacy_path)
             try:
                 from .engine import agent_engine
                 agent_engine.clear_sandbox(bot_id, user_id)
@@ -2203,7 +1553,6 @@ class BotManager:
         """
         with self._history_storage_lock(bot_id, user_id):
             with self._lock:
-                self.ensure_legacy_state(bot_id, user_id)
                 uploads_dir = self._uploads_dir(bot_id, user_id)
                 bot = self.get_bot(bot_id)
                 file_scope = self._metadata_scope(
@@ -2267,11 +1616,7 @@ class BotManager:
         """移除最后一条助手消息（用于触发重新生成）"""
         with self._history_storage_lock(bot_id, user_id):
             with self._lock:
-                self.ensure_legacy_state(bot_id, user_id)
-                scope = self._migrate_legacy_history_if_needed(
-                    bot_id,
-                    user_id=user_id,
-                )
+                scope = self._metadata_scope(bot_id, user_id=user_id)
                 return self.metadata_store.pop_last_assistant(
                     bot_id=bot_id,
                     **scope,
@@ -2281,11 +1626,7 @@ class BotManager:
         """截断历史记录至指定消息 ID（保留该消息及之前的内容，丢弃后续内容）"""
         with self._history_storage_lock(bot_id, user_id):
             with self._lock:
-                self.ensure_legacy_state(bot_id, user_id)
-                scope = self._migrate_legacy_history_if_needed(
-                    bot_id,
-                    user_id=user_id,
-                )
+                scope = self._metadata_scope(bot_id, user_id=user_id)
                 return self.metadata_store.truncate_conversation(
                     bot_id=bot_id,
                     message_id=keep_up_to_message_id,
@@ -2330,7 +1671,6 @@ class BotManager:
     def list_bot_files(self, bot_id: str, user_id: str | None = None) -> list[dict[str, Any]]:
         """查询指定智能体所有的上传与产出文件，带有大小、时间与引用状态"""
         with self._history_storage_lock(bot_id, user_id), self._lock:
-            self.ensure_legacy_state(bot_id, user_id)
             bot_dir = self._runtime_dir(bot_id, user_id)
             uploads_dir = os.path.join(bot_dir, "uploads")
             os.makedirs(uploads_dir, exist_ok=True)  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
@@ -2346,35 +1686,6 @@ class BotManager:
             file_list = []
             bot = self.get_bot(bot_id)
             scope = self._metadata_scope(bot_id, user_id=user_id, bot=bot)
-            metadata_rows = self.metadata_store.list_files(bot_id, **scope)
-            # Earlier generated files bypassed register_bot_file. Reconcile
-            # valid legacy files within this exact runtime partition even when
-            # uploaded-file rows already exist. New g_* orphans and scratch
-            # files are never promoted by a directory scan.
-            from .generated_files import validate_generated_file
-            known = {str(row["stored_name"]) for row in metadata_rows}
-            for entry in os.scandir(uploads_dir):
-                if (entry.name in known or entry.name.startswith((".", "_", "g_"))
-                    or not entry.is_file(follow_symlinks=False)
-                    or re.search(r"\.\d+\.\d+\.tmp(?:\.|$)", entry.name)
-                    or entry.name.lower().endswith(".bin")):
-                    continue
-                try:
-                    stat = entry.stat(follow_symlinks=False)
-                    if not stat.st_size or stat.st_size > MAX_RUNTIME_TOTAL_FILE_BYTES:
-                        continue
-                    validate_generated_file(entry.path)
-                    digest = hashlib.sha256()
-                    with open(entry.path, "rb") as stream:
-                        for block in iter(lambda: stream.read(1024 * 1024), b""):
-                            digest.update(block)
-                    self.register_bot_file(bot_id, file_id=hashlib.sha256(
-                        f"{bot_id}\0{scope}\0{entry.name}".encode("utf-8")
-                    ).hexdigest(), original_name=re.sub(r"^f_\d+_(?:[a-f0-9]{12}_)?", "", entry.name),
-                        stored_name=entry.name, content_type=None, size_bytes=stat.st_size,
-                        sha256=digest.hexdigest(), user_id=user_id)
-                except (OSError, ValueError, TypeError):
-                    continue
             metadata_rows = self.metadata_store.list_files(bot_id, **scope)
             candidates = [
                     (
@@ -2418,7 +1729,6 @@ class BotManager:
     def delete_bot_file(self, bot_id: str, filename: str, user_id: str | None = None) -> bool:
         """物理删除智能体专属目录下的单个文件"""
         with self._lock:
-            self.ensure_legacy_state(bot_id, user_id)
             bot_dir = self._runtime_dir(bot_id, user_id)
             safe_name = os.path.basename(filename)
             uploads_dir = os.path.join(bot_dir, "uploads")
@@ -2442,34 +1752,11 @@ class BotManager:
                 # Missing disk content is already deleted; finish the scoped
                 # metadata deletion so it no longer consumes file quota.
                 return self.metadata_store.delete_file(bot_id, target_name, **scope)
-            fp = os.path.join(uploads_dir, safe_name)
-            if os.path.exists(fp) and os.path.isfile(fp):
-                try:
-                    os.remove(fp)
-                    self.metadata_store.delete_file(bot_id, safe_name, **scope)
-                    return True
-                except Exception:
-                    return False
-            # 兼容按原始文件名删除 (如 image.png 匹配到 f_xxx_image.png)
-            if os.path.exists(uploads_dir):
-                for fn in os.listdir(uploads_dir):  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
-                    if fn == safe_name or fn.endswith(f"_{safe_name}"):
-                        target = os.path.join(uploads_dir, fn)
-                        if os.path.isfile(target):
-                            try:
-                                os.remove(target)
-                                self.metadata_store.delete_file(bot_id, fn, **scope)
-                                return True
-                            except Exception:
-                                return False
             return False
 
     # -------------------------------------------------------------
     # 多智能体协同链路与拓扑记录 (Multi-Agent Orchestration & Topology)
     # -------------------------------------------------------------
-    def _orchestrations_path(self) -> str:
-        return os.path.join(self.data_dir, "orchestrations.json")
-
     def record_orchestration(self, record: dict[str, Any]):
         """记录一条多智能体协同调用事件到 SQLite。"""
         with self._lock:
@@ -2481,7 +1768,6 @@ class BotManager:
             normalized_record = dict(record)
             if owner_subject and not normalized_record.get("owner_id"):
                 normalized_record["owner_id"] = owner_subject
-            self.orchestration_store.import_legacy_file(self._orchestrations_path())
             active_scope = runtime_auth_scope.get()
             self.orchestration_store.append(
                 normalized_record,
@@ -2493,7 +1779,6 @@ class BotManager:
     def get_orchestrations(self, limit: int = 50, user_id: str | None = None, is_admin: bool = False) -> list[dict[str, Any]]:
         """获取最近的多智能体协同流水；非管理员仅返回自己的事件。"""
         with self._lock:
-            self.orchestration_store.import_legacy_file(self._orchestrations_path())
             active_scope = runtime_auth_scope.get()
             return self.orchestration_store.list_recent(
                 issuer=active_scope.issuer,

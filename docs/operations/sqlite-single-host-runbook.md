@@ -37,15 +37,13 @@ export TC_STUDIO_CONFIG_PATH=/var/lib/tc-studio/config.json
 export TC_STUDIO_DATA_DIR=/var/lib/tc-studio/data
 export TC_STUDIO_STORAGE_DIR=/var/lib/tc-studio/storage
 export TC_STUDIO_RESULTS_DIR=/var/lib/tc-studio/storage/batch_results
-# 仅兼容旧版本 history.json；运行期事实在 SQLite，不依赖此文件
-export TC_STUDIO_HISTORY_PATH=/var/lib/tc-studio/storage/history.json
 ```
 
 当前 BOT/RAG 的结构化元数据已经由 SQLite 管理。Blob 根目录通过启动检查命令的
 `--blob-root` 参数指定；上传原件、RAG 原文档、技能 Python 源码和大型导出仍由现有
 `data/`/`storage/` 文件层管理。旧 `bot.json`、`memory.json`、`history.json`、
 `history.jsonl`、`session_summary.json`、技能 JSON、`docs.json` 和 `chunks.json`
-只作为迁移源或兼容回退，新写入不会创建这些结构化文件。
+会被运行期忽略，新写入不会创建这些结构化文件。
 
 RAG 文档不再使用全局 `document_id` 覆盖记录：SQLite 内部使用 `document_key`，
 并以 `document_id + bot_id + issuer + tenant_id + owner_subject` 组成作用域唯一边界；
@@ -53,13 +51,8 @@ RAG 文档不再使用全局 `document_id` 覆盖记录：SQLite 内部使用 `d
 BOT 准则已经拆到 `bot_guidelines` 表，新增和删除只修改单行，避免多个进程读取
 整个 BOT JSON 后互相覆盖。
 
-`storage/history.json` 只保留在旧数据观察期内。首次读取时，缺少 SQLite 行的旧
-任务可以补录到 `batch_tasks`；已有 SQLite 行以数据库为准。删除任务会写入
-`batch_task_tombstones`，因此旧快照不能再次创建被删除的任务。确认观察期结束后，
-可以备份并归档这个文件，`TC_STUDIO_HISTORY_PATH` 仅作为回滚兼容配置保留。
-
 高危接口规则存放在 SQLite 的 `app_settings`，修改会产生 `audit_events`。旧的
-`data/security_config.json` 只做一次导入。`data/llm_config.json` 可能包含 API Key，
+`data/security_config.json` 不会被读取。`data/llm_config.json` 可能包含 API Key，
 必须由应用和部署脚本保持 `0600`，父目录保持 `0700`；API Key 不进入普通 SQLite
 设置表。
 
@@ -69,16 +62,15 @@ BOT 准则已经拆到 `bot_guidelines` 表，新增和删除只修改单行，�
 不能让不同进程各自使用容器内默认的 `data/` 目录。
 
 `TC_STUDIO_AUTH_ENABLED=false` 只允许显式的本地开发环境使用。生产和预发布环境缺少
-`TC_STUDIO_APP_ENV` 或 `TC_STUDIO_AUTH_ENABLED` 时应保持 fail-closed；旧的
-`APP_ENV`、`AUTH_ENABLED` 和 `ALLOW_INSECURE_LOCAL_AUTH` 仍兼容读取。
+`TC_STUDIO_APP_ENV` 或 `TC_STUDIO_AUTH_ENABLED` 时应保持 fail-closed。
 
 ## Linux 多实例启动方式
 
 仓库提供了 [TC Studio systemd 模板](../../deploy/systemd/tc-studio-api@.service)。它把每个端口作为
 一个独立服务实例，默认使用 `KillMode=control-group`，这样停止或重启 API 时会回收
 同一服务组内的子进程；`UMask=0077`、`ProtectSystem=strict` 和 `ReadWritePaths`
-把运行期写入限制在 `/var/lib/tc-studio`。旧的 `tim-api@.service` 和 `/var/lib/tim`
-仍作为兼容部署边界保留，迁移时不能与新服务同时写同一个数据库。
+把运行期写入限制在 `/var/lib/tc-studio`。所有实例都必须使用同一套 TC Studio
+路径和同一个 SQLite 文件。
 
 部署方需要先创建固定应用用户、代码目录和共享运行期目录，并创建
 `/etc/tc-studio/tc-studio.env`（权限 `0600`）：
@@ -116,8 +108,6 @@ TC_STUDIO_CONFIG_PATH=/var/lib/tc-studio/config.json
 TC_STUDIO_DATA_DIR=/var/lib/tc-studio/data
 TC_STUDIO_STORAGE_DIR=/var/lib/tc-studio/storage
 TC_STUDIO_RESULTS_DIR=/var/lib/tc-studio/storage/batch_results
-# 兼容旧 history.json 的可选路径，不是运行期事实源
-TC_STUDIO_HISTORY_PATH=/var/lib/tc-studio/storage/history.json
 ```
 
 本阶段把 OIDC/JWKS 验收后置，所以本手册的 Linux SQLite 探针会显式使用
@@ -137,8 +127,8 @@ systemctl status tc-studio-api@8100.service tc-studio-api@8101.service
 反向代理只需把同一主机的两个后端加入 upstream，例如
 `127.0.0.1:8100` 和 `127.0.0.1:8101`。两个实例必须使用相同的
 `TC_STUDIO_DATABASE_URL`、`TC_STUDIO_CONFIG_PATH`、`TC_STUDIO_DATA_DIR`、
-`TC_STUDIO_STORAGE_DIR`、`TC_STUDIO_RESULTS_DIR` 和 `TC_STUDIO_HISTORY_PATH`；
-不同数据根目录会让共享状态和幂等验收失去意义。
+`TC_STUDIO_STORAGE_DIR` 和 `TC_STUDIO_RESULTS_DIR`；不同数据根目录会让共享状态和
+幂等验收失去意义。
 
 systemd 模板提供进程生命周期契约，但它不会替代发布前的 SQLite 检查和强故障验收。
 启用服务后，必须在目标主机重新执行本手册的启动检查、强杀探针和 HTTP 双实例探针。
@@ -342,7 +332,7 @@ PYTHONPATH=. python scripts/backup_sqlite.py \
 
 备份脚本会执行完整性检查并将备份权限收紧到 `0600`。备份文件必须复制到独立介质或对象存储，并至少保留一份异机副本。
 
-恢复前应停止所有 TC Studio 进程（包括旧 TIM 兼容服务），确认没有其他进程打开目标数据库，然后执行：
+恢复前应停止所有 TC Studio 进程，确认没有其他进程打开目标数据库，然后执行：
 
 ```bash
 PYTHONPATH=. python scripts/restore_sqlite.py \
@@ -358,63 +348,28 @@ PYTHONPATH=. python scripts/restore_sqlite.py \
 - RAG 文档数量、文件 URI 和文件实际存在性。
 - 审计事件是否仍能按租户和操作者查询。
 
-## JSON 到 SQLite 的迁移
+## 旧数据清理
 
-迁移命令默认只读扫描，不修改文件：
+SQLite-only 运行期不会读取旧结构化文件。确认数据库备份和 Blob 文件清单已经完成后，
+可以删除以下数据：
 
-```bash
-PYTHONPATH=. python scripts/migrate_json_metadata_to_sqlite.py \
-  --data-root /var/lib/tc-studio/data \
-  --database /var/lib/tc-studio/tc_studio.sqlite3
+```text
+data/bots/*/bot.json
+data/bots/*/memory.json
+data/bots/*/history.json
+data/bots/*/history.jsonl
+data/bots/*/session_summary.json
+data/bots/*/skills/*.json
+data/bots/*/knowledge/docs.json
+data/bots/*/knowledge/chunks.json
+data/orchestrations.json
+storage/history.json
+storage/batch_idempotency.sqlite3
 ```
 
-确认扫描报告中的数量、无异常文件后，先完成数据库备份，再执行追加导入：
-
-```bash
-PYTHONPATH=. python scripts/migrate_json_metadata_to_sqlite.py \
-  --data-root /var/lib/tc-studio/data \
-  --database /var/lib/tc-studio/tc_studio.sqlite3 \
-  --apply
-```
-
-迁移具备以下边界：
-
-- 原始 JSON、JSONL、RAG 原文件和技能 Python 文件保留，便于回滚和双读比对。
-- BOT 定义、owner、visibility、记忆、会话摘要、技能元数据、会话消息、RAG 文档和分块索引写入 SQLite。
-- 技能代码只写入 `code_uri` 和 `code_sha256`，代码正文继续在文件层。
-- `model_override` 等定义中的密钥字段会在写入 SQLite 前脱敏。
-- `data/bots/<bot>/users/<hash>` 无法从哈希反推出真实 subject。没有显式映射时必须跳过，不能把它归给所有用户。
-- 迁移报告中的 `rag_document_id_collision_groups` 表示历史源文件存在重复文档 ID；
-  重复记录会通过稳定的 `~legacy-<hash>` 后缀保留为独立数据库行，不会互相覆盖。
-- 迁移报告中的 `rag_chunk_index_collisions` 表示切片序号重复或非法；
-  SQLite 会分配未使用的序号，并在元数据中保留原始值。
-- `ambiguous_rag_documents` 非空时，说明切片无法唯一匹配到重复文档；
-  这批文档可以进入数据库做人工核对，但在清单清零前不能切换 RAG 的正式读写路径。
-- 显式映射文件示例：
-
-```json
-{
-  "public_bot/users/8d6f...": {
-    "issuer": "https://issuer.example",
-    "tenant_id": "tenant-a",
-    "subject": "user-123"
-  }
-}
-```
-
-对应执行：
-
-```bash
-PYTHONPATH=. python scripts/migrate_json_metadata_to_sqlite.py \
-  --data-root /var/lib/tc-studio/data \
-  --database /var/lib/tc-studio/tc_studio.sqlite3 \
-  --partition-map /var/lib/tc-studio/partition-map.json \
-  --apply
-```
-
-当前版本已经完成 BOT/RAG 结构化元数据的 SQLite 读写切换。迁移后使用数据库数量、
-ID、哈希和文件存在性做一次核验；SQLite 行存在时运行期不会再以旧 JSON 为事实源。
-旧文件保留用于回滚和兼容，发现没有 SQLite 行时才允许触发一次导入。
+删除后只保留 `tc_studio.sqlite3`、Blob 文件、技能 Python 源码和批处理结果文件。
+`data/security_config.json` 也不会作为高危规则来源，规则事实以 SQLite
+`app_settings` 为准。
 
 ## 任务状态与故障处理
 
@@ -432,7 +387,7 @@ ID、哈希和文件存在性做一次核验；SQLite 行存在时运行期不�
 
 文档批量同步的正文仍保存在
 `${TC_STUDIO_STORAGE_DIR}/docs/*.json` 文件缓存中，写入使用临时文件、
-`fsync`、`os.replace` 和跨进程锁；没有运行期文件时，程序只读使用发布包内的
+`fsync`、`os.replace` 和跨进程锁；发布包可以按需提供只读的
 `storage/docs/*.json` fallback。目录同步写入
 `${TC_STUDIO_STORAGE_DIR}/catalogs/*_full_catalog.json`，公共规范写入
 `${TC_STUDIO_STORAGE_DIR}/*_common_specs.json` 和 `*_data_types.json`，不会修改

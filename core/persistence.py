@@ -13,6 +13,7 @@ import hashlib
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -21,16 +22,13 @@ from typing import Any, Iterator, Mapping
 
 from .namespace import (
     CANONICAL_DATABASE_FILENAME,
-    LEGACY_DATABASE_FILENAME,
     get_env,
-    select_canonical_or_legacy_path,
 )
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STORAGE_DIR = PROJECT_ROOT / "storage"
 DEFAULT_DATABASE_PATH = DEFAULT_STORAGE_DIR / CANONICAL_DATABASE_FILENAME
-LEGACY_DEFAULT_DATABASE_PATH = DEFAULT_STORAGE_DIR / LEGACY_DATABASE_FILENAME
 DATABASE_URL_ENV = "TC_STUDIO_DATABASE_URL"
 SQLITE_PATH_ENV = "TC_STUDIO_SQLITE_PATH"
 SQLITE_BUSY_TIMEOUT_MS = 5_000
@@ -50,6 +48,15 @@ class PersistenceConfigurationError(ValueError):
     """持久化配置无法安全解析。"""
 
 
+class MetadataQuotaExceeded(ValueError):
+    """SQLite 元数据作用域配额已达到上限。"""
+
+
+def _normalize_guideline_instruction(value: Any) -> str:
+    normalized = unicodedata.normalize("NFKC", str(value or ""))
+    return " ".join(normalized.split()).casefold()
+
+
 def database_path(database_url: str | None = None) -> str:
     """Resolve the current database URL to a local SQLite path.
 
@@ -63,11 +70,7 @@ def database_path(database_url: str | None = None) -> str:
         else get_env("DATABASE_URL") or get_env("SQLITE_PATH")
     )
     if raw is None or not str(raw).strip():
-        return select_canonical_or_legacy_path(
-            DEFAULT_DATABASE_PATH,
-            LEGACY_DEFAULT_DATABASE_PATH,
-            label="SQLite 主库",
-        )
+        return str(DEFAULT_DATABASE_PATH.resolve())
 
     value = str(raw).strip()
     if value.startswith("sqlite:///"):
@@ -96,7 +99,8 @@ def _secure_directory(path: Path) -> None:
 
 def _secure_file(path: Path) -> None:
     try:
-        os.chmod(path, 0o600)
+        mode = os.stat(path).st_mode & 0o777
+        os.chmod(path, mode & 0o600)
     except OSError:
         pass
 
@@ -138,11 +142,6 @@ def _connection(path: str) -> sqlite3.Connection:
 
 
 SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS schema_migrations (
-    version INTEGER PRIMARY KEY,
-    applied_at TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS idempotency_keys (
     issuer TEXT NOT NULL DEFAULT '',
     tenant_id TEXT NOT NULL DEFAULT '',
@@ -158,6 +157,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     state TEXT NOT NULL DEFAULT 'RESERVED',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
+    last_heartbeat REAL,
     started_at REAL,
     finished_at REAL,
     lease_until REAL,
@@ -523,55 +523,14 @@ CREATE TABLE IF NOT EXISTS rag_chunks (
 """
 
 
-def _ensure_schema_columns(connection: sqlite3.Connection) -> None:
-    """Add columns introduced after the first local SQLite release.
-
-    ``CREATE TABLE IF NOT EXISTS`` does not evolve an existing database.  The
-    local deployment must therefore perform small, idempotent migrations before
-    the application starts using the new task recovery fields.
-    """
-    required_columns = {
-        "idempotency_keys": {
-            "last_heartbeat": "REAL",
-        },
-        "batch_tasks": {
-            "items_json": "TEXT",
-            "environment_id": "TEXT",
-            "last_heartbeat": "REAL",
-            "attempt": "INTEGER NOT NULL DEFAULT 0",
-        },
-        "sync_jobs": {
-            "worker_id": "TEXT",
-            "lease_until": "REAL",
-            "last_heartbeat": "REAL",
-            "attempt": "INTEGER NOT NULL DEFAULT 0",
-            "progress_json": "TEXT",
-            "cancel_requested": "INTEGER NOT NULL DEFAULT 0",
-        },
-        "bots": {
-            "issuer": "TEXT NOT NULL DEFAULT ''",
-            "tenant_id": "TEXT NOT NULL DEFAULT ''",
-        },
-    }
-    for table_name, columns in required_columns.items():
-        existing = {
-            str(row[1])
-            for row in connection.execute(f"PRAGMA table_info({table_name})")
-        }
-        for column_name, column_definition in columns.items():
-            if column_name not in existing:
-                try:
-                    connection.execute(
-                        f"ALTER TABLE {table_name} ADD COLUMN "
-                        f"{column_name} {column_definition}"
-                    )
-                except sqlite3.OperationalError as exc:
-                    # Two independent processes may observe the same missing
-                    # column before either ALTER TABLE commits.  The process
-                    # that loses that race can safely continue when SQLite
-                    # reports that the column now exists.
-                    if "duplicate column name" not in str(exc).lower():
-                        raise
+def _json_load_object(value: str | None) -> dict[str, Any]:
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _rag_document_key(
@@ -593,281 +552,6 @@ def _rag_document_key(
         )
     )
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
-
-
-def _migrate_rag_documents_to_scoped_keys(connection: sqlite3.Connection) -> None:
-    """Rebuild the pre-scope RAG tables without losing existing rows.
-
-    Older databases used ``document_id`` as the primary key, which made two
-    BOTs overwrite each other when they happened to generate the same logical
-    document ID.  SQLite cannot change a primary key in place, so rebuild the
-    two related tables once and derive a deterministic internal key from the
-    full ownership scope.
-    """
-    document_columns = {
-        str(row[1])
-        for row in connection.execute("PRAGMA table_info(rag_documents)")
-    }
-    chunk_columns = {
-        str(row[1])
-        for row in connection.execute("PRAGMA table_info(rag_chunks)")
-    }
-    if "document_key" in document_columns and "document_key" in chunk_columns:
-        foreign_key_tables = {
-            str(row[2])
-            for row in connection.execute("PRAGMA foreign_key_list(rag_chunks)")
-        }
-        if "rag_documents_v2" not in foreign_key_tables:
-            return
-        # An interrupted first implementation could leave the child table
-        # referring to the temporary parent name. Repair that relation before
-        # any runtime writer attempts to insert a chunk.
-        connection.execute("PRAGMA foreign_keys = OFF")
-        try:
-            connection.execute("BEGIN")
-            connection.execute(
-                """
-                CREATE TABLE rag_chunks_v3 (
-                    document_key TEXT NOT NULL,
-                    document_id TEXT NOT NULL,
-                    chunk_index INTEGER NOT NULL,
-                    content TEXT NOT NULL,
-                    metadata_json TEXT,
-                    created_at TEXT NOT NULL,
-                    PRIMARY KEY (document_key, chunk_index),
-                    FOREIGN KEY (document_key)
-                        REFERENCES rag_documents(document_key)
-                        ON DELETE CASCADE
-                )
-                """
-            )
-            connection.execute(
-                """
-                INSERT INTO rag_chunks_v3 (
-                    document_key, document_id, chunk_index, content,
-                    metadata_json, created_at
-                )
-                SELECT document_key, document_id, chunk_index, content,
-                       metadata_json, created_at
-                FROM rag_chunks
-                """
-            )
-            connection.execute("DROP TABLE rag_chunks")
-            connection.execute("ALTER TABLE rag_chunks_v3 RENAME TO rag_chunks")
-            connection.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_rag_chunks_document
-                ON rag_chunks(document_key, chunk_index)
-                """
-            )
-            connection.commit()
-        except Exception:
-            with _safe_rollback(connection):
-                pass
-            raise
-        finally:
-            connection.execute("PRAGMA foreign_keys = ON")
-        return
-
-    connection.execute("PRAGMA foreign_keys = OFF")
-    try:
-        connection.execute("BEGIN")
-        connection.execute(
-            """
-            CREATE TABLE rag_documents_v2 (
-                document_key TEXT PRIMARY KEY,
-                document_id TEXT NOT NULL,
-                bot_id TEXT NOT NULL,
-                issuer TEXT NOT NULL DEFAULT '',
-                tenant_id TEXT NOT NULL DEFAULT '',
-                owner_subject TEXT NOT NULL DEFAULT '',
-                name TEXT NOT NULL,
-                blob_uri TEXT,
-                status TEXT NOT NULL,
-                version INTEGER NOT NULL DEFAULT 1,
-                metadata_json TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                UNIQUE (document_id, bot_id, issuer, tenant_id, owner_subject),
-                FOREIGN KEY (bot_id) REFERENCES bots(bot_id) ON DELETE CASCADE
-            )
-            """
-        )
-        old_documents = connection.execute(
-            """
-            SELECT document_id, bot_id, issuer, tenant_id, owner_subject,
-                   name, blob_uri, status, version, metadata_json,
-                   created_at, updated_at
-            FROM rag_documents
-            ORDER BY rowid
-            """
-        ).fetchall()
-        document_keys: dict[str, str] = {}
-        for row in old_documents:
-            document_id = str(row["document_id"])
-            bot_id = str(row["bot_id"])
-            issuer = str(row["issuer"] or "")
-            tenant_id = str(row["tenant_id"] or "")
-            owner_subject = str(row["owner_subject"] or "")
-            document_key = _rag_document_key(
-                document_id,
-                bot_id=bot_id,
-                issuer=issuer,
-                tenant_id=tenant_id,
-                owner_subject=owner_subject,
-            )
-            # Supported legacy tables have a global document_id primary key.
-            # A repaired table may have lost that constraint; its unscoped
-            # chunks cannot be assigned safely by choosing an arbitrary row.
-            if document_id in document_keys:
-                raise ValueError("旧版知识库含重复文档标识，无法确定切片归属，请修复后再迁移")
-            document_keys[document_id] = document_key
-            connection.execute(
-                """
-                INSERT INTO rag_documents_v2 (
-                    document_key, document_id, bot_id, issuer, tenant_id,
-                    owner_subject, name, blob_uri, status, version,
-                    metadata_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    document_key,
-                    document_id,
-                    bot_id,
-                    issuer,
-                    tenant_id,
-                    owner_subject,
-                    str(row["name"]),
-                    row["blob_uri"],
-                    str(row["status"]),
-                    int(row["version"] or 1),
-                    row["metadata_json"],
-                    str(row["created_at"]),
-                    str(row["updated_at"]),
-                ),
-            )
-
-        connection.execute(
-            """
-            CREATE TABLE rag_chunks_v2 (
-                document_key TEXT NOT NULL,
-                document_id TEXT NOT NULL,
-                chunk_index INTEGER NOT NULL,
-                content TEXT NOT NULL,
-                metadata_json TEXT,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY (document_key, chunk_index),
-                FOREIGN KEY (document_key)
-                    REFERENCES rag_documents(document_key)
-                    ON DELETE CASCADE
-            )
-            """
-        )
-        old_chunks = connection.execute(
-            """
-            SELECT document_id, chunk_index, content, metadata_json, created_at
-            FROM rag_chunks
-            ORDER BY document_id, chunk_index
-            """
-        ).fetchall()
-        for row in old_chunks:
-            document_key = document_keys.get(str(row["document_id"]))
-            if document_key is None:
-                continue
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO rag_chunks_v2 (
-                    document_key, document_id, chunk_index, content,
-                    metadata_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    document_key,
-                    str(row["document_id"]),
-                    int(row["chunk_index"]),
-                    str(row["content"]),
-                    row["metadata_json"],
-                    str(row["created_at"]),
-                ),
-            )
-
-        connection.execute("DROP TABLE rag_chunks")
-        connection.execute("DROP TABLE rag_documents")
-        connection.execute("ALTER TABLE rag_documents_v2 RENAME TO rag_documents")
-        connection.execute("ALTER TABLE rag_chunks_v2 RENAME TO rag_chunks")
-        connection.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_rag_documents_scope
-            ON rag_documents(bot_id, issuer, tenant_id, owner_subject, updated_at)
-            """
-        )
-        connection.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_rag_chunks_document
-            ON rag_chunks(document_key, chunk_index)
-            """
-        )
-        connection.commit()
-    except Exception:
-        with _safe_rollback(connection):
-            pass
-        raise
-    finally:
-        connection.execute("PRAGMA foreign_keys = ON")
-
-
-def _migrate_embedded_bot_guidelines(connection: sqlite3.Connection) -> None:
-    """Copy pre-SQLite guideline arrays into the concurrent child table."""
-    rows = connection.execute(
-        """
-        SELECT bot_id, issuer, tenant_id, owner_subject, visibility, definition_json
-        FROM bots
-        """
-    ).fetchall()
-    for row in rows:
-        definition = _json_load_object(row["definition_json"])
-        guidelines = definition.get("learned_guidelines")
-        if not isinstance(guidelines, list):
-            continue
-        issuer = str(row["issuer"] or "")
-        tenant_id = str(row["tenant_id"] or "")
-        owner_subject = str(row["owner_subject"] or "")
-        visibility = str(row["visibility"] or "private")
-        if visibility != "public" and not issuer and not tenant_id and owner_subject == "local":
-            owner_subject = ""
-        for item in guidelines:
-            if not isinstance(item, Mapping) or not item.get("id"):
-                continue
-            created_at = str(item.get("created_at") or datetime.now(timezone.utc).isoformat())
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO bot_guidelines (
-                    bot_id, issuer, tenant_id, owner_subject, guideline_id,
-                    instruction, reason, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    str(row["bot_id"]),
-                    issuer,
-                    tenant_id,
-                    owner_subject,
-                    str(item["id"]),
-                    str(item.get("instruction") or ""),
-                    str(item.get("reason") or ""),
-                    created_at,
-                    created_at,
-                ),
-            )
-
-
-def _json_load_object(value: str | None) -> dict[str, Any]:
-    if not value:
-        return {}
-    try:
-        parsed = json.loads(value)
-    except (TypeError, ValueError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
 
 
 def _json_load_value(value: str | None, default: Any = None) -> Any:
@@ -1207,9 +891,8 @@ class SqliteAuditStore:
 class SqliteOrchestrationStore:
     """SQLite-first store for multi-agent orchestration history.
 
-    The legacy ``orchestrations.json`` file is accepted as a one-time import
-    source. New events are inserted transactionally and retained as the latest
-    bounded window, so two local processes cannot lose each other's updates.
+    New events are inserted transactionally and retained as the latest bounded
+    window, so two local processes cannot lose each other's updates.
     """
 
     MAX_EVENTS = 500
@@ -1348,48 +1031,6 @@ class SqliteOrchestrationStore:
         finally:
             connection.close()
 
-    def import_legacy_file(self, path: str) -> int:
-        """Import one legacy JSON snapshot only when the table is still empty."""
-        legacy_path = Path(path)
-        if not legacy_path.is_file():
-            return 0
-        connection = open_database(self.path)
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            existing = connection.execute(
-                "SELECT COUNT(*) FROM orchestration_events"
-            ).fetchone()
-            if existing is not None and int(existing[0] or 0) > 0:
-                connection.commit()
-                return 0
-            try:
-                with legacy_path.open("r", encoding="utf-8") as stream:
-                    loaded = json.load(stream)
-            except (OSError, TypeError, ValueError):
-                connection.rollback()
-                return 0
-            records = [
-                item for item in loaded
-                if isinstance(item, Mapping)
-            ] if isinstance(loaded, list) else []
-            for record in reversed(records[-self.MAX_EVENTS:]):
-                self._insert_unlocked(
-                    connection,
-                    record,
-                    issuer=str(record.get("issuer") or ""),
-                    tenant_id=str(record.get("tenant_id") or ""),
-                    owner_subject=str(record.get("owner_id") or ""),
-                )
-            self._prune_unlocked(connection)
-            connection.commit()
-            return len(records)
-        except Exception:
-            with _safe_rollback(connection):
-                pass
-            raise
-        finally:
-            connection.close()
-
     def list_recent(
         self,
         *,
@@ -1433,509 +1074,6 @@ class SqliteOrchestrationStore:
                     ),
                 ).fetchall()
             return [self._decode_record(row["record_json"]) for row in rows]
-        finally:
-            connection.close()
-
-
-class SqliteMetadataMigrationStore:
-    """Additive mirror used by the JSON-to-SQLite migration command.
-
-    Runtime BOT and RAG reads remain file-backed until the migration verifier
-    reports a clean dual-read comparison.  Keeping this adapter separate makes
-    the cutover reversible and prevents a partial import from changing user
-    behavior.
-    """
-
-    def __init__(self, path: str | None = None):
-        self.path = database_path(path)
-
-    def upsert_bot(self, record: Mapping[str, Any]) -> None:
-        connection = open_database(self.path)
-        try:
-            now = str(record.get("updated_at") or datetime.now(timezone.utc).isoformat())
-            created = str(record.get("created_at") or now)
-            definition = dict(_sanitize_audit_metadata(record.get("definition") or {}))
-            guidelines = definition.pop("learned_guidelines", [])
-            connection.execute(
-                """
-                INSERT INTO bots (
-                    bot_id, issuer, tenant_id, owner_subject, visibility,
-                    definition_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(bot_id) DO UPDATE SET
-                    issuer = excluded.issuer,
-                    tenant_id = excluded.tenant_id,
-                    owner_subject = excluded.owner_subject,
-                    visibility = excluded.visibility,
-                    definition_json = excluded.definition_json,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    str(record["bot_id"]),
-                    str(record.get("issuer") or ""),
-                    str(record.get("tenant_id") or ""),
-                    record.get("owner_subject"),
-                    str(record.get("visibility") or "private"),
-                    json.dumps(
-                        definition,
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        default=str,
-                    ),
-                    created,
-                    now,
-                ),
-            )
-            if isinstance(guidelines, list):
-                for guideline in guidelines:
-                    if not isinstance(guideline, Mapping) or not guideline.get("id"):
-                        continue
-                    created_at = str(
-                        guideline.get("created_at")
-                        or datetime.now(timezone.utc).isoformat()
-                    )
-                    rec_issuer = str(record.get("issuer") or "")
-                    rec_tenant = str(record.get("tenant_id") or "")
-                    rec_owner = str(record.get("owner_subject") or "")
-                    rec_visibility = str(record.get("visibility") or "private")
-                    if rec_visibility != "public" and not rec_issuer and not rec_tenant and rec_owner == "local":
-                        rec_owner = ""
-                    connection.execute(
-                        """
-                        INSERT OR IGNORE INTO bot_guidelines (
-                            bot_id, issuer, tenant_id, owner_subject, guideline_id,
-                            instruction, reason, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            str(record["bot_id"]),
-                            rec_issuer,
-                            rec_tenant,
-                            rec_owner,
-                            str(guideline["id"]),
-                            str(guideline.get("instruction") or ""),
-                            str(guideline.get("reason") or ""),
-                            created_at,
-                            created_at,
-                        ),
-                    )
-            connection.commit()
-        finally:
-            connection.close()
-
-    def replace_rag_document(
-        self,
-        *,
-        bot_id: str,
-        document: Mapping[str, Any],
-        chunks: list[Mapping[str, Any]],
-        issuer: str = "",
-        tenant_id: str = "",
-        owner_subject: str = "",
-        blob_uri: str | None = None,
-    ) -> int:
-        connection = open_database(self.path)
-        try:
-            now = str(
-                document.get("updated_at")
-                or document.get("created_at")
-                or datetime.now(timezone.utc).isoformat()
-            )
-            created = str(document.get("created_at") or now)
-            document_id = str(document["id"])
-            document_key = _rag_document_key(
-                document_id,
-                bot_id=str(bot_id),
-                issuer=issuer,
-                tenant_id=tenant_id,
-                owner_subject=owner_subject,
-            )
-            connection.execute(
-                """
-                INSERT INTO bots (
-                    bot_id, issuer, tenant_id, owner_subject, visibility,
-                    definition_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(bot_id) DO NOTHING
-                """,
-                (
-                    bot_id,
-                    issuer,
-                    tenant_id,
-                    owner_subject or None,
-                    "private",
-                    "{}",
-                    created,
-                    now,
-                ),
-            )
-            connection.execute(
-                """
-                INSERT INTO rag_documents (
-                    document_key, document_id, bot_id, issuer, tenant_id,
-                    owner_subject, name, blob_uri, status, version,
-                    metadata_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(document_id, bot_id, issuer, tenant_id, owner_subject)
-                DO UPDATE SET
-                    name = excluded.name,
-                    blob_uri = excluded.blob_uri,
-                    status = excluded.status,
-                    version = excluded.version,
-                    metadata_json = excluded.metadata_json,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    document_key,
-                    document_id,
-                    bot_id,
-                    issuer,
-                    tenant_id,
-                    owner_subject,
-                    str(document.get("name") or document_id),
-                    blob_uri,
-                    "ENABLED" if document.get("enabled", True) else "DISABLED",
-                    int(document.get("version") or 1),
-                    json.dumps(
-                        dict(document),
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        default=str,
-                    ),
-                    created,
-                    now,
-                ),
-            )
-            connection.execute(
-                "DELETE FROM rag_chunks WHERE document_key = ?",
-                (document_key,),
-            )
-            used_chunk_indexes: set[int] = set()
-            next_chunk_index = 0
-            index_collisions = 0
-            for index, chunk in enumerate(chunks):
-                raw_chunk_index = chunk.get("index", index)
-                try:
-                    requested_chunk_index = int(raw_chunk_index)
-                except (TypeError, ValueError):
-                    requested_chunk_index = index
-                chunk_index = requested_chunk_index
-                if chunk_index < 0 or chunk_index in used_chunk_indexes:
-                    index_collisions += 1
-                    chunk_index = max(next_chunk_index, 0)
-                    while chunk_index in used_chunk_indexes:
-                        chunk_index += 1
-                used_chunk_indexes.add(chunk_index)
-                next_chunk_index = max(next_chunk_index, chunk_index + 1)
-                metadata = {
-                    key: value
-                    for key, value in chunk.items()
-                    if key not in {"content", "index"}
-                }
-                if chunk_index != requested_chunk_index:
-                    metadata["source_chunk_index"] = raw_chunk_index
-                connection.execute(
-                    """
-                    INSERT INTO rag_chunks (
-                        document_key, document_id, chunk_index, content,
-                        metadata_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        document_key,
-                        document_id,
-                        chunk_index,
-                        str(chunk.get("content") or ""),
-                        json.dumps(
-                            metadata,
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                            default=str,
-                        ),
-                        now,
-                    ),
-                )
-            connection.commit()
-            return index_collisions
-        finally:
-            connection.close()
-
-    def upsert_memory(
-        self,
-        *,
-        bot_id: str,
-        memory: Mapping[str, Any],
-        issuer: str = "",
-        tenant_id: str = "",
-        owner_subject: str = "",
-    ) -> None:
-        connection = open_database(self.path)
-        try:
-            now = str(
-                memory.get("updated_at")
-                or memory.get("created_at")
-                or datetime.now(timezone.utc).isoformat()
-            )
-            connection.execute(
-                """
-                INSERT INTO bot_memories (
-                    bot_id, issuer, tenant_id, owner_subject, memory_key,
-                    content, metadata_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(bot_id, issuer, tenant_id, owner_subject, memory_key)
-                DO UPDATE SET
-                    content = excluded.content,
-                    metadata_json = excluded.metadata_json,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    bot_id,
-                    issuer,
-                    tenant_id,
-                    owner_subject,
-                    str(memory.get("key") or memory.get("name") or ""),
-                    str(memory.get("content") or ""),
-                    json.dumps(
-                        dict(memory),
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        default=str,
-                    ),
-                    str(memory.get("created_at") or now),
-                    now,
-                ),
-            )
-            connection.commit()
-        finally:
-            connection.close()
-
-    def upsert_summary(
-        self,
-        *,
-        bot_id: str,
-        summary: Mapping[str, Any],
-        issuer: str = "",
-        tenant_id: str = "",
-        owner_subject: str = "",
-    ) -> None:
-        connection = open_database(self.path)
-        try:
-            now = str(
-                summary.get("updated_at")
-                or summary.get("created_at")
-                or datetime.now(timezone.utc).isoformat()
-            )
-            connection.execute(
-                """
-                INSERT INTO bot_session_summaries (
-                    bot_id, issuer, tenant_id, owner_subject,
-                    summary_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(bot_id, issuer, tenant_id, owner_subject)
-                DO UPDATE SET
-                    summary_json = excluded.summary_json,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    bot_id,
-                    issuer,
-                    tenant_id,
-                    owner_subject,
-                    json.dumps(
-                        dict(summary),
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        default=str,
-                    ),
-                    now,
-                ),
-            )
-            connection.commit()
-        finally:
-            connection.close()
-
-    def upsert_script_skill(
-        self,
-        *,
-        bot_id: str,
-        skill: Mapping[str, Any],
-        code_uri: str | None = None,
-        code_sha256: str | None = None,
-        issuer: str = "",
-        tenant_id: str = "",
-        owner_subject: str = "",
-    ) -> None:
-        connection = open_database(self.path)
-        try:
-            now = str(
-                skill.get("updated_at")
-                or skill.get("created_at")
-                or datetime.now(timezone.utc).isoformat()
-            )
-            skill_id = hashlib.sha256(
-                f"{bot_id}\0{issuer}\0{tenant_id}\0{owner_subject}\0"
-                f"{skill.get('name') or ''}".encode("utf-8")
-            ).hexdigest()
-            connection.execute(
-                """
-                INSERT INTO bot_script_skills (
-                    skill_id, bot_id, issuer, tenant_id, owner_subject,
-                    name, version, definition_json, code_uri, code_sha256,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(bot_id, issuer, tenant_id, owner_subject, name)
-                DO UPDATE SET
-                    version = excluded.version,
-                    definition_json = excluded.definition_json,
-                    code_uri = excluded.code_uri,
-                    code_sha256 = excluded.code_sha256,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    skill_id,
-                    bot_id,
-                    issuer,
-                    tenant_id,
-                    owner_subject,
-                    str(skill.get("name") or ""),
-                    str(skill.get("version") or ""),
-                    json.dumps(
-                        dict(skill),
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        default=str,
-                    ),
-                    code_uri,
-                    code_sha256,
-                    str(skill.get("created_at") or now),
-                    now,
-                ),
-            )
-            connection.commit()
-        finally:
-            connection.close()
-
-    def upsert_file(self, record: Mapping[str, Any]) -> None:
-        """Import a local Blob reference without reading the Blob into SQLite."""
-        SqliteBotMetadataStore(self.path).upsert_file(record)
-
-    def replace_conversation(
-        self,
-        *,
-        session_id: str,
-        bot_id: str,
-        messages: list[Mapping[str, Any]],
-        issuer: str = "",
-        tenant_id: str = "",
-        owner_subject: str = "",
-    ) -> None:
-        connection = open_database(self.path)
-        try:
-            now = datetime.now(timezone.utc).isoformat()
-            connection.execute(
-                """
-                INSERT INTO conversation_sessions (
-                    session_id, bot_id, issuer, tenant_id, owner_subject,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    session_id,
-                    bot_id,
-                    issuer,
-                    tenant_id,
-                    owner_subject,
-                    now,
-                    now,
-                ),
-            )
-            connection.execute(
-                "DELETE FROM conversation_messages WHERE session_id = ?",
-                (session_id,),
-            )
-            for sequence, message in enumerate(messages):
-                message_id = str(
-                    message.get("id")
-                    or hashlib.sha256(
-                        f"{session_id}:{sequence}".encode("utf-8")
-                    ).hexdigest()[:32]
-                )
-                created_at = str(message.get("timestamp") or now)
-                metadata = {
-                    key: value
-                    for key, value in message.items()
-                    if key not in {"id", "role", "content", "timestamp"}
-                }
-                connection.execute(
-                    """
-                    INSERT INTO conversation_messages (
-                        message_id, session_id, sequence, role, content,
-                        metadata_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        message_id,
-                        session_id,
-                        sequence,
-                        str(message.get("role") or "assistant"),
-                        str(message.get("content") or ""),
-                        json.dumps(
-                            metadata,
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                            default=str,
-                        ),
-                        created_at,
-                    ),
-                )
-            connection.commit()
-        finally:
-            connection.close()
-
-    def counts(self) -> dict[str, int]:
-        connection = open_database(self.path)
-        try:
-            return {
-                "bots": int(connection.execute("SELECT COUNT(*) FROM bots").fetchone()[0]),
-                "rag_documents": int(
-                    connection.execute("SELECT COUNT(*) FROM rag_documents").fetchone()[0]
-                ),
-                "rag_chunks": int(
-                    connection.execute("SELECT COUNT(*) FROM rag_chunks").fetchone()[0]
-                ),
-                "bot_memories": int(
-                    connection.execute("SELECT COUNT(*) FROM bot_memories").fetchone()[0]
-                ),
-                "bot_script_skills": int(
-                    connection.execute("SELECT COUNT(*) FROM bot_script_skills").fetchone()[0]
-                ),
-                "bot_files": int(
-                    connection.execute("SELECT COUNT(*) FROM bot_files").fetchone()[0]
-                ),
-                "conversation_messages": int(
-                    connection.execute(
-                        "SELECT COUNT(*) FROM conversation_messages"
-                    ).fetchone()[0]
-                ),
-            }
-        finally:
-            connection.close()
-
-    def ids(self) -> dict[str, set[str]]:
-        connection = open_database(self.path)
-        try:
-            return {
-                "bots": {
-                    str(row[0])
-                    for row in connection.execute("SELECT bot_id FROM bots")
-                },
-                "rag_documents": {
-                    str(row[0])
-                    for row in connection.execute("SELECT document_id FROM rag_documents")
-                },
-            }
         finally:
             connection.close()
 
@@ -2089,9 +1227,21 @@ class SqliteBotMetadataStore:
                 """,
                 (str(bot_id), issuer, tenant_id, owner_subject),
             ).fetchall()
-            return [self._decode_guideline(row) for row in rows]
+            return self._decode_guidelines(rows)
         finally:
             connection.close()
+
+    @classmethod
+    def _decode_guidelines(cls, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in rows:
+            instruction_key = _normalize_guideline_instruction(row["instruction"])
+            if instruction_key in seen:
+                continue
+            seen.add(instruction_key)
+            result.append(cls._decode_guideline(row))
+        return result
 
     def insert_guideline(
         self,
@@ -2101,6 +1251,7 @@ class SqliteBotMetadataStore:
         issuer: str = "",
         tenant_id: str = "",
         owner_subject: str = "",
+        max_scope_items: int | None = None,
     ) -> bool:
         guideline_id = str(guideline.get("id") or "").strip()
         instruction = str(guideline.get("instruction") or "").strip()
@@ -2112,6 +1263,47 @@ class SqliteBotMetadataStore:
         )
         connection = self._open()
         try:
+            connection.execute("BEGIN IMMEDIATE")
+            existing_rows = connection.execute(
+                """
+                SELECT guideline_id, instruction
+                FROM bot_guidelines
+                WHERE bot_id = ? AND issuer = ? AND tenant_id = ?
+                  AND owner_subject = ?
+                ORDER BY created_at ASC, guideline_id ASC
+                """,
+                (str(bot_id), issuer, tenant_id, owner_subject),
+            ).fetchall()
+            instruction_key = _normalize_guideline_instruction(instruction)
+            unique_keys: set[str] = set()
+            duplicate_ids: list[str] = []
+            for row in existing_rows:
+                row_key = _normalize_guideline_instruction(row["instruction"])
+                if row_key in unique_keys:
+                    duplicate_ids.append(str(row["guideline_id"]))
+                    continue
+                unique_keys.add(row_key)
+            if duplicate_ids:
+                placeholders = ", ".join("?" for _ in duplicate_ids)
+                connection.execute(
+                    f"""
+                    DELETE FROM bot_guidelines
+                    WHERE bot_id = ? AND issuer = ? AND tenant_id = ?
+                      AND owner_subject = ? AND guideline_id IN ({placeholders})
+                    """,
+                    (
+                        str(bot_id),
+                        issuer,
+                        tenant_id,
+                        owner_subject,
+                        *duplicate_ids,
+                    ),
+                )
+            if instruction_key in unique_keys:
+                connection.commit()
+                return False
+            if max_scope_items is not None and len(unique_keys) >= max_scope_items:
+                raise MetadataQuotaExceeded("元数据作用域配额已达到上限")
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO bot_guidelines (
@@ -2133,6 +1325,10 @@ class SqliteBotMetadataStore:
             )
             connection.commit()
             return cursor.rowcount > 0
+        except Exception:
+            with _safe_rollback(connection):
+                pass
+            raise
         finally:
             connection.close()
 
@@ -2163,6 +1359,92 @@ class SqliteBotMetadataStore:
             )
             connection.commit()
             return cursor.rowcount > 0
+        finally:
+            connection.close()
+
+    def update_guideline(
+        self,
+        bot_id: str,
+        guideline_id: str,
+        instruction: str,
+        reason: str,
+        *,
+        expected_instruction: str | None = None,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "",
+    ) -> bool:
+        connection = self._open()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute(
+                """
+                SELECT instruction, created_at
+                FROM bot_guidelines
+                WHERE bot_id = ? AND issuer = ? AND tenant_id = ?
+                  AND owner_subject = ? AND guideline_id = ?
+                """,
+                (
+                    str(bot_id),
+                    issuer,
+                    tenant_id,
+                    owner_subject,
+                    str(guideline_id),
+                ),
+            ).fetchone()
+            if current is None:
+                connection.commit()
+                return False
+            if (
+                expected_instruction is not None
+                and str(current["instruction"]) != expected_instruction
+            ):
+                raise ValueError("行为准则已变更，请重新读取后替换")
+            target_key = _normalize_guideline_instruction(instruction)
+            siblings = connection.execute(
+                """
+                SELECT instruction
+                FROM bot_guidelines
+                WHERE bot_id = ? AND issuer = ? AND tenant_id = ?
+                  AND owner_subject = ? AND guideline_id <> ?
+                """,
+                (
+                    str(bot_id),
+                    issuer,
+                    tenant_id,
+                    owner_subject,
+                    str(guideline_id),
+                ),
+            ).fetchall()
+            if any(
+                _normalize_guideline_instruction(row["instruction"]) == target_key
+                for row in siblings
+            ):
+                raise ValueError("当前作用域已存在相同的行为准则")
+            cursor = connection.execute(
+                """
+                UPDATE bot_guidelines
+                SET instruction = ?, reason = ?, updated_at = ?
+                WHERE bot_id = ? AND issuer = ? AND tenant_id = ?
+                  AND owner_subject = ? AND guideline_id = ?
+                """,
+                (
+                    instruction,
+                    reason,
+                    datetime.now(timezone.utc).isoformat(),
+                    str(bot_id),
+                    issuer,
+                    tenant_id,
+                    owner_subject,
+                    str(guideline_id),
+                ),
+            )
+            connection.commit()
+            return cursor.rowcount > 0
+        except Exception:
+            with _safe_rollback(connection):
+                pass
+            raise
         finally:
             connection.close()
 
@@ -2202,10 +1484,7 @@ class SqliteBotMetadataStore:
                     guideline_owner,
                 ),
             ).fetchall()
-            definition["learned_guidelines"] = [
-                self._decode_guideline(guideline_row)
-                for guideline_row in guideline_rows
-            ]
+            definition["learned_guidelines"] = self._decode_guidelines(guideline_rows)
             return definition
         finally:
             connection.close()
@@ -2242,10 +1521,7 @@ class SqliteBotMetadataStore:
                         guideline_owner,
                     ),
                 ).fetchall()
-                definition["learned_guidelines"] = [
-                    self._decode_guideline(guideline_row)
-                    for guideline_row in guideline_rows
-                ]
+                definition["learned_guidelines"] = self._decode_guidelines(guideline_rows)
                 result.append(definition)
             return result
         finally:
@@ -2317,7 +1593,12 @@ class SqliteBotMetadataStore:
         finally:
             connection.close()
 
-    def insert_bot(self, record: Mapping[str, Any]) -> bool:
+    def insert_bot(
+        self,
+        record: Mapping[str, Any],
+        *,
+        max_scope_items: int | None = None,
+    ) -> bool:
         """Insert a new BOT without allowing a concurrent creator to overwrite it."""
         now = str(record.get("updated_at") or datetime.now(timezone.utc).isoformat())
         created = str(record.get("created_at") or now)
@@ -2326,6 +1607,27 @@ class SqliteBotMetadataStore:
         owner_subject = record.get("owner_subject")
         connection = self._open()
         try:
+            connection.execute("BEGIN IMMEDIATE")
+            if max_scope_items is not None:
+                scope_owner = str(owner_subject or "")
+                count = connection.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM bots
+                    WHERE issuer = ? AND tenant_id = ?
+                      AND COALESCE(owner_subject, '') = ?
+                      AND visibility <> 'public'
+                      AND bot_id <> ?
+                    """,
+                    (
+                        str(record.get("issuer") or ""),
+                        str(record.get("tenant_id") or ""),
+                        scope_owner,
+                        str(record["bot_id"]),
+                    ),
+                ).fetchone()[0]
+                if int(count) >= max_scope_items:
+                    raise MetadataQuotaExceeded("BOT 作用域配额已达到上限")
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO bots (
@@ -2346,6 +1648,10 @@ class SqliteBotMetadataStore:
             )
             connection.commit()
             return cursor.rowcount > 0
+        except Exception:
+            with _safe_rollback(connection):
+                pass
+            raise
         finally:
             connection.close()
 
@@ -2441,6 +1747,7 @@ class SqliteBotMetadataStore:
         issuer: str = "",
         tenant_id: str = "",
         owner_subject: str = "",
+        max_scope_items: int | None = None,
     ) -> None:
         now = str(
             memory.get("updated_at")
@@ -2453,6 +1760,24 @@ class SqliteBotMetadataStore:
         content = str(memory.get("content") or "")
         connection = self._open()
         try:
+            connection.execute("BEGIN IMMEDIATE")
+            if max_scope_items is not None:
+                existing_rows = connection.execute(
+                    """
+                    SELECT memory_key, metadata_json
+                    FROM bot_memories
+                    WHERE bot_id = ? AND issuer = ? AND tenant_id = ?
+                      AND owner_subject = ?
+                    """,
+                    (str(bot_id), issuer, tenant_id, owner_subject),
+                ).fetchall()
+                active_keys = {
+                    str(row["memory_key"])
+                    for row in existing_rows
+                    if not _json_load_object(row["metadata_json"]).get("_deleted")
+                }
+                if key not in active_keys and len(active_keys) >= max_scope_items:
+                    raise MetadataQuotaExceeded("记忆作用域配额已达到上限")
             connection.execute(
                 """
                 INSERT INTO bot_memories (
@@ -2478,6 +1803,10 @@ class SqliteBotMetadataStore:
                 ),
             )
             connection.commit()
+        except Exception:
+            with _safe_rollback(connection):
+                pass
+            raise
         finally:
             connection.close()
 
@@ -2587,8 +1916,8 @@ class SqliteBotMetadataStore:
         tenant_id: str = "",
         owner_subject: str = "",
     ) -> None:
-        # Keep a tombstone row so a legacy JSON snapshot cannot resurrect
-        # cleared state during the compatibility window.
+        # Keep an explicit cleared row so an empty summary is distinguishable
+        # from a summary that has never been created.
         self.upsert_summary(
             bot_id=bot_id,
             summary={"summary": "", "_cleared": True},
@@ -3442,8 +2771,8 @@ class SqliteBotMetadataStore:
                 FROM bot_files
                 WHERE bot_id = ? AND issuer = ? AND tenant_id = ?
                   AND owner_subject = ? AND deleted_at IS NULL
-                  AND (stored_name = ? OR original_name = ?)
-                ORDER BY CASE WHEN stored_name = ? THEN 0 ELSE 1 END, created_at DESC
+                  AND stored_name = ?
+                ORDER BY created_at DESC
                 LIMIT 1
                 """,
                 (
@@ -3451,8 +2780,6 @@ class SqliteBotMetadataStore:
                     issuer,
                     tenant_id,
                     owner_subject,
-                    str(filename),
-                    str(filename),
                     str(filename),
                 ),
             ).fetchone()
@@ -4038,13 +3365,6 @@ class SqliteTaskStore:
             (now, now, str(task_id)),
         )
         return True
-
-    def create_or_repair_batch_task(
-        self,
-        record: Mapping[str, Any],
-    ) -> bool:
-        """Create a task row for a legacy idempotency record if it is missing."""
-        return self.create_batch_task(record)
 
     def update_batch_task(
         self,
@@ -5279,61 +4599,6 @@ class SqliteSyncJobStore:
             connection.close()
 
 
-def _legacy_idempotency_path(target_path: str) -> Path:
-    return Path(target_path).parent / "batch_idempotency.sqlite3"
-
-
-def _migrate_legacy_idempotency(connection: sqlite3.Connection, target_path: str) -> int:
-    """Import rows from the former standalone database without deleting it."""
-    legacy_path = _legacy_idempotency_path(target_path)
-    if not legacy_path.exists() or legacy_path.resolve() == Path(target_path).resolve():
-        return 0
-
-    legacy = sqlite3.connect(str(legacy_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
-    try:
-        table = legacy.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'batch_idempotency'"
-        ).fetchone()
-        if table is None:
-            return 0
-        rows = legacy.execute(
-            """
-            SELECT owner_id, idempotency_key, request_hash, task_id, api_id,
-                   total, delay_sec, dry_run, created_at
-            FROM batch_idempotency
-            """
-        ).fetchall()
-    finally:
-        legacy.close()
-
-    imported = 0
-    for row in rows:
-        created_at = float(row[8])
-        cursor = connection.execute(
-            """
-            INSERT OR IGNORE INTO idempotency_keys (
-                issuer, tenant_id, owner_subject, operation_kind,
-                idempotency_key, request_hash, task_id, api_id, total,
-                delay_sec, dry_run, state, created_at, updated_at
-            ) VALUES ('', '', ?, 'batch', ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)
-            """,
-            (
-                str(row[0] or ""),
-                str(row[1]),
-                str(row[2]),
-                str(row[3]),
-                str(row[4] or ""),
-                int(row[5] or 0),
-                float(row[6] or 0),
-                int(bool(row[7])),
-                created_at,
-                created_at,
-            ),
-        )
-        imported += int(cursor.rowcount > 0)
-    return imported
-
-
 def _database_file_identity(path: str) -> tuple[int, int, int] | None:
     try:
         stat = os.stat(path)
@@ -5345,7 +4610,7 @@ def _database_file_identity(path: str) -> tuple[int, int, int] | None:
 
 
 def initialize_database(path: str | None = None) -> str:
-    """Create the schema once and import the old idempotency ledger."""
+    """Create the unified SQLite schema once."""
     target_path = database_path(path)
     with _initialization_lock:
         identity = _database_file_identity(target_path)
@@ -5353,87 +4618,7 @@ def initialize_database(path: str | None = None) -> str:
             return target_path
         connection = _connection(target_path)
         try:
-            from core.skill_migrations import migrate_script_contracts, migrate_script_storage
-            connection.execute("BEGIN IMMEDIATE")
-            migrate_script_storage(connection)
-            connection.commit()
             connection.executescript(SCHEMA_SQL)
-            _ensure_schema_columns(connection)
-            _migrate_rag_documents_to_scoped_keys(connection)
-            _migrate_embedded_bot_guidelines(connection)
-            migrate_script_contracts(connection)
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO schema_migrations(version, applied_at)
-                VALUES (?, ?)
-                """,
-                (1, datetime.now(timezone.utc).isoformat()),
-            )
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO schema_migrations(version, applied_at)
-                VALUES (?, ?)
-                """,
-                (2, datetime.now(timezone.utc).isoformat()),
-            )
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO schema_migrations(version, applied_at)
-                VALUES (?, ?)
-                """,
-                (3, datetime.now(timezone.utc).isoformat()),
-            )
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO schema_migrations(version, applied_at)
-                VALUES (?, ?)
-                """,
-                (4, datetime.now(timezone.utc).isoformat()),
-            )
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO schema_migrations(version, applied_at)
-                VALUES (?, ?)
-                """,
-                (5, datetime.now(timezone.utc).isoformat()),
-            )
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO schema_migrations(version, applied_at)
-                VALUES (?, ?)
-                """,
-                (6, datetime.now(timezone.utc).isoformat()),
-            )
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO schema_migrations(version, applied_at)
-                VALUES (?, ?)
-                """,
-                (7, datetime.now(timezone.utc).isoformat()),
-            )
-            connection.execute("BEGIN IMMEDIATE")
-            imported_legacy = _migrate_legacy_idempotency(connection, target_path)
-            if imported_legacy:
-                connection.execute(
-                    """
-                    INSERT INTO audit_events (
-                        event_id, issuer, tenant_id, actor_subject, action,
-                        resource_type, resource_id, outcome, metadata_json,
-                        created_at
-                    ) VALUES (?, '', '', '', 'legacy.migration',
-                              'idempotency_ledger', ?, 'SUCCESS', ?, ?)
-                    """,
-                    (
-                        uuid.uuid4().hex,
-                        str(Path(target_path).name),
-                        json.dumps(
-                            {"imported_rows": imported_legacy},
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        ),
-                        time.time(),
-                    ),
-                )
             connection.commit()
             _secure_file(Path(target_path))
             _secure_file(Path(f"{target_path}-wal"))

@@ -13,7 +13,7 @@ import httpx
 import pytest
 from openai import OpenAI
 
-from core.agent.engine import RobustStreamingOpenAIServerModel
+from core.agent.model_streaming import RobustStreamingOpenAIServerModel
 from core.agent.run_manager import AgentRun, AgentRunManager
 from core.runtime_context import capability_cancellation
 from test_agent_task_boundaries import runtime as runtime
@@ -477,7 +477,7 @@ def test_delegated_nonstream_request_checks_parent_cancellation(runtime, monkeyp
 
 @pytest.mark.parametrize("boundary", ["before_commit", "inside_commit"])
 def test_delegated_history_commit_obeys_parent_stop(runtime, monkeypatch, provider, boundary):
-    import core.agent.engine as module
+    import core.agent.response_formatting as module
     from core.runtime_context import runtime_agent_invocation
 
     engine, manager, main_model = runtime

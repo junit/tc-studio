@@ -31,7 +31,7 @@ COPY apis/ ./apis/
 COPY core/ ./core/
 COPY LICENSE THIRD_PARTY_NOTICES.md ./
 COPY LICENSES/ ./LICENSES/
-COPY scripts/sync_live_catalog.py scripts/check_sqlite_deployment.py scripts/backup_sqlite.py scripts/restore_sqlite.py scripts/migrate_json_metadata_to_sqlite.py ./scripts/
+COPY scripts/sync_live_catalog.py scripts/check_sqlite_deployment.py scripts/backup_sqlite.py scripts/restore_sqlite.py ./scripts/
 COPY --from=web-builder /static/ ./static/
 
 RUN groupadd --system --gid 10001 tcstudio \
@@ -44,8 +44,7 @@ ENV TC_STUDIO_DATABASE_URL=sqlite:////var/lib/tc-studio/tc_studio.sqlite3 \
     TC_STUDIO_CONFIG_PATH=/var/lib/tc-studio/config.json \
     TC_STUDIO_DATA_DIR=/var/lib/tc-studio/data \
     TC_STUDIO_STORAGE_DIR=/var/lib/tc-studio/storage \
-    TC_STUDIO_RESULTS_DIR=/var/lib/tc-studio/storage/batch_results \
-    TC_STUDIO_HISTORY_PATH=/var/lib/tc-studio/storage/history.json
+    TC_STUDIO_RESULTS_DIR=/var/lib/tc-studio/storage/batch_results
 
 VOLUME ["/var/lib/tc-studio"]
 

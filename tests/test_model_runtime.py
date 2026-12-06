@@ -8,7 +8,7 @@ import builtins
 import httpx
 import pytest
 
-from core.agent.engine import RobustStreamingOpenAIServerModel
+from core.agent.model_streaming import RobustStreamingOpenAIServerModel
 from core.agent.model_runtime import check_model_runtime
 
 

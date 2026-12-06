@@ -6,11 +6,9 @@
 import asyncio
 import base64
 import binascii
-import hashlib
 import ipaddress
 import json
 import logging
-import mimetypes
 import os
 import re
 import socket
@@ -22,13 +20,12 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlparse, urlunparse
 
 import requests
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from starlette.concurrency import run_in_threadpool
 
-from core.agent.bot_manager import BotIdConflict, bot_manager
-from core.agent.tools import MAX_SKILL_CODE_BYTES, _validate_skill_ast
+from core.agent.bot_manager import BotIdConflict, ResourceQuotaExceeded, bot_manager
+from core.agent.tools import MAX_SKILL_CODE_BYTES
 from core.agent.capabilities import (
     CapabilityConflict, CapabilityPolicyError, describe_capabilities,
     load_capability_snapshot, update_capability_policy,
@@ -41,7 +38,6 @@ from core.network_settings import (
 )
 from core.auth import CurrentUser, current_user, require_admin, require_operator
 from core.agent.constants import SUPPORTED_PROVIDERS, BOT_PRESET_TEMPLATES, HIGH_RISK_API_KEYWORDS
-from core.agent.risk import matching_confirmation_paths, resolve_api
 from core.agent.engine import agent_engine
 from core.agent.file_parser import parse_file_summary, format_file_size
 from core.agent.models import BotConfig, LLMConfig
@@ -53,7 +49,6 @@ from core.agent.questions import (
 )
 from core.agent.commands import CommandInvocation, command_catalog, resolve_command
 from core.extensions.store import ExtensionConflict, ExtensionNotFound, ExtensionPermissionError
-from core.tim_client import TimClient
 
 logger = logging.getLogger(__name__)
 
@@ -752,10 +747,6 @@ class TransferBotOwnershipPayload(BaseModel):
         return value
 
 
-class LegacyStateMigrationPayload(BaseModel):
-    target_user_id: str = Field(..., min_length=1, max_length=256, description="明确的目标 OIDC subject")
-
-
 class GeneratePreviewPayload(BaseModel):
     name: str = Field(..., description="智能体名称")
     goal: Optional[str] = Field(default="", description="职责与业务目标")
@@ -839,9 +830,21 @@ class MemoryPayload(BaseModel):
     content: str = Field(..., max_length=MAX_MEMORY_CONTENT_CHARS, description="记忆事实详情")
 
 
-class GuidelinePayload(BaseModel):
+class GuidelineCreatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     instruction: str = Field(..., max_length=MAX_GUIDELINE_INSTRUCTION_CHARS, description="指令规则内容")
     reason: Optional[str] = Field(default="", max_length=MAX_GUIDELINE_REASON_CHARS, description="强化原因")
+
+
+class GuidelineReplacePayload(GuidelineCreatePayload):
+    expected_instruction: Optional[str] = Field(
+        default=None,
+        max_length=MAX_GUIDELINE_INSTRUCTION_CHARS,
+        description="替换时读取到的旧准则内容，用于并发保护",
+    )
+
+
+GuidelinePayload = GuidelineCreatePayload
 
 
 class SaveScriptSkillPayload(BaseModel):
@@ -1297,6 +1300,8 @@ def create_bot(payload: CreateBotPayload, user: CurrentUser = Depends(current_us
             break
         except BotIdConflict:
             continue
+        except ResourceQuotaExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
     if bot is None:
         raise HTTPException(status_code=409, detail="智能体 ID 创建冲突，请稍后重试")
     return {"success": True, "bot": _format_bot_response(bot)}
@@ -1404,40 +1409,6 @@ def transfer_bot_ownership(
     return {"success": True, "bot": _format_bot_response(bot)}
 
 
-@router.post("/bots/{bot_id}/legacy-state/migrate", dependencies=[Depends(require_scoped_admin)])
-def migrate_bot_legacy_state(
-    bot_id: str,
-    payload: LegacyStateMigrationPayload,
-    user: CurrentUser = Depends(current_user),
-):
-    """管理员将无法自动归属的认证前智能体状态迁移给明确 subject。"""
-    bot = bot_manager.get_bot(bot_id)
-    if not bot:
-        raise HTTPException(status_code=404, detail="智能体不存在")
-    try:
-        bot_manager.migrate_legacy_state(bot_id, payload.target_user_id.strip())
-    except ValueError as exc:
-        _write_agent_audit(
-            user,
-            action="agent.bot.legacy_state_migrate",
-            bot_id=bot_id,
-            outcome="REJECTED",
-            metadata={"target_user_id": payload.target_user_id.strip(), "reason": str(exc)[:256]},
-        )
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    _write_agent_audit(
-        user,
-        action="agent.bot.legacy_state_migrate",
-        bot_id=bot_id,
-        metadata={"target_user_id": payload.target_user_id.strip()},
-    )
-    return {
-        "success": True,
-        "bot_id": bot_id,
-        "target_user_id": payload.target_user_id.strip(),
-    }
-
-
 @router.put("/bots/{bot_id}", dependencies=[Depends(require_bot_definition_editor)])
 def update_bot(bot_id: str, payload: UpdateBotPayload, user: CurrentUser = Depends(current_user)):
     """更新智能体设定"""
@@ -1504,29 +1475,6 @@ def clear_bot_history(bot_id: str, delete_files: bool = Query(default=True), use
         agent_run_manager.stop_run(bot_id, user.subject, user.issuer, user.tenant_id)
         bot_manager.clear_history(bot_id, delete_files=delete_files, user_id=user.subject)
     return {"success": True}
-
-
-@router.post("/bots/{bot_id}/files/cleanup", dependencies=[Depends(require_bot_access)])
-def cleanup_bot_files(bot_id: str, user: CurrentUser = Depends(current_user)):
-    """主动扫描并清理未在历史消息中引用的孤儿文件"""
-    try:
-        deleted = bot_manager.cleanup_unreferenced_files(bot_id, user_id=user.subject)
-    except Exception as exc:
-        _write_agent_audit(
-            user,
-            action="agent.file.cleanup",
-            bot_id=bot_id,
-            outcome="FAILED",
-            metadata={"error_type": type(exc).__name__},
-        )
-        raise
-    _write_agent_audit(
-        user,
-        action="agent.file.cleanup",
-        bot_id=bot_id,
-        metadata={"deleted_count": int(deleted)},
-    )
-    return {"success": True, "cleaned_count": deleted}
 
 
 def _stream_run_sse(run: AgentRun):
@@ -1609,512 +1557,6 @@ def list_all_active_runs(user: CurrentUser = Depends(current_user)):
             is_admin=user.is_admin,
         )
     }
-
-
-@router.post("/bots/{bot_id}/upload", dependencies=[Depends(require_bot_access)])
-async def upload_bot_file(
-    bot_id: str,
-    file: UploadFile = File(...),
-    user: CurrentUser = Depends(current_user),
-):
-    """
-    上传文件/文档/图片附件给智能体处理
-    支持 DOCX, XLSX/XLS, CSV, TXT, JSON, MD, LOG, PDF, 以及各类图片
-    自动提取结构化数据摘要供大模型理解
-    """
-    bot = bot_manager.get_bot(bot_id)
-    if not bot:
-        raise HTTPException(status_code=404, detail="智能体不存在")
-
-    bot_manager.ensure_legacy_state(bot_id)
-    bot_dir = bot_manager._runtime_dir(bot_id)
-    uploads_dir = os.path.join(bot_dir, "uploads")
-    try:
-        os.makedirs(uploads_dir, exist_ok=True)
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail="无法创建文件上传目录") from exc
-    original_filename = file.filename or "uploaded_file"
-    safe_name = os.path.basename(original_filename)
-    safe_name = re.sub(r"[^\w\.\-\u4e00-\u9fa5]", "_", safe_name)
-    # Millisecond timestamps collide across two API processes.  The opaque
-    # suffix keeps both the stored filename and the SQLite primary key unique
-    # during concurrent single-host uploads.
-    file_id = f"f_{int(time.time() * 1000)}_{uuid.uuid4().hex[:12]}"
-    saved_name = f"{file_id}_{safe_name}"
-    saved_path = os.path.abspath(os.path.join(uploads_dir, saved_name))
-
-    content = await file.read(MAX_AGENT_UPLOAD_BYTES + 1)
-    if len(content) > MAX_AGENT_UPLOAD_BYTES:
-        _write_agent_audit(
-            user,
-            action="agent.file.upload",
-            bot_id=bot_id,
-            outcome="REJECTED",
-            metadata={"file_id": file_id, "size_bytes": len(content), "reason": "size_limit"},
-        )
-        raise HTTPException(status_code=413, detail="上传文件超过 50 MiB 限制")
-
-    bot_scope = bot_manager._metadata_scope(bot_id, user_id=user.subject, bot=bot)
-    reserved = bot_manager.metadata_store.reserve_file_slot(
-        reservation_id=file_id,
-        bot_id=bot_id,
-        max_files=MAX_AGENT_FILES_PER_BOT,
-        **bot_scope,
-    )
-    if not reserved:
-        _write_agent_audit(
-            user,
-            action="agent.file.upload",
-            bot_id=bot_id,
-            outcome="REJECTED",
-            metadata={"file_id": file_id, "reason": "file_count_limit"},
-        )
-        raise HTTPException(status_code=413, detail="该智能体文件数量已达到上限，请先清理旧文件")
-
-    try:
-        with open(saved_path, "wb") as f:
-            f.write(content)
-    except OSError as exc:
-        bot_manager.metadata_store.release_file_slot(file_id, **bot_scope)
-        _write_agent_audit(
-            user,
-            action="agent.file.upload",
-            bot_id=bot_id,
-            outcome="FAILED",
-            metadata={"file_id": file_id, "reason": "file_write", "error_type": type(exc).__name__},
-        )
-        raise HTTPException(status_code=500, detail="文件保存失败") from exc
-
-    try:
-        parsed = await run_in_threadpool(parse_file_summary, saved_path, safe_name)
-    except Exception as exc:
-        with suppress(OSError):
-            os.remove(saved_path)
-        bot_manager.metadata_store.release_file_slot(file_id, **bot_scope)
-        _write_agent_audit(
-            user,
-            action="agent.file.upload",
-            bot_id=bot_id,
-            outcome="FAILED",
-            metadata={"file_id": file_id, "reason": "parse", "error_type": type(exc).__name__},
-        )
-        raise HTTPException(status_code=422, detail="文件解析失败") from exc
-    if parsed.get("error") == "pdf_page_limit":
-        with suppress(OSError):
-            os.remove(saved_path)
-        bot_manager.metadata_store.release_file_slot(file_id, **bot_scope)
-        _write_agent_audit(
-            user,
-            action="agent.file.upload",
-            bot_id=bot_id,
-            outcome="REJECTED",
-            metadata={"file_id": file_id, "reason": "pdf_page_limit"},
-        )
-        raise HTTPException(status_code=422, detail=parsed.get("error_detail", "PDF 页数超过安全上限"))
-    try:
-        content_sha256 = hashlib.sha256(content).hexdigest()
-        bot_manager.register_bot_file(
-            bot_id,
-            file_id=file_id,
-            original_name=safe_name,
-            stored_name=saved_name,
-            content_type=file.content_type,
-            size_bytes=len(content),
-            sha256=content_sha256,
-            user_id=user.subject,
-        )
-    except Exception as exc:
-        with suppress(OSError):
-            os.remove(saved_path)
-        bot_manager.metadata_store.release_file_slot(file_id, **bot_scope)
-        _write_agent_audit(
-            user,
-            action="agent.file.upload",
-            bot_id=bot_id,
-            outcome="FAILED",
-            metadata={"file_id": file_id, "reason": "metadata", "error_type": type(exc).__name__},
-        )
-        raise HTTPException(status_code=500, detail="文件元数据写入失败") from exc
-    _write_agent_audit(
-        user,
-        action="agent.file.upload",
-        bot_id=bot_id,
-        metadata={
-            "file_id": file_id,
-            "size_bytes": len(content),
-            "sha256": content_sha256,
-            "original_name": safe_name,
-        },
-    )
-    file_url = f"/api/agent/bots/{bot_id}/files/{saved_name}"
-
-    data_url = None
-    if parsed["category"] == "image" and len(content) <= 3 * 1024 * 1024:
-        mime = file.content_type or f"image/{parsed['type']}"
-        b64 = base64.b64encode(content).decode("utf-8")
-        data_url = f"data:{mime};base64,{b64}"
-
-    return {
-        "success": True,
-        "file": {
-            "id": file_id,
-            "name": safe_name,
-            "saved_name": saved_name,
-            "size": len(content),
-            "size_formatted": parsed["size_formatted"],
-            "type": parsed["type"],
-            "category": parsed["category"],
-            "path": saved_path,
-            "url": file_url,
-            "data_url": data_url,
-            "summary": parsed["summary"],
-            "preview": parsed["preview"],
-            "meta": parsed.get("meta", {})
-        }
-    }
-
-
-@router.api_route("/files/{bot_id}/{filename}", methods=["GET", "HEAD"], dependencies=[Depends(require_bot_access)])
-@router.api_route("/bots/{bot_id}/files/{filename}", methods=["GET", "HEAD"], dependencies=[Depends(require_bot_access)])
-def get_bot_file(bot_id: str, filename: str, download: bool = Query(default=False)):
-    """在线预览或下载智能体已上传的文件或生成的文件（支持原文件名或前缀哈希名双向匹配）"""
-    bot_manager.ensure_legacy_state(bot_id)
-    bot_dir = bot_manager._runtime_dir(bot_id)
-    uploads_dir = os.path.join(bot_dir, "uploads")
-    safe_filename = os.path.basename(filename)
-    uploads_root = os.path.realpath(uploads_dir)
-
-    def confined_file_path(name: str) -> str | None:
-        """Resolve an upload member without allowing traversal or symlinks out."""
-        candidate = os.path.realpath(os.path.join(uploads_root, os.path.basename(str(name))))
-        try:
-            if os.path.commonpath([uploads_root, candidate]) != uploads_root:
-                return None
-        except ValueError:
-            return None
-        return candidate if os.path.isfile(candidate) else None
-
-    file_path = None
-    bot_metadata = bot_manager.get_bot(bot_id)
-    file_scope = bot_manager._metadata_scope(bot_id, bot=bot_metadata)
-    metadata_record = bot_manager.metadata_store.find_file(
-        bot_id,
-        safe_filename,
-        **file_scope,
-    )
-    if metadata_record:
-        file_path = confined_file_path(str(metadata_record["stored_name"]))
-        if file_path is None:
-            raise HTTPException(status_code=404, detail="文件不存在或完整性校验失败")
-        try:
-            if int(metadata_record.get("size_bytes") or 0) != os.path.getsize(file_path):
-                raise HTTPException(status_code=404, detail="文件不存在或完整性校验失败")
-            expected_sha256 = str(metadata_record.get("sha256") or "")
-            if expected_sha256:
-                digest = hashlib.sha256()
-                with open(file_path, "rb") as verified_file:
-                    for chunk in iter(lambda: verified_file.read(1024 * 1024), b""):
-                        digest.update(chunk)
-                if digest.hexdigest() != expected_sha256:
-                    raise HTTPException(status_code=404, detail="文件不存在或完整性校验失败")
-        except OSError as exc:
-            raise HTTPException(status_code=404, detail="文件不存在或完整性校验失败") from exc
-    else:
-        if safe_filename.startswith("g_"):
-            raise HTTPException(status_code=404, detail="文件不存在或尚未发布")
-        file_path = confined_file_path(safe_filename)
-
-    # 1. 尝试直接路径匹配
-    if file_path is None:
-        candidate = None
-        # 2. 从 BotManager 读取当前 JSONL/兼容历史，避免只看过时的
-        # history.json 快照而漏掉新追加消息中的附件关联。
-        try:
-            history = bot_manager.get_history(bot_id, limit=5000)
-            for msg in history:
-                for att in msg.get("metadata", {}).get("attachments", []):
-                    u = att.get("url", "")
-                    sn = att.get("saved_name", "")
-                    # 匹配 url 后缀或者原始文件名；未发布的 g_ 生成文件绝不绕过元数据校验
-                    if (u.endswith(f"/{safe_filename}") or att.get("name") == safe_filename) and sn:
-                        if os.path.basename(str(sn)).startswith("g_"):
-                            continue
-                        sp = confined_file_path(sn)
-                        if sp:
-                            candidate = sp
-                            break
-                if candidate:
-                    break
-        except Exception:
-            pass
-
-        # 3. 尝试模糊/后缀回退匹配 (如传入 screenshot.png 匹配到 f_xxx_screenshot.png)
-        if not candidate and os.path.exists(uploads_dir):
-            matches = []
-            try:
-                directory_entries = os.listdir(uploads_dir)
-            except OSError:
-                directory_entries = []
-            for fn in directory_entries:
-                if fn.startswith("g_"):
-                    continue
-                if fn == safe_filename or fn.endswith(f"_{safe_filename}"):
-                    p = confined_file_path(fn)
-                    if p:
-                        matches.append((p, os.path.getmtime(p)))
-            if matches:
-                matches.sort(key=lambda x: x[1], reverse=True)
-                candidate = matches[0][0]
-
-        if candidate:
-            file_path = candidate
-        else:
-            raise HTTPException(status_code=404, detail="文件不存在或已被移除")
-
-    mime_type, _ = mimetypes.guess_type(file_path)
-    # 图片、PDF、纯文本等格式支持浏览器直接预览
-    active_mime = mime_type in {
-        "text/html",
-        "application/xhtml+xml",
-        "application/javascript",
-    }
-    is_previewable = bool(
-        mime_type and (
-            mime_type.startswith("image/")
-            or mime_type in ("application/pdf", "text/plain", "text/markdown", "application/json")
-        )
-    )
-    # SVG is executable XML.  Sanitize it before allowing an inline response,
-    # so Markdown <img> previews retain their MIME type without exposing the
-    # same-origin page to scripts or external resource loads.  Invalid,
-    # oversized, or otherwise unsafe SVGs keep the conservative download path.
-    if mime_type == "image/svg+xml":
-        try:
-            with open(file_path, "rb") as svg_file:
-                svg_content = svg_file.read(MAX_SAFE_SVG_BYTES + 1)
-            sanitized_svg = sanitize_svg(svg_content)
-        except (OSError, ValueError):
-            disposition = "attachment"
-            media_type = "application/octet-stream"
-        else:
-            disposition = "attachment" if download else "inline"
-            safe_ascii_name = re.sub(r"[^A-Za-z0-9._-]", "_", safe_filename) or "image.svg"
-            encoded_name = quote(safe_filename, safe="")
-            response = Response(
-                content=sanitized_svg,
-                media_type="image/svg+xml",
-                headers={
-                    "Content-Disposition": f'{disposition}; filename="{safe_ascii_name}"; filename*=UTF-8\'\'{encoded_name}',
-                    "Content-Security-Policy": "default-src 'none'; script-src 'none'; object-src 'none'; img-src data:; base-uri 'none'; frame-ancestors 'none'",
-                    "X-Content-Type-Options": "nosniff",
-                    "Cache-Control": "no-store",
-                },
-            )
-            return response
-    else:
-        disposition = "attachment" if download or active_mime else ("inline" if is_previewable else "attachment")
-        media_type = "application/octet-stream" if active_mime else (mime_type or "application/octet-stream")
-
-    response = FileResponse(
-        file_path,
-        media_type=media_type,
-        content_disposition_type=disposition,
-        filename=str(metadata_record["original_name"]) if metadata_record else safe_filename,
-    )
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-@router.get("/bots/{bot_id}/files", dependencies=[Depends(require_bot_access)])
-def list_bot_files(bot_id: str, user: CurrentUser = Depends(current_user)):
-    """产出物与文件管理中心：获取智能体所有上传与生成的文件清单"""
-    return {"files": bot_manager.list_bot_files(bot_id, user_id=user.subject)}
-
-
-@router.delete("/bots/{bot_id}/files/{filename}", dependencies=[Depends(require_bot_access)])
-def delete_bot_file(bot_id: str, filename: str, user: CurrentUser = Depends(current_user)):
-    """删除智能体文件中心里的单个文件"""
-    try:
-        ok = bot_manager.delete_bot_file(bot_id, filename, user_id=user.subject)
-    except Exception as exc:
-        _write_agent_audit(
-            user,
-            action="agent.file.delete",
-            bot_id=bot_id,
-            outcome="FAILED",
-            metadata={"filename": os.path.basename(filename), "error_type": type(exc).__name__},
-        )
-        raise
-    if not ok:
-        _write_agent_audit(
-            user,
-            action="agent.file.delete",
-            bot_id=bot_id,
-            outcome="REJECTED",
-            metadata={"filename": os.path.basename(filename), "reason": "not_found"},
-        )
-        raise HTTPException(status_code=404, detail="文件不存在或删除失败")
-    _write_agent_audit(
-        user,
-        action="agent.file.delete",
-        bot_id=bot_id,
-        metadata={"filename": os.path.basename(filename)},
-    )
-    return {"success": True}
-
-
-def _unique_archive_name(clean_name: str, used_names: set[str]) -> str:
-    base, ext = os.path.splitext(clean_name)
-    arc_name = clean_name
-    suffix = 1
-    while arc_name in used_names:
-        arc_name = f"{base} ({suffix}){ext}"
-        suffix += 1
-    used_names.add(arc_name)
-    return arc_name
-
-
-@router.get("/bots/{bot_id}/files-export", dependencies=[Depends(require_bot_access)])
-def export_all_bot_files(
-    bot_id: str,
-    user: CurrentUser = Depends(current_user),
-):
-    """一键打包下载智能体所有产出物与文件（ZIP 压缩流）"""
-    import tempfile
-    import zipfile
-    bot = bot_manager.get_bot(bot_id)
-    if not bot:
-        raise HTTPException(status_code=404, detail="智能体不存在")
-
-    bot_manager.ensure_legacy_state(bot_id, user.subject)
-    bot_dir = bot_manager._runtime_dir(bot_id, user.subject)
-    uploads_dir = os.path.join(bot_dir, "uploads")
-    scope = bot_manager._metadata_scope(bot_id, user_id=user.subject, bot=bot)
-    records = bot_manager.metadata_store.list_files(bot_id, **scope)
-    if not records:
-        raise HTTPException(status_code=404, detail="该智能体当前暂无任何产出物或文件")
-
-    export_files: list[tuple[str, str, int]] = []
-    total_bytes = 0
-    for record in sorted(records, key=lambda item: str(item["stored_name"])):
-        fn = str(record["stored_name"])
-        if (record is None or fn != os.path.basename(fn) or fn.startswith((".", "_"))
-                or fn.lower().endswith((".tmp", ".bin"))):
-            continue
-        # Stop before touching any further directory entries once the count
-        # quota is reached; the archive is intentionally a bounded prefix.
-        if len(export_files) >= MAX_AGENT_FILES_PER_BOT:
-            break
-        fp = os.path.join(uploads_dir, fn)
-        try:
-            # Never follow a symlink from the asset directory during export.
-            if os.path.islink(fp) or not os.path.isfile(fp):
-                continue
-            size = os.path.getsize(fp)
-            if size != int(record["size_bytes"] or 0):
-                continue
-            if record.get("sha256"):
-                digest = hashlib.sha256()
-                with open(fp, "rb") as verified:
-                    for chunk in iter(lambda: verified.read(1024 * 1024), b""):
-                        digest.update(chunk)
-                if digest.hexdigest() != record["sha256"]:
-                    continue
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail="读取待导出文件失败") from exc
-        if total_bytes + size > MAX_AGENT_EXPORT_BYTES:
-            # Export a bounded prefix so a full asset directory remains
-            # recoverable even after it crosses the aggregate budget.  The
-            # archive-size check below still protects the response itself.
-            break
-        export_files.append((str(record["original_name"] or fn), fp, size))
-        total_bytes += size
-    if not export_files:
-        _write_agent_audit(
-            user,
-            action="agent.file.export",
-            bot_id=bot_id,
-            outcome="REJECTED",
-            metadata={"reason": "no_exportable_files"},
-        )
-        raise HTTPException(status_code=404, detail="该智能体当前暂无可导出的普通文件")
-
-    # Build the ZIP on disk so a large archive does not occupy one contiguous
-    # in-process BytesIO allocation.  The response generator removes the
-    # temporary file after the client has consumed (or abandoned) the stream.
-    tmp = tempfile.NamedTemporaryFile(prefix="tim_files_export_", suffix=".zip", delete=False)
-    tmp_path = tmp.name
-    try:
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
-            used_names = set()
-            for fn, fp, _size in export_files:
-                arc_name = _unique_archive_name(fn, used_names)
-                zf.write(fp, arcname=arc_name)
-                if tmp.tell() > MAX_AGENT_EXPORT_BYTES:
-                    raise HTTPException(status_code=413, detail="导出文件压缩结果超过 100 MiB 安全上限")
-        # The central directory is written when ZipFile closes; include it in
-        # the same limit check.
-        tmp.flush()
-        if os.path.getsize(tmp_path) > MAX_AGENT_EXPORT_BYTES:
-            raise HTTPException(status_code=413, detail="导出文件压缩结果超过 100 MiB 安全上限")
-    except Exception:
-        with suppress(OSError):
-            tmp.close()
-        with suppress(OSError):
-            os.remove(tmp_path)
-        _write_agent_audit(
-            user,
-            action="agent.file.export",
-            bot_id=bot_id,
-            outcome="FAILED",
-            metadata={"reason": "archive_build"},
-        )
-        raise
-    finally:
-        with suppress(OSError):
-            tmp.close()
-
-    import urllib.parse
-    ascii_filename = f"{bot_id}_files_{int(time.time())}.zip"
-    encoded_filename = urllib.parse.quote(f"{bot.name}_files_{int(time.time())}.zip")
-    def zip_stream():
-        try:
-            with open(tmp_path, "rb") as archive:
-                while True:
-                    chunk = archive.read(64 * 1024)
-                    if not chunk:
-                        break
-                    yield chunk
-            _write_agent_audit(
-                user,
-                action="agent.file.export",
-                bot_id=bot_id,
-                metadata={
-                    "file_count": len(export_files),
-                    "size_bytes": total_bytes,
-                },
-            )
-        except Exception as exc:
-            _write_agent_audit(
-                user,
-                action="agent.file.export",
-                bot_id=bot_id,
-                outcome="FAILED",
-                metadata={"error_type": type(exc).__name__},
-            )
-            raise
-        finally:
-            with suppress(OSError):
-                os.remove(tmp_path)
-
-    return StreamingResponse(
-        zip_stream(),
-        media_type="application/zip",
-        headers={
-            "Content-Disposition": f'attachment; filename="{ascii_filename}"; filename*=utf-8\'\'{encoded_filename}'
-        }
-    )
 
 
 @router.get("/bots/{bot_id}/active-run", dependencies=[Depends(require_bot_access)])
@@ -2742,321 +2184,9 @@ def export_bot_chat(
     )
 
 
-# -------------------------------------------------------------
-# 长期记忆管理 (Memory)
-# -------------------------------------------------------------
-@router.get("/bots/{bot_id}/memory", dependencies=[Depends(require_bot_access)])
-def list_bot_memories(bot_id: str):
-    """获取指定智能体的长期记忆"""
-    return {"memories": [m.model_dump() for m in bot_manager.list_memories(bot_id)]}
-
-
-@router.post("/bots/{bot_id}/memory", dependencies=[Depends(require_bot_access)])
-def add_or_update_memory(bot_id: str, payload: MemoryPayload):
-    """保存或更新长期记忆"""
-    item = bot_manager.save_memory(bot_id, payload.key, payload.content)
-    return {"success": True, "memory": item.model_dump()}
-
-
-@router.delete("/bots/{bot_id}/memory/{key}", dependencies=[Depends(require_bot_access)])
-def delete_memory(bot_id: str, key: str):
-    """删除长期记忆"""
-    ok = bot_manager.delete_memory(bot_id, key)
-    return {"success": ok}
-
-
-# -------------------------------------------------------------
-# 提示词自我增强管理 (Prompt Self-Enhancement)
-# -------------------------------------------------------------
-@router.get("/bots/{bot_id}/guidelines", dependencies=[Depends(require_bot_access)])
-def list_bot_guidelines(bot_id: str):
-    """获取指定智能体的提示词自我强化准则"""
-    bot = bot_manager.get_bot(bot_id)
-    if not bot:
-        raise HTTPException(status_code=404, detail="智能体不存在")
-    return {"guidelines": [g.model_dump() for g in bot.learned_guidelines]}
-
-
-@router.post("/bots/{bot_id}/guidelines", dependencies=[Depends(require_bot_definition_editor)])
-def add_guideline(bot_id: str, payload: GuidelinePayload):
-    """手动或代添加行为准则"""
-    g = bot_manager.add_learned_guideline(bot_id, payload.instruction, payload.reason or "")
-    if not g:
-        raise HTTPException(status_code=404, detail="智能体不存在")
-    return {"success": True, "guideline": g.model_dump()}
-
-
-@router.delete("/bots/{bot_id}/guidelines/{guideline_id}", dependencies=[Depends(require_bot_definition_editor)])
-def delete_guideline(bot_id: str, guideline_id: str):
-    """删除某条增强准则"""
-    ok = bot_manager.remove_learned_guideline(bot_id, guideline_id)
-    return {"success": ok}
-
-
-# -------------------------------------------------------------
-# 自编技能库管理 (Skills)
-# -------------------------------------------------------------
-@router.get("/bots/{bot_id}/script-skills", dependencies=[Depends(require_bot_access)])
-def list_bot_skills(bot_id: str):
-    """获取指定智能体沉淀的技能列表"""
-    skills = bot_manager.list_script_skills(bot_id)
-    return {"script_skills": [s.model_dump() for s in skills]}
-
-
-@router.post("/bots/{bot_id}/script-skills", dependencies=[Depends(require_bot_access)])
-def create_or_save_script_skill(bot_id: str, payload: SaveScriptSkillPayload):
-    """保存通过静态检查的脚本；保存不代表业务验证通过。"""
-    bot = bot_manager.get_bot(bot_id)
-    if not bot:
-        raise HTTPException(status_code=404, detail="智能体不存在")
-    try:
-        _validate_skill_ast(payload.python_code)
-    except (SyntaxError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=f"技能代码预检失败: {exc}") from exc
-    try:
-        skill = bot_manager.save_script_skill(
-            bot_id=bot_id,
-            name=payload.name,
-            description=payload.description,
-            code=payload.python_code,
-            input_schema=payload.input_schema,
-            schema_format=payload.schema_format,
-            expected_revision=payload.expected_revision,
-        )
-    except ValueError as exc:
-        from core.extensions.store import ExtensionConflict
-        raise HTTPException(status_code=409 if isinstance(exc, ExtensionConflict) else 422, detail=str(exc)) from exc
-    return {"success": True, "skill": skill.model_dump()}
-
-
-@router.get("/bots/{bot_id}/script-skills/{name}", dependencies=[Depends(require_bot_access)])
-def get_bot_skill(bot_id: str, name: str):
-    """获取指定技能代码与入参"""
-    skill = bot_manager.get_script_skill(bot_id, name)
-    if not skill:
-        raise HTTPException(status_code=404, detail="技能不存在")
-    return {"skill": skill.model_dump()}
-
-
 class RollbackSkillPayload(BaseModel):
     revision: int = Field(ge=1)
     expected_revision: int = Field(ge=1)
-
-
-@router.get("/bots/{bot_id}/script-skills/{name}/versions", dependencies=[Depends(require_bot_access)])
-def list_bot_skill_versions(bot_id: str, name: str):
-    return {"versions": [
-        {key: value for key, value in version.items() if key not in {"code_uri", "code_sha256"}}
-        for version in bot_manager.list_script_skill_versions(bot_id, name)
-    ]}
-
-
-@router.get("/bots/{bot_id}/script-skills/{name}/versions/{revision}", dependencies=[Depends(require_bot_access)])
-def read_script_skill_version(bot_id: str, name: str, revision: int):
-    from core.extensions.skill_review import script_skill_version
-    from core.extensions.store import ExtensionNotFound
-
-    try:
-        with bot_manager._history_storage_lock(bot_id):
-            version, code = script_skill_version(bot_manager, bot_id, name, revision)
-        return {"skill": {**{key: value for key, value in version.items() if key not in {"code_uri", "code_sha256"}}, "code": code}}
-    except ExtensionNotFound as exc:
-        raise HTTPException(404, detail=str(exc)) from exc
-    except (OSError, ValueError) as exc:
-        raise HTTPException(422, detail=str(exc)) from exc
-
-
-@router.post("/bots/{bot_id}/script-skills/{name}/rollback", dependencies=[Depends(require_bot_access)])
-def rollback_bot_skill(bot_id: str, name: str, payload: RollbackSkillPayload):
-    from core.extensions.store import ExtensionConflict
-    try:
-        skill = bot_manager.rollback_script_skill(bot_id, name, payload.revision, payload.expected_revision)
-        return {"success": True, "skill": skill.model_dump()}
-    except ValueError as exc:
-        raise HTTPException(status_code=409 if isinstance(exc, ExtensionConflict) else 422, detail=str(exc)) from exc
-
-
-@router.delete("/bots/{bot_id}/script-skills/{name}/versions/{revision}", dependencies=[Depends(require_bot_access)])
-def archive_bot_skill_version(bot_id: str, name: str, revision: int):
-    """Explicitly release one historical script version; keep the current one."""
-    if revision < 1:
-        raise HTTPException(status_code=422, detail="版本必须为正整数")
-    try:
-        bot_manager.archive_script_skill_version(bot_id, name, revision)
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {"success": True}
-
-
-@router.get("/bots/{bot_id}/script-skills/{name}/package-draft", dependencies=[Depends(require_bot_access)])
-def script_skill_package_draft(bot_id: str, name: str, revision: int = Query(ge=1)):
-    from core.extensions.skill_review import script_skill_version
-    from core.extensions.store import ExtensionNotFound
-    try:
-        with bot_manager._history_storage_lock(bot_id):
-            metadata, code = script_skill_version(bot_manager, bot_id, name, revision)
-    except ExtensionNotFound as exc:
-        raise HTTPException(404, str(exc)) from None
-    except (OSError, ValueError) as exc:
-        raise HTTPException(422, str(exc)) from None
-    from core.extensions.bundles import package_name_from
-    package_name = package_name_from(name)
-    markdown = ("---\nname: " + json.dumps(package_name, ensure_ascii=False) + "\ndescription: "
-                + json.dumps(metadata.get("description") or name, ensure_ascii=False)
-                + "\n---\n\n# " + package_name + "\n\n调用 scripts/" + name + ".py；参数契约如下。\n\n```json\n"
-                + json.dumps({"schema_format": metadata.get("schema_format"), "input_schema": metadata.get("input_schema", {})},
-                             ensure_ascii=False, indent=2) + "\n```\n\n"
-                + "Python 使用平台受控运行时；包内文件通过 read_package_file(path, encoding='utf-8') 读取。\n"
-                + "发布前请检查说明、参数和平台工具依赖。\n")
-    return {"markdown": markdown, "files": {"scripts/" + name + ".py": code},
-            "source_revision": revision, "state": "draft"}
-
-
-@router.post("/bots/{bot_id}/script-skills/{name}/run", dependencies=[Depends(require_bot_access), Depends(require_operator)])
-def run_bot_skill(bot_id: str, name: str, payload: RunScriptSkillPayload, _user=Depends(require_operator)):
-    """手动测试运行某个技能"""
-    tim_client = TimClient()
-    from core.agent.tools import RunScriptSkillTool
-    # This standalone endpoint has no interactive AgentRun approval context.
-    # High-risk cloud calls must therefore fail closed; normal calls remain usable.
-    approved_paths = {
-        path.strip().lower()
-        for path in payload.approved_high_risk_paths
-        if path and path.strip()
-    }
-
-    def approve_specific_high_risk_call(approval: dict) -> str:
-        if not payload.confirm_high_risk:
-            return "reject"
-        api_path = str(approval.get("api_path", "")).strip()
-        api_meta = resolve_api(api_path)
-        accepted = matching_confirmation_paths(api_path, api_meta)
-        accepted.update(
-            str(item).strip().lower()
-            for item in (approval.get("api_paths") or [])
-            if str(item).strip()
-        )
-        accepted.update(
-            str(approval.get(key, "")).strip().lower()
-            for key in ("api_id", "canonical_action")
-            if str(approval.get(key, "")).strip()
-        )
-        return "approve" if accepted & approved_paths else "reject"
-
-    runner = RunScriptSkillTool(
-        bot_id,
-        bot_manager,
-        tim_client,
-        approval_requester=approve_specific_high_risk_call,
-    )
-    res = runner.run(name, payload.kwargs, expected_revision=payload.expected_revision)
-    return res
-
-
-@router.delete("/bots/{bot_id}/script-skills/{name}", dependencies=[Depends(require_bot_access)])
-def delete_bot_skill(bot_id: str, name: str):
-    """删除技能"""
-    ok = bot_manager.delete_script_skill(bot_id, name)
-    return {"success": ok}
-
-
-# -------------------------------------------------------------
-# 企业知识库与运维手册挂载 (Lightweight RAG)
-# -------------------------------------------------------------
-@router.get("/bots/{bot_id}/knowledge/docs", dependencies=[Depends(require_bot_access)])
-def list_bot_knowledge_docs(bot_id: str):
-    """获取指定智能体挂载的所有企业知识库与手册文档"""
-    bot = bot_manager.get_bot(bot_id)
-    if not bot:
-        raise HTTPException(status_code=404, detail="智能体不存在")
-    docs = rag_manager.list_documents(bot_id)
-    return {"docs": docs}
-
-
-@router.post("/bots/{bot_id}/knowledge/upload", dependencies=[Depends(require_bot_access)])
-async def upload_bot_knowledge_doc(
-    bot_id: str,
-    file: UploadFile = File(...)
-):
-    """上传并挂载业务规范文档/排障手册（支持 MD、TXT、DOCX、PDF、JSON、CSV）"""
-    bot = bot_manager.get_bot(bot_id)
-    if not bot:
-        raise HTTPException(status_code=404, detail="智能体不存在")
-    filename = file.filename or "unknown_doc.txt"
-    extension = os.path.splitext(filename)[1].lower()
-    if extension == ".xls":
-        raise HTTPException(status_code=422, detail="不支持旧版 .xls 格式，请另存为 .xlsx 后重新上传")
-    if extension == ".xlsx":
-        raise HTTPException(status_code=422, detail="知识库暂不支持 Excel 文件，请转换为 CSV 或 PDF 后上传")
-    content = await file.read(MAX_KNOWLEDGE_UPLOAD_BYTES + 1)
-    if len(content) > MAX_KNOWLEDGE_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="知识库文档超过 20 MiB 限制")
-    if not content:
-        raise HTTPException(status_code=400, detail="上传文件内容为空")
-
-    try:
-        doc_meta = await run_in_threadpool(rag_manager.add_document, bot_id, filename, content)
-    except Exception as exc:
-        logger.warning("Knowledge document indexing failed for bot %s: %s", bot_id, exc)
-        raise HTTPException(status_code=422, detail=f"知识库文档无法建立索引: {exc}") from exc
-    return {
-        "success": True,
-        "message": f"文档《{filename}》已成功挂载并构建 RAG 索引（生成 {doc_meta.get('chunks_count')} 个检索切片）",
-        "doc": doc_meta
-    }
-
-
-@router.put("/bots/{bot_id}/knowledge/docs/{doc_id}", dependencies=[Depends(require_bot_access)])
-def update_bot_knowledge_doc(bot_id: str, doc_id: str, payload: ToggleKnowledgePayload):
-    """启用或禁用某篇文档参与 RAG 语义检索"""
-    ok = rag_manager.toggle_document(bot_id, doc_id, payload.enabled)
-    if not ok:
-        raise HTTPException(status_code=404, detail="文档不存在")
-    return {"success": True}
-
-
-@router.delete("/bots/{bot_id}/knowledge/docs/{doc_id}", dependencies=[Depends(require_bot_access)])
-def delete_bot_knowledge_doc(bot_id: str, doc_id: str):
-    """删除挂载的知识文档及其索引切片"""
-    ok = rag_manager.delete_document(bot_id, doc_id)
-    if not ok:
-        raise HTTPException(status_code=404, detail="文档不存在")
-    return {"success": True}
-
-
-@router.post("/bots/{bot_id}/knowledge/search", dependencies=[Depends(require_bot_access)])
-def test_search_bot_knowledge(bot_id: str, payload: SearchKnowledgePayload):
-    """在线检索与召回调试：测试特定问题在知识库中的命中结果与匹配分数"""
-    results = rag_manager.search(
-        bot_id=bot_id,
-        query=payload.query,
-        top_k=payload.top_k or 4,
-        min_score=payload.min_score or 0.05
-    )
-    return {
-        "query": payload.query,
-        "count": len(results),
-        "results": results
-    }
-
-
-@router.get("/bots/{bot_id}/knowledge/docs/{doc_id}/download", dependencies=[Depends(require_bot_access)])
-def download_knowledge_doc(bot_id: str, doc_id: str):
-    """下载知识库原始文件"""
-    path = rag_manager.get_document_file_path(bot_id, doc_id)
-    if not path or not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="文件不存在")
-    doc = rag_manager.get_document(bot_id, doc_id)
-    filename = doc.get("name") if doc else os.path.basename(path)
-    return FileResponse(
-        path=path,
-        filename=filename,
-        media_type="application/octet-stream"
-    )
-
-
 # -------------------------------------------------------------
 # 多智能体协同网络拓扑与流转观测 (Agent Orchestration Topology)
 # -------------------------------------------------------------
@@ -3073,4 +2203,59 @@ def get_bot_orchestrations(bot_id: str, limit: int = Query(default=20, ge=1, le=
     all_events = bot_manager.get_orchestrations(limit=200, user_id=user.subject, is_admin=False)
     related = [e for e in all_events if e.get("caller_bot_id") == bot_id or e.get("target_bot_id") == bot_id]
     return {"orchestrations": related[:limit]}
+
+
+_REGISTERING_AGENT_SUBROUTERS = True
+from . import agent_lifecycle as agent_lifecycle_module
+from . import agent_knowledge as agent_knowledge_module
+from . import agent_files as agent_files_module
+
+if (
+    hasattr(agent_lifecycle_module, "add_guideline")
+    and hasattr(agent_knowledge_module, "list_bot_knowledge_docs")
+):
+    from .agent_lifecycle import (
+        add_guideline,
+        add_or_update_memory,
+        archive_bot_skill_version,
+        create_or_save_script_skill,
+        delete_bot_skill,
+        delete_guideline,
+        delete_memory,
+        get_bot_skill,
+        list_bot_guidelines,
+        list_bot_memories,
+        list_bot_skills,
+        list_bot_skill_versions,
+        read_script_skill_version,
+        replace_guideline,
+        rollback_bot_skill,
+        run_bot_skill,
+        script_skill_package_draft,
+    )
+    from .agent_knowledge import (
+        delete_bot_knowledge_doc,
+        download_knowledge_doc,
+        list_bot_knowledge_docs,
+        test_search_bot_knowledge,
+        update_bot_knowledge_doc,
+        upload_bot_knowledge_doc,
+    )
+
+    router.include_router(agent_lifecycle_module.router)
+    router.include_router(agent_knowledge_module.router)
+
+if hasattr(agent_files_module, "upload_bot_file"):
+    from .agent_files import (
+        cleanup_bot_files,
+        delete_bot_file,
+        export_all_bot_files,
+        get_bot_file,
+        list_bot_files,
+        upload_bot_file,
+    )
+
+    router.include_router(agent_files_module.router)
+
+_REGISTERING_AGENT_SUBROUTERS = False
 

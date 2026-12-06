@@ -160,7 +160,7 @@ def validate_model_base_url(base_url: str) -> str:
         if effective_port not in allowed:
             allowed_ports = ", ".join(str(item) for item in sorted(allowed))
             raise UnsafeModelUrlError(
-                f"本地模型端口不在允许列表，仅支持：{allowed_ports}；可通过 TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置（旧 LOCAL_MODEL_ALLOWED_PORTS 仍兼容）"
+                f"本地模型端口不在允许列表，仅支持：{allowed_ports}；可通过 TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置"
             )
         if port is None:
             netloc = parsed.hostname

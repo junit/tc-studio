@@ -58,9 +58,21 @@ print(live_sync.CACHE_DIR)
 def test_package_document_cache_is_read_only_fallback(tmp_path):
     output = _run_isolated(
         """
-from core.doc_syncer import get_doc_by_id
+import json
+import os
+from pathlib import Path
 
-document = get_doc_by_id(20458)
+import core.doc_syncer as doc_syncer
+
+package_docs = Path(os.environ["TC_STUDIO_STORAGE_DIR"]) / "package-docs"
+package_docs.mkdir()
+(package_docs / "20458.json").write_text(
+    json.dumps({"doc_id": 20458, "title": "fixture"}),
+    encoding="utf-8",
+)
+doc_syncer.package_docs_dir = lambda: package_docs
+
+document = doc_syncer.get_doc_by_id(20458)
 assert document is not None
 assert document["doc_id"] == 20458
 print("fallback-ok")

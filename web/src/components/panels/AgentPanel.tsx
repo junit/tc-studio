@@ -50,7 +50,7 @@ import { MarkdownView } from '@/components/common/MarkdownView'
 import { AuthenticatedImage } from '@/components/common/AuthenticatedImage'
 import { downloadWithAuth, getAccessToken, openWithAuth } from '@/lib/auth'
 import { commandInvocation, commandQuery, filterCommands, insertCommand, selectedCommand } from '@/lib/slash-commands'
-import type { ResolvedCommand, SlashCommand } from '@/lib/slash-commands'
+import type { SlashCommand } from '@/lib/slash-commands'
 import { SlashCommandMenu, SlashCommandSelection } from './agent/SlashCommandMenu'
 import { readSSEEvents } from '@/lib/sse'
 import {
@@ -58,8 +58,7 @@ import {
   buildAgentRunFromMessage,
 } from './agent/AgentMessageCards'
 import { AgentTopologyViewer } from '@/components/agent/AgentTopologyViewer'
-import type { OrchestrationEvent } from '@/components/agent/AgentTopologyViewer'
-import { ConsentGateCard, ApprovalData } from './agent/ConsentGateCard'
+import { ConsentGateCard } from './agent/ConsentGateCard'
 import { AgentQuestionCard } from './agent/AgentQuestionCard'
 import {
   applyQuestionResolution,
@@ -87,80 +86,18 @@ import { AgentMemoryTab } from './agent/drawer/AgentMemoryTab'
 import { AgentFilesTab as FilesTab } from './agent/drawer/AgentFilesTab'
 import { AgentKnowledgeTab } from './agent/drawer/AgentKnowledgeTab'
 import type { ScriptSkillItem } from './agent/drawer/types'
+import type {
+  ActiveRunSummary,
+  AttachmentData,
+  ChatMessage,
+} from './agent/types'
+import { useAgentAttachments } from './agent/useAgentAttachments'
+import { useAgentFiles } from './agent/useAgentFiles'
+import { useAgentKnowledge } from './agent/useAgentKnowledge'
 import {
   BotSummary,
-  BotFileItem,
-  KnowledgeDoc,
   LLMConfigData,
 } from './agent/drawer/types'
-
-
-interface AttachmentData {
-  id: string
-  name: string
-  saved_name?: string
-  size: number
-  size_formatted?: string
-  type: string
-  category?: string
-  path: string
-  url?: string
-  data_url?: string
-  summary?: string
-  preview?: string
-  meta?: Record<string, unknown>
-}
-
-
-interface MessageMetrics {
-  elapsed_seconds?: number
-  input_tokens?: number
-  output_tokens?: number
-  total_tokens?: number
-  code_executions?: number
-  model?: string
-}
-
-interface ChatMetadata {
-  command?: ResolvedCommand
-  persisted_message_id?: string
-  orchestrations?: OrchestrationEvent[]
-  metrics?: MessageMetrics
-  [key: string]: unknown
-}
-interface ChatMessage {
-  id: string
-  role: 'user' | 'assistant'
-  content: string
-  attachments?: AttachmentData[]
-  thought?: string
-  codeBlocks?: Array<{ step: number; code: string; status?: 'running' | 'success' | 'error' }>
-  executionLogs?: Array<{ step: number; output: string; status?: 'running' | 'success' | 'error' }>
-  pendingApproval?: ApprovalData
-  questionCards?: AgentQuestionData[]
-  toolCalls?: Array<{ step: number; output: string }>
-  orchestrations?: any[]
-  metadata?: ChatMetadata
-  isStreaming?: boolean
-  streamStatus?: 'thinking' | 'coding' | 'executing' | 'answering' | 'done' | 'error' | 'waiting_approval' | 'waiting_input'
-  currentStep?: number
-  startTime?: number
-  elapsedSeconds?: number
-  timestamp?: string
-}
-
-interface ActiveRunSummary {
-  run_id: string
-  bot_id: string
-  status: 'running' | 'done' | 'error' | 'stopped'
-  stream_status?: 'thinking' | 'coding' | 'executing' | 'answering' | 'done' | 'error' | 'waiting_approval' | 'waiting_input'
-  start_time?: number
-  elapsed_seconds?: number
-  current_step?: number
-  user_message?: string
-  pending_approval?: ApprovalData
-  pending_question?: AgentQuestionData
-}
 
 function executionStatus(status: unknown, allowRunning = false): 'running' | 'success' | 'error' {
   if (status === 'error' || status === 'failed') return 'error'
@@ -357,38 +294,28 @@ export const AgentPanel: React.FC = () => {
   const messagesContainerRef = useRef<HTMLDivElement>(null)
   const [showScrollBottom, setShowScrollBottom] = useState<boolean>(false)
 
-  // 附件上传状态
-  const [attachedFiles, setAttachedFiles] = useState<AttachmentData[]>([])
-  const attachedFilesRef = useRef(attachedFiles)
-  attachedFilesRef.current = attachedFiles
-  // 本地预览 Blob URL 登记：移除附件/卸载组件时统一 revoke，避免内存泄漏
-  const localPreviewUrlsRef = useRef<Set<string>>(new Set())
-  const revokeLocalPreviewUrl = (url?: string) => {
-    if (url && url.startsWith('blob:') && localPreviewUrlsRef.current.delete(url)) {
-      URL.revokeObjectURL(url)
-    }
-  }
-  const revokeDetachedPreviewUrls = (nextMessages: Array<{ attachments?: AttachmentData[] }>) => {
-    const retained = new Set<string>()
-    for (const message of [...nextMessages, { attachments: attachedFilesRef.current }]) {
-      for (const attachment of message.attachments || []) {
-        if (attachment.data_url?.startsWith('blob:')) retained.add(attachment.data_url)
-      }
-    }
-    for (const url of [...localPreviewUrlsRef.current]) {
-      if (!retained.has(url)) revokeLocalPreviewUrl(url)
-    }
-  }
-  useEffect(() => {
-    const tracked = localPreviewUrlsRef.current
-    return () => {
-      tracked.forEach((url) => URL.revokeObjectURL(url))
-      tracked.clear()
-    }
-  }, [])
-  const [isUploadingFile, setIsUploadingFile] = useState<boolean>(false)
-  const [isDraggingOver, setIsDraggingOver] = useState<boolean>(false)
-  const fileInputRef = useRef<HTMLInputElement>(null)
+  const {
+    attachedFiles,
+    attachedFilesRef,
+    setAttachedFiles,
+    isUploadingFile,
+    isDraggingOver,
+    fileInputRef,
+    uploadFiles,
+    handleFileInputChange,
+    handlePaste,
+    handleDragOver,
+    handleDragLeave,
+    handleDrop,
+    revokeLocalPreviewUrl,
+    revokeDetachedPreviewUrls,
+    resetAttachments,
+  } = useAgentAttachments({
+    activeBotId,
+    requestEpochRef: botRequestEpochRef,
+    isCurrentBotRequest,
+    showToast,
+  })
 
   // 全局所有智能体的后台运行状态（映射 bot_id -> ActiveRunSummary）
   const [activeRunsMap, setActiveRunsMap] = useState<Record<string, ActiveRunSummary>>({})
@@ -465,105 +392,6 @@ export const AgentPanel: React.FC = () => {
       scheduleStreamRecovery(activeBotId, botRequestEpochRef.current)
     }
   }, [activeBotId, activeRunsMap, isGenerating, isStopping])
-
-  // 批量上传文件核心方法
-  const uploadFiles = async (files: FileList | File[]) => {
-    if (!files || files.length === 0) return
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    let pendingPreviewUrl: string | undefined
-    setIsUploadingFile(true)
-    try {
-      for (const file of Array.from(files)) {
-        if (!isCurrentBotRequest(botId, requestEpoch)) return
-        // 对图片即刻生成本地零开销 Blob URL 用于即时预览
-        let localPreviewUrl: string | undefined = undefined
-        if (file.type.startsWith('image/')) {
-          try {
-            localPreviewUrl = URL.createObjectURL(file)
-            pendingPreviewUrl = localPreviewUrl
-            localPreviewUrlsRef.current.add(localPreviewUrl)
-          } catch (error) {
-            console.warn('Failed to create local preview URL', error)
-          }
-        }
-
-        const formData = new FormData()
-        formData.append('file', file)
-        const res = await fetch(`/api/agent/bots/${botId}/upload`, {
-          method: 'POST',
-          body: formData,
-        })
-        if (res.ok) {
-          const data = await res.json()
-          if (!isCurrentBotRequest(botId, requestEpoch)) {
-            revokeLocalPreviewUrl(localPreviewUrl)
-            return
-          }
-          if (data.file) {
-            setAttachedFiles((prev) => [
-              ...prev,
-              {
-                ...data.file,
-                data_url: localPreviewUrl || data.file.data_url,
-              },
-            ])
-            pendingPreviewUrl = undefined
-            showToast({ type: 'success', message: `已成功解析附件「${file.name}」` }, 2500)
-          } else {
-            revokeLocalPreviewUrl(localPreviewUrl)
-          }
-        } else {
-          revokeLocalPreviewUrl(localPreviewUrl)
-          if (isCurrentBotRequest(botId, requestEpoch)) showToast({ type: 'error', message: `文件「${file.name}」上传失败` }, 3500)
-        }
-      }
-    } catch (err: any) {
-      revokeLocalPreviewUrl(pendingPreviewUrl)
-      if (isCurrentBotRequest(botId, requestEpoch)) showToast({ type: 'error', message: '附件上传异常: ' + (err.message || '网络连接失败') })
-    } finally {
-      if (isCurrentBotRequest(botId, requestEpoch)) {
-        setIsUploadingFile(false)
-        if (fileInputRef.current) fileInputRef.current.value = ''
-      }
-    }
-  }
-
-  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files.length > 0) {
-      uploadFiles(e.target.files)
-    }
-  }
-
-  // 剪贴板粘贴文件或图片
-  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    if (e.clipboardData && e.clipboardData.files && e.clipboardData.files.length > 0) {
-      e.preventDefault()
-      uploadFiles(e.clipboardData.files)
-    }
-  }
-
-  // 拖拽文件进入聊天框
-  const handleDragOver = (e: React.DragEvent) => {
-    e.preventDefault()
-    e.stopPropagation()
-    setIsDraggingOver(true)
-  }
-
-  const handleDragLeave = (e: React.DragEvent) => {
-    e.preventDefault()
-    e.stopPropagation()
-    setIsDraggingOver(false)
-  }
-
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault()
-    e.stopPropagation()
-    setIsDraggingOver(false)
-    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      uploadFiles(e.dataTransfer.files)
-    }
-  }
 
   // 滚动位置管理：流式吸底与用户自由翻阅保护
   const userScrolledUpRef = useRef<boolean>(false)
@@ -812,79 +640,6 @@ export const AgentPanel: React.FC = () => {
     }, 50)
   }
 
-  // 产出物与文件管理中心状态
-  const [botFiles, setBotFiles] = useState<BotFileItem[]>([])
-  const [isLoadingFiles, setIsLoadingFiles] = useState<boolean>(false)
-  const [isCleaningFiles, setIsCleaningFiles] = useState<boolean>(false)
-
-  const fetchBotFiles = useCallback(async (botId?: string, requestEpoch = botRequestEpochRef.current) => {
-    const targetId = botId || activeBotId
-    if (!targetId) return
-    setIsLoadingFiles(true)
-    try {
-      const res = await fetch(`/api/agent/bots/${targetId}/files`)
-      if (res.ok) {
-        const data = await res.json()
-        if (isCurrentBotRequest(targetId, requestEpoch)) setBotFiles(data.files || [])
-      }
-    } catch (e) {
-      console.error('Failed to fetch bot files', e)
-    } finally {
-      if (isCurrentBotRequest(targetId, requestEpoch)) setIsLoadingFiles(false)
-    }
-  }, [activeBotId])
-
-  const handleDeleteBotFile = async (filename: string) => {
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    if (!botId || !confirm(`确定要彻底删除文件「${filename}」吗？`)) return
-    try {
-      const res = await fetch(`/api/agent/bots/${botId}/files/${encodeURIComponent(filename)}`, {
-        method: 'DELETE',
-      })
-      if (!isCurrentBotRequest(botId, requestEpoch)) return
-      if (res.ok) {
-        showToast({ type: 'success', message: '文件已彻底删除' })
-        fetchBotFiles(botId, requestEpoch)
-        loadBotDetails(botId, requestEpoch)
-      } else {
-        showToast({ type: 'error', message: '删除文件失败' })
-      }
-    } catch {
-      if (isCurrentBotRequest(botId, requestEpoch)) showToast({ type: 'error', message: '删除网络异常' })
-    }
-  }
-
-  const handleCleanupOrphanFiles = async () => {
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    if (!botId) return
-    setIsCleaningFiles(true)
-    try {
-      const res = await fetch(`/api/agent/bots/${botId}/files/cleanup`, { method: 'POST' })
-      if (!isCurrentBotRequest(botId, requestEpoch)) return
-      if (res.ok) {
-        const data = await res.json()
-        if (!isCurrentBotRequest(botId, requestEpoch)) return
-        showToast({ type: 'success', message: `已成功清理 ${data.cleaned_count || 0} 个无用孤儿文件` })
-        fetchBotFiles(botId, requestEpoch)
-        loadBotDetails(botId, requestEpoch)
-      } else {
-        showToast({ type: 'error', message: '清理失败' })
-      }
-    } catch {
-      if (isCurrentBotRequest(botId, requestEpoch)) showToast({ type: 'error', message: '清理网络异常' })
-    } finally {
-      if (isCurrentBotRequest(botId, requestEpoch)) setIsCleaningFiles(false)
-    }
-  }
-
-  const handleExportAllFiles = () => {
-    downloadWithAuth(`/api/agent/bots/${activeBotId}/files-export`, `${activeBotId}_files.zip`).catch((error) =>
-      showToast({ type: 'error', message: error.message || '下载失败' })
-    )
-  }
-
   // 资产右侧抽屉 / Tab
   const [activeTab, setActiveTab] = useState<'prompt' | 'guidelines' | 'skills' | 'memory' | 'files' | 'knowledge'>('prompt')
   const [isDrawerOpen, setIsDrawerOpen] = useState<boolean>(false)
@@ -905,125 +660,7 @@ export const AgentPanel: React.FC = () => {
   }, [])
 
   // 知识库管理状态 (Enterprise Knowledge Base / RAG)
-  const [knowledgeDocs, setKnowledgeDocs] = useState<KnowledgeDoc[]>([])
-  const [isLoadingKnowledge, setIsLoadingKnowledge] = useState<boolean>(false)
-  const [isUploadingKnowledge, setIsUploadingKnowledge] = useState<boolean>(false)
-  const [knowledgeSearchQuery, setKnowledgeSearchQuery] = useState<string>('')
-  const [knowledgeSearchResults, setKnowledgeSearchResults] = useState<any[]>([])
-  const [isSearchingKnowledge, setIsSearchingKnowledge] = useState<boolean>(false)
-  const [hasSearchedKnowledge, setHasSearchedKnowledge] = useState<boolean>(false)
-  const knowledgeFileInputRef = useRef<HTMLInputElement>(null)
-
-  // 获取知识库文档
-  const fetchKnowledgeDocs = useCallback(async (botId?: string, requestEpoch = botRequestEpochRef.current) => {
-    const targetId = botId || activeBotId
-    if (!targetId) return
-    try {
-      setIsLoadingKnowledge(true)
-      const res = await fetch(`/api/agent/bots/${targetId}/knowledge/docs`)
-      if (res.ok) {
-        const data = await res.json()
-        if (isCurrentBotRequest(targetId, requestEpoch)) setKnowledgeDocs(data.docs || [])
-      }
-    } catch (e) {
-      console.error('Failed to fetch knowledge docs:', e)
-    } finally {
-      if (isCurrentBotRequest(targetId, requestEpoch)) setIsLoadingKnowledge(false)
-    }
-  }, [activeBotId])
-
   // 上传知识库文档
-  const handleUploadKnowledge = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file || !activeBotId) return
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    try {
-      setIsUploadingKnowledge(true)
-      const formData = new FormData()
-      formData.append('file', file)
-      const res = await fetch(`/api/agent/bots/${botId}/knowledge/upload`, {
-        method: 'POST',
-        body: formData,
-      })
-      if (res.ok) {
-        if (isCurrentBotRequest(botId, requestEpoch)) await fetchKnowledgeDocs(botId, requestEpoch)
-      } else {
-        const err = await res.json()
-        alert(err.detail || '上传知识库文档失败')
-      }
-    } catch (e) {
-      console.error('Upload knowledge error:', e)
-      alert('上传知识库文档异常')
-    } finally {
-      if (isCurrentBotRequest(botId, requestEpoch)) setIsUploadingKnowledge(false)
-      if (e.target) e.target.value = ''
-    }
-  }
-
-  // 切换文档启用/禁用
-  const handleToggleKnowledgeDoc = async (docId: string, currentEnabled: boolean) => {
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    try {
-      const res = await fetch(`/api/agent/bots/${activeBotId}/knowledge/docs/${docId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: !currentEnabled }),
-      })
-      if (res.ok && isCurrentBotRequest(botId, requestEpoch)) {
-        setKnowledgeDocs((prev) =>
-          prev.map((d) => (d.id === docId ? { ...d, enabled: !currentEnabled } : d))
-        )
-      }
-    } catch (e) {
-      console.error('Toggle knowledge error:', e)
-    }
-  }
-
-  // 删除知识库文档
-  const handleDeleteKnowledgeDoc = async (docId: string) => {
-    if (!confirm('确定要删除此知识库文档及其所有索引切片吗？')) return
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    try {
-      const res = await fetch(`/api/agent/bots/${activeBotId}/knowledge/docs/${docId}`, {
-        method: 'DELETE',
-      })
-      if (res.ok && isCurrentBotRequest(botId, requestEpoch)) {
-        setKnowledgeDocs((prev) => prev.filter((d) => d.id !== docId))
-      }
-    } catch (e) {
-      console.error('Delete knowledge doc error:', e)
-    }
-  }
-
-  // 在线检索与召回调试
-  const handleTestSearchKnowledge = async () => {
-    const q = knowledgeSearchQuery.trim()
-    if (!q || !activeBotId) return
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    try {
-      setIsSearchingKnowledge(true)
-      setHasSearchedKnowledge(true)
-      const res = await fetch(`/api/agent/bots/${activeBotId}/knowledge/search`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: q, top_k: 4 }),
-      })
-      if (res.ok) {
-        const data = await res.json()
-        if (!isCurrentBotRequest(botId, requestEpoch)) return
-        setKnowledgeSearchResults(data.results || [])
-      }
-    } catch (e) {
-      console.error('Search knowledge error:', e)
-    } finally {
-      if (isCurrentBotRequest(botId, requestEpoch)) setIsSearchingKnowledge(false)
-    }
-  }
-
   // 图片点击大图全屏预览弹窗状态 (Image Lightbox)
   const [previewImage, setPreviewImage] = useState<{ url: string; name?: string } | null>(null)
 
@@ -1404,8 +1041,7 @@ export const AgentPanel: React.FC = () => {
       setInputMessage('')
       setSlashArguments({})
       setIsSlashMenuOpen(false)
-      setAttachedFiles([])
-      setIsUploadingFile(false)
+      resetAttachments()
       setBotFiles([])
       setIsLoadingFiles(false)
       setKnowledgeDocs([])
@@ -1423,8 +1059,6 @@ export const AgentPanel: React.FC = () => {
       setIsEditProfileModalOpen(false)
       setIsModelModalOpen(false)
       setPreviewImage(null)
-      localPreviewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
-      localPreviewUrlsRef.current.clear()
       loadBotDetails(activeBotId, requestEpoch)
       loadBotHistory(activeBotId, requestEpoch)
     }
@@ -1550,6 +1184,51 @@ export const AgentPanel: React.FC = () => {
       console.debug('Bot details loaded:', botId)
     }
   }
+
+  const {
+    botFiles,
+    setBotFiles,
+    isLoadingFiles,
+    setIsLoadingFiles,
+    isCleaningFiles,
+    fetchBotFiles,
+    handleDeleteBotFile,
+    handleCleanupOrphanFiles,
+    handleExportAllFiles,
+  } = useAgentFiles({
+    activeBotId,
+    requestEpochRef: botRequestEpochRef,
+    isCurrentBotRequest,
+    loadBotDetails,
+    showToast,
+  })
+
+  const {
+    knowledgeDocs,
+    setKnowledgeDocs,
+    isLoadingKnowledge,
+    setIsLoadingKnowledge,
+    isUploadingKnowledge,
+    setIsUploadingKnowledge,
+    knowledgeSearchQuery,
+    setKnowledgeSearchQuery,
+    knowledgeSearchResults,
+    setKnowledgeSearchResults,
+    isSearchingKnowledge,
+    setIsSearchingKnowledge,
+    hasSearchedKnowledge,
+    setHasSearchedKnowledge,
+    knowledgeFileInputRef,
+    fetchKnowledgeDocs,
+    handleUploadKnowledge,
+    handleToggleKnowledgeDoc,
+    handleDeleteKnowledgeDoc,
+    handleTestSearchKnowledge,
+  } = useAgentKnowledge({
+    activeBotId,
+    requestEpochRef: botRequestEpochRef,
+    isCurrentBotRequest,
+  })
 
   // 消费 SSE 数据流并实时驱动思维链与界面更新
   const consumeSSEStream = async (

@@ -8,7 +8,7 @@
 | 问题 | 代码及运行证据 | 结论与修复 |
 |---|---|---|
 | 同名文件是否覆盖 | 原生成函数以展示名称构造目标路径，最后 `os.replace`；第一轮 12B PDF 已被第二轮覆盖 | 【确凿证实】旧下载会变成新内容。正式发布改用 `g_<uuid>_<名称>`，不覆盖已有目标，展示名称保持可读 |
-| 文件中心为什么没有产出物 | 本地公共 BOT 有 SQLite 上传记录，但生成函数没有调用 `register_bot_file`；原列表只要存在任意数据库行就不再扫描磁盘。本地 HTTP 文件列表实际返回空数组 | 【确凿证实】是登记链路遗漏，与公共 BOT 无关。新发布同时登记名称、用户范围、大小、哈希和 Blob 地址；兼容登记有效旧文件 |
+| 文件中心为什么没有产出物 | 本地公共 BOT 有 SQLite 上传记录，但生成函数没有调用 `register_bot_file`；文件列表与下载都依赖已登记的 SQLite 元数据 | 【确凿证实】是登记链路遗漏，与公共 BOT 无关。新发布同时登记名称、用户范围、大小、哈希和 Blob 地址；未登记的旧目录文件需要清理后重新发布 |
 | PDF 以外的格式是否可信 | 原保存逻辑会把 dict/list 直接写成 JSON，未区分 `.xlsx`、`.docx`、`.csv`；二进制 RPC 摘要还会影响其他二进制格式 | 【确凿证实】仅看后缀不能证明格式有效。增加真实 CSV/XLSX/DOCX 编码及 Office/ZIP/图片/PDF 校验；JSON 必须可解析 |
 | BIN、TXT 探测文件为什么也有下载 | 原逻辑通过目录变化发现产出物，并把未写在最终答案中的文件链接自动追加 | 【确凿证实】把调试过程当成交付。独立临时工作区与显式发布替代目录扫描；探测文件默认不产生下载卡片 |
 | `open` 是否能在真实沙箱中读写 | 新补充的真实 spawn/RPC 用例确定性复现 `_QuotaFile` 无法通过 IPC 传输，原有仅在进程内调用的文件测试没有覆盖此路径 | 【确凿证实】新增受限文件代理，宿主文件对象留在服务端，通过当前执行器的随机句柄访问；二进制与文本都经同一有界传输协议 |
@@ -46,7 +46,7 @@ final_answer(f"报告已生成：[下载 PDF]({pdf['download_url']})")
 
 必须使用工具返回的 `download_url`，不能用展示名称拼接地址。
 文件名含中文、空格、`#`、`?` 时，发布结果会正确编码 URL。
-精确存储名优先于原始展示名称的兼容匹配，防止后来创建的同名别名改变旧链接。
+下载和删除只接受精确存储名，原始展示名称只用于显示和下载响应头。
 
 | 格式 | 推荐输入 | 生成与校验范围 |
 |---|---|---|
@@ -66,7 +66,7 @@ final_answer(f"报告已生成：[下载 PDF]({pdf['download_url']})")
 
 发布过程先预留 SQLite 文件名额，完整写入临时文件并校验，再原子创建独立目标，登记哈希后返回成功。
 同一主机多个进程使用文件锁与 SQLite 预留记录协调。登记失败会删除新文件并释放预留；
-进程异常中止留下的未登记 `g_*` 文件不会被列表、下载或旧文件兼容扫描自动提升为正式产物。
+进程异常中止留下的未登记 `g_*` 文件不会被列表、下载或元数据查询自动提升为正式产物。
 
 `open` 只在受控工作区写入，读取也只能在当前用户的工作区和上传目录中进行。真实执行器通过
 受限 RPC 文件代理支持上下文管理、文本/二进制读写、逐行读取、seek/tell/flush/close；
@@ -135,10 +135,10 @@ curl http://127.0.0.1:8000/api/auth/me
 | `test_table_limits_fail_without_silent_truncation` | 超长单元格、NaN/Infinity、超列数明确失败 |
 | `test_scratch_probes_are_not_published_downloads_and_are_removed` | BIN/TXT/直接 open 的探测文件不出现在列表和附件，没有直接下载入口，会话关闭后删除 |
 | `test_explicit_publication_uses_stable_links_and_cannot_be_overwritten` | 同名新版本保留旧内容，特殊字符 URL 可下载，正式文件不可通过工作区 open 覆盖 |
-| `test_exact_storage_name_wins_over_newer_original_name_alias` | 后创建的展示名称别名不能劫持旧存储地址，删除一份不会删另一份 |
+| `test_exact_storage_name_controls_download_and_delete` | 下载和删除只使用精确存储名，删除一份不会删另一份 |
 | `test_failed_sql_registration_rolls_back_bytes_and_reservation` | 元数据写入失败清理文件和预留，不返回成功附件 |
 | `test_two_processes_publish_same_name_without_overwriting` | 两个真实 OS 进程发布同名文件，磁盘和 SQLite 保留两份 |
-| `test_legacy_outputs_reconcile_with_existing_uploaded_rows` | 已存在上传记录时仍能兼容登记有效旧产物；探测文件和未提交的新产物不被导入 |
+| `test_unregistered_outputs_are_ignored_by_file_listing` | 未登记目录文件不进入文件列表；探测文件和未提交的新产物不被导入 |
 | `test_authenticated_subject_local_does_not_resolve_development_root` | 带认证 issuer 的 `local` 与本地开发身份分开 |
 | `test_claiming_local_private_bot_retains_existing_sqlite_resources` | 本地认领旧私有 BOT 后历史、记忆、准则仍存在 |
 | `test_public_bot_personal_files_history_memory_and_rag_isolate_full_http_chain` | 同一公共 BOT 下不同用户/issuer/租户的列表、下载、检索、启停、删除和提示词互不串读 |

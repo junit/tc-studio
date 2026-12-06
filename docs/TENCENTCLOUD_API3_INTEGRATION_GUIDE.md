@@ -37,7 +37,7 @@ TC Studio (原 TIM Studio) 早期仅面向腾讯云即时通信 IM（166 项自�
 1. **SSoT (Single Source of Truth, 单点真实源)**：系统提示词、前端计数、下拉菜单均不得硬编码常数，统一由注册中心动态推导。
 2. **零侵入热插拔 (Plug-and-Play)**：新增业务只需置入 Catalog 与文档文件，全站（文档中心、树型导航、接口调试、Python沙箱、智能体调度）自动感知就绪。
 3. **安全门禁拦截 (Consent-Gate First)**：一切高危 Action 必须通过统一安全门禁（审批弹窗），不可在沙箱或代理层出现绕过漏洞。
-4. **统一抽象与特定兼容 (Unified yet Backward-Compatible)**：对外统一暴露 `cloud_call` / `cloud_search_apis`，对内保持特定业务简写（如 `live_call`、`im_call`）的向下兼容。
+4. **统一抽象与服务别名**：对外统一暴露 `cloud_call` / `cloud_search_apis`，沙箱按已注册服务提供 `live_call`、`im_call` 等明确的服务别名。
 
 ---
 
@@ -212,8 +212,9 @@ API 3.0 中大量参数是结构体对象或结构体数组（如 `WatermarkInfo
 
 ### 4.4 详情文档缓存存储：`${TC_STUDIO_STORAGE_DIR}/docs/{doc_id}.json`
 
-在进入 API 文档中心时，程序优先读取运行期 docs 缓存；运行期缓存缺失时只读使用
-发布包中的 `storage/docs/{doc_id}.json`，实现离线渲染。
+在进入 API 文档中心时，程序优先读取运行期 docs 缓存；运行期缓存缺失时，可以只读使用
+发布包按需携带的 `storage/docs/{doc_id}.json`，实现离线渲染。该目录属于可重建的
+文档快照，研发工作区可以保持为空。
 
 ---
 

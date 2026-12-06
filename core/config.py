@@ -159,27 +159,11 @@ def load_raw_config() -> dict:
 
 
 def load_config() -> dict:
-    """读取配置并格式化多环境，向下兼容根层级字段"""
+    """读取当前多环境配置，缺少配置时使用开发默认环境。"""
     raw = load_raw_config()
-    environments = raw.get("environments", [])
-
-    # 如果历史配置文件中没有 environments 列表，则自动迁移升级
-    if not environments or not isinstance(environments, list):
-        initial_env = dict(DEFAULT_ENV)
-        if "sdkappid" in raw and raw["sdkappid"]:
-            initial_env["sdkappid"] = raw["sdkappid"]
-        if "secret_key" in raw and raw["secret_key"]:
-            initial_env["secret_key"] = raw["secret_key"]
-        if "admin_user" in raw and raw["admin_user"]:
-            initial_env["admin_user"] = raw["admin_user"]
-        if "domain" in raw and raw["domain"]:
-            initial_env["domain"] = raw["domain"]
-        if "delay_sec" in raw:
-            initial_env["delay_sec"] = validate_delay_sec(
-                raw["delay_sec"],
-                default=DEFAULT_ENV["delay_sec"],
-            )
-        environments = [initial_env]
+    environments = raw.get("environments")
+    if not isinstance(environments, list) or not environments:
+        environments = [dict(DEFAULT_ENV)]
 
     active_id = raw.get("active_env_id")
     active_env = next((e for e in environments if e.get("id") == active_id), None)
@@ -187,12 +171,12 @@ def load_config() -> dict:
         active_env = environments[0]
         active_id = active_env.get("id", "env_default")
 
-    # 构建并同步根配置 (动态继承当前环境全部专有配置，无损透传新业务属性)
+    # 构建当前活动环境视图，同时保留全部业务字段。
     cfg = dict(active_env)
     cfg["active_env_id"] = active_id
     cfg["environments"] = environments
 
-    # 兜底注入默认基础字段，确保老业务与测试套件完全向后兼容
+    # 新建环境可以只提交部分字段，缺失字段使用当前契约默认值。
     for k, v in DEFAULT_ENV.items():
         if k not in cfg:
             cfg[k] = v
@@ -258,7 +242,7 @@ def get_environments_payload(mask: bool = True) -> dict:
     envs = []
     for e in cfg["environments"]:
         item = dict(e)
-        # 兼容老版固定字段布尔标识
+        # 输出前端需要的固定字段布尔标识
         item["has_secret"] = bool(item.get("secret_key"))
         item["has_tc_secret"] = bool(item.get("tc_secret_key"))
         item["has_live_push_key"] = bool(item.get("live_push_key"))

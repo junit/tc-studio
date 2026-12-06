@@ -166,14 +166,13 @@ def test_authenticated_subject_local_creates_private_bot_owned_by_local(resource
     assert client.get(f'/api/agent/bots/{bot_id}').status_code == 200
 
 
-def test_tenant_admin_cannot_edit_global_public_definitions_or_claim_legacy_state(resources):
+def test_tenant_admin_cannot_edit_global_public_definitions(resources):
     manager, _, _, client, state = resources
     state.user = identity('tenant-admin', admin=True)
     for method, url, body in (
         ('put', '/api/agent/bots/css_live_operator', {'base_prompt': 'tenant A controls all tenants'}),
         ('post', '/api/agent/bots/default_assistant/guidelines', {'instruction': 'global injection', 'reason': 'test'}),
         ('post', '/api/agent/bots/default_assistant/suggested-prompts', {}),
-        ('post', '/api/agent/bots/default_assistant/legacy-state/migrate', {'target_user_id': 'tenant-admin'}),
     ):
         assert getattr(client, method)(url, json=body).status_code == 403, url
     assert client.delete('/api/agent/bots/css_live_operator').status_code == 403
@@ -409,7 +408,7 @@ def test_public_prompt_roster_and_delegation_cannot_reach_another_users_private_
 
 
 def test_preference_and_skill_tools_keep_identity_through_real_worker_rpc(resources):
-    from core.agent.engine import KillablePythonExecutor
+    from core.agent.executor_runtime import KillablePythonExecutor
 
     manager, engine, _, _, state = resources
     with acting_as(state.user):

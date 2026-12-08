@@ -348,8 +348,17 @@ class McpRuntime:
                             http = await stack.enter_async_context(factory())
                             transport = streamable_http_client(config.url, http_client=http, max_sse_event_size=256 * 1024)
                             await freeze_oauth()
+                    # Some stdio MCP servers close the pipe when they receive
+                    # the SDK's auto-discovery probe. Keep HTTP auto-negotiation,
+                    # while using the stable initialize flow for an unspecified
+                    # stdio mode. An explicit 2026 mode remains authoritative.
+                    client_mode = (
+                        "legacy"
+                        if config.transport == "stdio" and config.mode == "auto"
+                        else config.mode
+                    )
                     client = await stack.enter_async_context(Client(
-                        transport, mode=config.mode, cache=None, read_timeout_seconds=config.call_timeout,
+                        transport, mode=client_mode, cache=None, read_timeout_seconds=config.call_timeout,
                         elicitation_callback=interaction.elicit if interaction else None,
                         list_roots_callback=interaction.roots if interaction and config.roots_enabled else None,
                         sampling_callback=interaction.sample if interaction and config.sampling_enabled and interaction.sampler_factory else None,

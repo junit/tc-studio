@@ -15,14 +15,14 @@ from core.network_settings import ENV_FIELDS, deployment_view
 
 @pytest.fixture
 def core_review_api(tmp_path, monkeypatch):
-    import apis.agent as routes
+    from apis import agent_dependencies
     import app as app_module
     from core import auth
 
     for name in (*ENV_FIELDS.values(), "TC_STUDIO_NETWORK_CONFIG"):
         monkeypatch.delenv(name, raising=False)
     manager = BotManager(data_dir=str(tmp_path / "data"))
-    monkeypatch.setattr(routes, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     actor = SimpleNamespace(user=CurrentUser(
         "alice", frozenset({"admin", "network_admin"}),
         {"iss": "https://review.example", "tenant_id": "tenant-a"},

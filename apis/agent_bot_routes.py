@@ -1,0 +1,370 @@
+"""智能体定义与生命周期 REST 路由。"""
+
+from __future__ import annotations
+
+import re
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from core.agent.bot_manager import BotIdConflict, ResourceQuotaExceeded
+from core.auth import CurrentUser, current_user
+
+from . import agent_dependencies
+from .agent_dependencies import (
+    require_bot_access,
+    require_bot_definition_editor,
+    require_scoped_admin,
+)
+from .agent_runtime_routes import _validate_model_override_for_persistence
+from .agent_schemas import (
+    CreateBotPayload,
+    GeneratePreviewPayload,
+    TransferBotOwnershipPayload,
+    UpdateBotPayload,
+)
+
+
+router = APIRouter()
+
+
+@router.get("/bots")
+def list_bots(user: CurrentUser = Depends(current_user)):
+    """获取当前用户可见的智能体实例列表"""
+    bots = agent_dependencies.bot_manager.list_bots(user_id=user.subject)
+    if not user.is_admin:
+        bots = [
+            bot
+            for bot in bots
+            if bot.get("visibility") == "public" or bot.get("owner_id") == user.subject
+        ]
+    return {"bots": bots}
+
+
+@router.post("/bots/generate-preview")
+def generate_bot_preview(payload: GeneratePreviewPayload):
+    """根据智能体名称与目标，智能预生成人设、图标与 ID"""
+    profile = agent_dependencies.bot_manager.generate_bot_profile(payload.name, payload.goal or "")
+    return {"success": True, "profile": profile}
+
+
+@router.post("/bots")
+def create_bot(
+    payload: CreateBotPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """新建智能体（支持仅填名称与目标，AI 自动生成人设、ID 与个性化推荐指令）"""
+    target_id = payload.id
+    target_avatar = payload.avatar
+    target_desc = payload.description
+    target_prompt = payload.base_prompt
+    target_suggested_prompts = payload.suggested_prompts
+
+    if not target_id or not target_prompt or not target_avatar or not target_suggested_prompts:
+        profile = agent_dependencies.bot_manager.generate_bot_profile(payload.name, payload.goal or "")
+        if not target_id:
+            target_id = profile["id"]
+        if not target_avatar:
+            target_avatar = profile["avatar"]
+        if not target_desc:
+            target_desc = profile["description"]
+        if not target_prompt:
+            target_prompt = profile["base_prompt"]
+        if not target_suggested_prompts:
+            target_suggested_prompts = profile.get("suggested_prompts", [])
+
+    if not target_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(target_id)):
+        raise HTTPException(
+            status_code=422,
+            detail="智能体 ID 只能包含字母、数字、下划线和连字符，长度为 1-64",
+        )
+
+    _validate_model_override_for_persistence(payload.model_override, user)
+    requested_id = str(target_id)
+    bot = None
+    for attempt in range(8):
+        if attempt == 0:
+            candidate_id = requested_id
+        else:
+            suffix = uuid.uuid4().hex[:8]
+            candidate_id = f"{requested_id[:64 - len(suffix) - 1]}_{suffix}"
+        if agent_dependencies.bot_manager.get_bot(candidate_id):
+            continue
+        try:
+            bot = agent_dependencies.bot_manager.create_bot(
+                bot_id=candidate_id,
+                name=payload.name,
+                avatar=target_avatar or "🤖",
+                description=target_desc or "",
+                base_prompt=target_prompt,
+                suggested_prompts=target_suggested_prompts,
+                model_override=payload.model_override,
+                owner_id=None if user.claims.get("mode") == "disabled" else user.subject,
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+            )
+            break
+        except BotIdConflict:
+            continue
+        except ResourceQuotaExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+    if bot is None:
+        raise HTTPException(status_code=409, detail="智能体 ID 创建冲突，请稍后重试")
+    return {"success": True, "bot": _format_bot_response(bot)}
+
+
+def _format_bot_response(bot):
+    """格式化智能体返回体，包含资产与运行期上下文透视。"""
+    data = bot.model_dump()
+    data["permissions"] = {
+        "can_edit_definition": agent_dependencies.bot_manager.can_edit_bot_definition(bot),
+    }
+    data["script_skills"] = [
+        skill.model_dump()
+        for skill in agent_dependencies.bot_manager.list_script_skills(bot.id)
+    ]
+    data["memories"] = [
+        memory.model_dump()
+        for memory in agent_dependencies.bot_manager.list_memories(bot.id)
+    ]
+    data["history_count"] = len(agent_dependencies.bot_manager.get_history(bot.id))
+    data["assembled_prompt"] = agent_dependencies.agent_engine.assemble_system_prompt(bot)
+    if not data.get("suggested_prompts"):
+        data["suggested_prompts"] = agent_dependencies.bot_manager.infer_suggested_prompts(
+            bot.name,
+            bot.description,
+            bot.base_prompt,
+        )
+
+    try:
+        from core.agent.memory import memory_manager
+
+        llm_config = agent_dependencies.bot_manager.get_llm_config()
+        effective_budget = (
+            getattr(bot, "context_budget", None)
+            or getattr(llm_config, "context_budget", None)
+            or 32000
+        )
+        effective_turns = (
+            getattr(bot, "max_context_turns", None)
+            or getattr(llm_config, "max_context_turns", None)
+            or 25
+        )
+        history = agent_dependencies.bot_manager.get_history(bot.id, limit=500)
+        saved_state = agent_dependencies.agent_engine._get_sandbox(
+            agent_dependencies.agent_engine._sandbox_key(bot.id)
+        )
+        uploads_dir = agent_dependencies.bot_manager._uploads_dir(bot.id)
+
+        context = memory_manager.build_hierarchical_context(
+            bot_id=bot.id,
+            bot=bot,
+            user_message="[实时全量透视示例：当前会话状态探查]",
+            all_history=history,
+            saved_state=saved_state,
+            attachments=[],
+            system_prompt=data["assembled_prompt"],
+            manager=agent_dependencies.bot_manager,
+            uploads_dir=uploads_dir,
+            context_budget=effective_budget,
+            max_context_turns=effective_turns,
+            exclude_current_user=False,
+        )
+
+        recent_history = (
+            history[-effective_turns:] if len(history) > effective_turns else history
+        )
+        working_turns = memory_manager.build_working_memory(
+            recent_history,
+            char_budget=effective_budget,
+        )
+        working_chars = sum(len(turn) for turn in working_turns)
+
+        data["hierarchical_memory"] = {
+            "working_memory_turns": context.working_memory_turns,
+            "working_memory_chars": working_chars,
+            "context_budget": effective_budget,
+            "max_context_turns": effective_turns,
+            "compacted_history_count": context.compacted_history_count,
+            "running_summary": context.running_summary,
+            "entities_catalog": context.entities_catalog,
+            "runtime_variables": context.runtime_variables,
+            "total_history_count": len(history),
+            "assembled_task_prompt": context.task_prompt,
+        }
+    except Exception as exc:
+        agent_dependencies.logger.warning(
+            "Failed to build hierarchical memory preview for bot %s: %s",
+            bot.id,
+            exc,
+        )
+        data["hierarchical_memory"] = None
+
+    return data
+
+
+@router.get(
+    "/bots/{bot_id}",
+    dependencies=[Depends(require_bot_access)],
+)
+def get_bot(bot_id: str):
+    """获取智能体详情与全量资产统计"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    return {"bot": _format_bot_response(bot)}
+
+
+@router.post(
+    "/bots/{bot_id}/suggested-prompts",
+    dependencies=[Depends(require_bot_definition_editor)],
+)
+def refresh_bot_suggested_prompts(bot_id: str):
+    """根据智能体人设，通过大模型动态重新生成推荐指令（换一换）"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    prompts = agent_dependencies.bot_manager.generate_bot_suggested_prompts(
+        bot_id,
+        force_refresh=True,
+    )
+    return {"success": True, "suggested_prompts": prompts}
+
+
+@router.post(
+    "/bots/{bot_id}/ownership",
+    dependencies=[Depends(require_scoped_admin)],
+)
+def transfer_bot_ownership(
+    bot_id: str,
+    payload: TransferBotOwnershipPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """管理员显式认领或转移历史 ownerless 私有智能体。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    if bot.visibility == "public":
+        raise HTTPException(status_code=400, detail="公共智能体无需设置 owner")
+    bot.owner_id = payload.owner_id.strip()
+    agent_dependencies.bot_manager.save_bot(bot)
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.bot.ownership_transfer",
+        bot_id=bot_id,
+        metadata={"owner_subject": bot.owner_id},
+    )
+    return {"success": True, "bot": _format_bot_response(bot)}
+
+
+@router.put(
+    "/bots/{bot_id}",
+    dependencies=[Depends(require_bot_definition_editor)],
+)
+def update_bot(
+    bot_id: str,
+    payload: UpdateBotPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """更新智能体设定"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+
+    if bot_id == "default_assistant":
+        if payload.base_prompt is not None and payload.base_prompt != bot.base_prompt:
+            raise HTTPException(status_code=400, detail="内置智能体基础设定受系统保护，不可修改")
+        if payload.name is not None and payload.name != bot.name:
+            raise HTTPException(status_code=400, detail="内置智能体名称受系统保护，不可修改")
+        if payload.avatar is not None and payload.avatar != bot.avatar:
+            raise HTTPException(status_code=400, detail="内置智能体头像受系统保护，不可修改")
+        if payload.description is not None and payload.description != bot.description:
+            raise HTTPException(status_code=400, detail="内置智能体描述受系统保护，不可修改")
+
+    if payload.name is not None:
+        bot.name = payload.name
+    if payload.avatar is not None:
+        bot.avatar = payload.avatar
+    if payload.description is not None:
+        bot.description = payload.description
+    if payload.base_prompt is not None:
+        bot.base_prompt = payload.base_prompt
+    if payload.model_override is not None:
+        _validate_model_override_for_persistence(payload.model_override, user)
+        bot.model_override = payload.model_override
+    agent_dependencies.bot_manager.save_bot(bot)
+    return {"success": True, "bot": _format_bot_response(bot)}
+
+
+@router.delete(
+    "/bots/{bot_id}",
+    dependencies=[Depends(require_bot_definition_editor)],
+)
+def delete_bot(bot_id: str):
+    """删除智能体并彻底清理相关数据与运行任务"""
+    if bot_id == "default_assistant":
+        raise HTTPException(status_code=400, detail="默认智能体受系统内置保护，无法删除")
+    agent_dependencies.agent_run_manager.stop_all_runs(bot_id)
+    deleted = agent_dependencies.bot_manager.delete_bot(bot_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    return {"success": True}
+
+
+@router.get(
+    "/bots/{bot_id}/history",
+    dependencies=[Depends(require_bot_access)],
+)
+def get_bot_history(
+    bot_id: str,
+    limit: int = Query(default=50, ge=1, le=500),
+    before_id: str | None = Query(default=None),
+    user: CurrentUser = Depends(current_user),
+):
+    """获取会话历史，支持按 before_id 向上分页。"""
+    return agent_dependencies.bot_manager.get_history_paged(
+        bot_id,
+        limit=limit,
+        before_id=before_id,
+        user_id=user.subject,
+    )
+
+
+@router.delete(
+    "/bots/{bot_id}/history",
+    dependencies=[Depends(require_bot_access)],
+)
+def clear_bot_history(
+    bot_id: str,
+    delete_files: bool = Query(default=True),
+    user: CurrentUser = Depends(current_user),
+):
+    """清空会话历史并同步清理物理磁盘上的上传附件。"""
+    with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+        agent_dependencies.agent_run_manager.stop_run(
+            bot_id,
+            user.subject,
+            user.issuer,
+            user.tenant_id,
+        )
+        agent_dependencies.bot_manager.clear_history(
+            bot_id,
+            delete_files=delete_files,
+            user_id=user.subject,
+        )
+    return {"success": True}
+
+
+__all__ = [
+    "_format_bot_response",
+    "clear_bot_history",
+    "create_bot",
+    "delete_bot",
+    "generate_bot_preview",
+    "get_bot",
+    "get_bot_history",
+    "list_bots",
+    "refresh_bot_suggested_prompts",
+    "transfer_bot_ownership",
+    "update_bot",
+]

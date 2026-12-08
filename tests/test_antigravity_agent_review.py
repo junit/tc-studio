@@ -144,7 +144,7 @@ def test_failed_action_is_not_persisted_as_success(agent_harness):
 
 
 def test_clear_history_cannot_be_undone_by_inflight_finalization(agent_harness, monkeypatch):
-    import apis.agent as api
+    from apis import agent_bot_routes, agent_dependencies
     from smolagents.memory import FinalAnswerStep
 
     engine, agent, _ = agent_harness
@@ -164,8 +164,8 @@ def test_clear_history_cannot_be_undone_by_inflight_finalization(agent_harness, 
             errors.append(exc)
 
     monkeypatch.setattr(manager, "record_run_stats", record_stats)
-    monkeypatch.setattr(api, "bot_manager", manager)
-    monkeypatch.setattr(api, "agent_run_manager", SimpleNamespace(stop_run=lambda *args: stopped.set()))
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "agent_run_manager", SimpleNamespace(stop_run=lambda *args: stopped.set()))
     user = SimpleNamespace(subject="local", issuer="", tenant_id="")
     worker = threading.Thread(target=run)
     worker.start()
@@ -174,7 +174,7 @@ def test_clear_history_cannot_be_undone_by_inflight_finalization(agent_harness, 
 
     def clear():
         try:
-            api.clear_bot_history("default_assistant", delete_files=False, user=user)
+            agent_bot_routes.clear_bot_history("default_assistant", delete_files=False, user=user)
         except BaseException as exc:
             errors.append(exc)
         finally:
@@ -277,7 +277,7 @@ def test_suffix_upload_deletion_cleans_metadata(manager):
 
 
 def test_zip_export_uses_published_files_and_original_names(manager, monkeypatch):
-    import apis.agent as api
+    from apis import agent_dependencies, agent_files
 
     bot_id = "default_assistant"
     uploads = Path(manager._uploads_dir(bot_id))
@@ -295,9 +295,9 @@ def test_zip_export_uses_published_files_and_original_names(manager, monkeypatch
         "scratch.bin",
     ]:
         (uploads / name).write_text("unpublished working data")
-    monkeypatch.setattr(api, "bot_manager", manager)
-    monkeypatch.setattr(api, "_write_agent_audit", lambda *args, **kwargs: None)
-    response = api.export_all_bot_files(bot_id, user=SimpleNamespace(subject="local", issuer="", tenant_id=""))
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "_write_agent_audit", lambda *args, **kwargs: None)
+    response = agent_files.export_all_bot_files(bot_id, user=SimpleNamespace(subject="local", issuer="", tenant_id=""))
 
     async def body():
         return b"".join([chunk async for chunk in response.body_iterator])
@@ -396,16 +396,16 @@ def test_disabled_knowledge_does_not_run_background_recall(manager, monkeypatch)
 
 
 def test_memory_preview_keeps_latest_assistant_and_consistent_counts(manager, monkeypatch):
-    import apis.agent as api
+    from apis import agent_bot_routes, agent_dependencies
     import core.agent.engine as module
 
     monkeypatch.setattr(module, "UniversalCloudClient", MagicMock())
     engine = module.AgentEngine(manager)
     bot = manager.get_bot("default_assistant")
     manager.append_history(bot.id, "assistant", "latest reply must remain visible")
-    monkeypatch.setattr(api, "bot_manager", manager)
-    monkeypatch.setattr(api, "agent_engine", engine)
-    preview = api._format_bot_response(bot)["hierarchical_memory"]
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "agent_engine", engine)
+    preview = agent_bot_routes._format_bot_response(bot)["hierarchical_memory"]
     assert preview is not None
     assert preview["working_memory_turns"] == 1
     assert preview["working_memory_chars"] > 0
@@ -414,10 +414,10 @@ def test_memory_preview_keeps_latest_assistant_and_consistent_counts(manager, mo
 
 @pytest.mark.parametrize("limits", [(1, 1024, 1), (4, 2048, 4), (None, None, None)])
 def test_llm_config_preserves_valid_small_limits(manager, monkeypatch, limits):
-    import apis.agent as api
-    monkeypatch.setattr(api, "bot_manager", manager)
+    from apis import agent_dependencies, agent_runtime_routes, agent_schemas
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     steps, budget, turns = limits
-    api.save_llm_config(api.LLMConfigPayload(provider="custom", model_name="test", max_steps=steps,
+    agent_runtime_routes.save_llm_config(agent_schemas.LLMConfigPayload(provider="custom", model_name="test", max_steps=steps,
                                             context_budget=budget, max_context_turns=turns))
     config = manager.get_llm_config()
     assert (config.max_steps, config.context_budget, config.max_context_turns) == (

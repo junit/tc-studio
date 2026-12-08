@@ -41,7 +41,7 @@ def acting_as(user):
 @pytest.fixture
 def resources(tmp_path, monkeypatch):
     import app as app_module
-    import apis.agent as routes
+    from apis import agent_dependencies
     import core.auth as auth
     import core.agent.bot_manager as bot_module
     import core.agent.rag_manager as rag_module
@@ -51,9 +51,9 @@ def resources(tmp_path, monkeypatch):
     rag = RagManager(data_root=manager.bots_dir)
     monkeypatch.setattr(bot_module, 'bot_manager', manager)
     monkeypatch.setattr(rag_module, 'rag_manager', rag)
-    monkeypatch.setattr(routes, 'bot_manager', manager)
-    monkeypatch.setattr(routes, 'agent_engine', engine)
-    monkeypatch.setattr(routes, 'rag_manager', rag)
+    monkeypatch.setattr(agent_dependencies, 'bot_manager', manager)
+    monkeypatch.setattr(agent_dependencies, 'agent_engine', engine)
+    monkeypatch.setattr(agent_dependencies, 'rag_manager', rag)
     state = SimpleNamespace(user=identity('alice'))
     monkeypatch.setattr(auth, 'authenticate_request', lambda _request: state.user)
     return manager, engine, rag, TestClient(app_module.app), state

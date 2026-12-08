@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from contextlib import ExitStack, nullcontext, suppress
 from typing import Any, cast
 
-import httpx
+import httpx2
 from smolagents import AgentMaxStepsError, CodeAgent, OpenAIServerModel
 from smolagents.agents import ActionOutput
 from smolagents.memory import ActionStep, FinalAnswerStep, PlanningStep, ToolCall
@@ -221,7 +221,7 @@ class AgentEngine:
             # Bound transport inactivity and leave retries to the cancellable
             # model wrapper instead of hidden SDK retries.
             client_kwargs={
-                "timeout": httpx.Timeout(DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS, connect=5.0),
+                "timeout": httpx2.Timeout(DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS, connect=5.0),
                 "max_retries": 0,
             },
         )

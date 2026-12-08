@@ -279,10 +279,10 @@ def test_stream_and_delegate_cleanup_when_agent_constructor_fails(manager, monke
 
 def test_policy_http_admin_only_strict_validation_conflict_and_tenant_isolation(manager, monkeypatch):
     import app as app_module
-    import apis.agent as routes
+    from apis import agent_dependencies
     import core.auth as auth
     user = CurrentUser("reader", frozenset({"operator"}), claims={"iss": "issuer-a", "tenant_id": "tenant-a"})
-    monkeypatch.setattr(routes, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     monkeypatch.setattr(auth, "authenticate_request", lambda _request: user)
     client = TestClient(app_module.app)
     assert client.get("/api/agent/capabilities").status_code == 403

@@ -81,7 +81,7 @@ def test_common_formats_are_real_readable_and_indexed(file_session, name, data):
 
 def test_scratch_probes_are_not_published_downloads_and_are_removed(file_session, monkeypatch):
     from app import app
-    from apis import agent as routes
+    from apis import agent_dependencies
 
     session, manager = file_session
     scratch = session.save_file("probe.bin", b"\x00\xff")
@@ -91,7 +91,7 @@ def test_scratch_probes_are_not_published_downloads_and_are_removed(file_session
     assert "url" not in scratch
     assert session.files == []
     assert manager.list_bot_files("default_assistant") == []
-    monkeypatch.setattr(routes, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     client = TestClient(app)
     assert client.get("/api/agent/bots/default_assistant/files/probe.txt").status_code == 404
     with pytest.raises(ValueError, match="BIN"):
@@ -102,7 +102,7 @@ def test_scratch_probes_are_not_published_downloads_and_are_removed(file_session
 
 def test_explicit_publication_uses_stable_links_and_cannot_be_overwritten(file_session, monkeypatch):
     from app import app
-    from apis import agent as routes
+    from apis import agent_dependencies
 
     session, manager = file_session
     session.save_file("report #1?.txt", "first")
@@ -111,7 +111,7 @@ def test_explicit_publication_uses_stable_links_and_cannot_be_overwritten(file_s
     assert first["saved_name"] != second["saved_name"]
     with pytest.raises(PermissionError):
         session.open(first["path"], "w")
-    monkeypatch.setattr(routes, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     client = TestClient(app)
     assert client.get(first["download_url"]).content == b"first"
     assert client.get(second["download_url"]).content == b"second"
@@ -122,12 +122,12 @@ def test_explicit_publication_uses_stable_links_and_cannot_be_overwritten(file_s
 
 def test_exact_storage_name_controls_download_and_delete(file_session, monkeypatch):
     from app import app
-    from apis import agent as routes
+    from apis import agent_dependencies
 
     session, manager = file_session
     first = session.save_file("report.txt", "old immutable content", publish=True)
     second = session.save_file(first["saved_name"], "different content", publish=True)
-    monkeypatch.setattr(routes, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     client = TestClient(app)
     assert client.get(first["download_url"]).content == b"old immutable content"
     assert client.delete(first["url"]).status_code == 200

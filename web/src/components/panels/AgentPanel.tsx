@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react'
-import { motion, AnimatePresence } from 'framer-motion'
 import {
   Bot,
   Sparkles,
@@ -31,12 +30,7 @@ import {
   FileSpreadsheet,
   Image as ImageIcon,
   X,
-  Eye,
   Download,
-  FolderArchive,
-  Archive,
-  RotateCcw,
-  BookOpen,
   Share2,
   Globe,
   Menu,
@@ -49,42 +43,17 @@ import { useApiStore } from '@/stores/apiStore'
 import { MarkdownView } from '@/components/common/MarkdownView'
 import { AuthenticatedImage } from '@/components/common/AuthenticatedImage'
 import { downloadWithAuth, getAccessToken, openWithAuth } from '@/lib/auth'
-import { commandInvocation, commandQuery, filterCommands, insertCommand, selectedCommand } from '@/lib/slash-commands'
-import type { SlashCommand } from '@/lib/slash-commands'
 import { SlashCommandMenu, SlashCommandSelection } from './agent/SlashCommandMenu'
-import { readSSEEvents } from '@/lib/sse'
-import {
-  AgentExecutionRun,
-  buildAgentRunFromMessage,
-} from './agent/AgentMessageCards'
+import { AgentChatMessages } from './agent/AgentChatMessages'
+import { AgentAssetDrawer, type AgentAssetTab } from './agent/AgentAssetDrawer'
 import { AgentTopologyViewer } from '@/components/agent/AgentTopologyViewer'
-import { ConsentGateCard } from './agent/ConsentGateCard'
-import { AgentQuestionCard } from './agent/AgentQuestionCard'
-import {
-  applyQuestionResolution,
-  applyQuestionFollowups,
-  closePendingQuestions,
-  findPendingQuestion,
-  interactionsFromMetadata,
-  lateAnswerMessage,
-  receiveQuestion,
-  resolveQuestionInList,
-  upsertQuestion,
-} from '@/lib/agent-questions'
-import type { AgentQuestionAnswer, AgentQuestionData, AgentQuestionFollowup } from '@/lib/agent-questions'
-import { AgentPromptTab } from './agent/drawer/AgentPromptTab'
+import { findPendingQuestion } from '@/lib/agent-questions'
 import { AgentSettingsDialog } from './agent/AgentSettingsDialog'
 import { ExtensionManagerDialog } from './agent/ExtensionManagerDialog'
 import { ScriptSkillEditor } from './agent/ScriptSkillEditor'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { ScriptSkillReview } from './agent/SkillReviewPanel'
 import { McpInputInbox } from './agent/McpInputInbox'
-import { McpActivityInbox } from './agent/McpActivityInbox'
-import { AgentGuidelinesTab } from './agent/drawer/AgentGuidelinesTab'
-import { AgentSkillsTab } from './agent/drawer/AgentSkillsTab'
-import { AgentMemoryTab } from './agent/drawer/AgentMemoryTab'
-import { AgentFilesTab as FilesTab } from './agent/drawer/AgentFilesTab'
-import { AgentKnowledgeTab } from './agent/drawer/AgentKnowledgeTab'
 import type { ScriptSkillItem } from './agent/drawer/types'
 import type {
   ActiveRunSummary,
@@ -94,15 +63,16 @@ import type {
 import { useAgentAttachments } from './agent/useAgentAttachments'
 import { useAgentFiles } from './agent/useAgentFiles'
 import { useAgentKnowledge } from './agent/useAgentKnowledge'
+import { useAgentRun } from './agent/useAgentRun'
+import { useAgentInteractions } from './agent/useAgentInteractions'
+import { useAgentChat } from './agent/useAgentChat'
+import { useAgentHistoryScroll } from './agent/useAgentHistoryScroll'
+import { useAgentCommandCatalog } from './agent/useAgentCommandCatalog'
+import { useAgentComposer } from './agent/useAgentComposer'
 import {
   BotSummary,
   LLMConfigData,
 } from './agent/drawer/types'
-
-function executionStatus(status: unknown, allowRunning = false): 'running' | 'success' | 'error' {
-  if (status === 'error' || status === 'failed') return 'error'
-  return allowRunning && status === 'running' ? 'running' : 'success'
-}
 
 
 const AVATAR_PRESETS = ['🤖', '⚡', '🛡️', '🔍', '📊', '🚀', '💬', '👑', '🛠️', '🎯', '💡', '🐧', '🐱', '🦊', '🌐']
@@ -217,7 +187,6 @@ export const AgentPanel: React.FC = () => {
   // 会话状态
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [hasMoreHistory, setHasMoreHistory] = useState<boolean>(false)
-  const [isLoadingMoreHistory, setIsLoadingMoreHistory] = useState<boolean>(false)
   const [totalHistoryCount, setTotalHistoryCount] = useState<number>(0)
   const [inputMessage, setInputMessage] = useState<string>('')
   const [isGenerating, setIsGenerating] = useState<boolean>(false)
@@ -241,7 +210,6 @@ export const AgentPanel: React.FC = () => {
   const panelLifetimeRef = useRef({ mounted: true, token: getAccessToken() })
   const questionSubmissionRef = useRef<AbortController | null>(null)
   const approvalSubmissionRef = useRef<AbortController | null>(null)
-  const earlierHistoryRequestRef = useRef<AbortController | null>(null)
   const historyRequestSequenceRef = useRef(0)
   const historyRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const streamRecoveryRef = useRef({ timer: null as ReturnType<typeof setTimeout> | null, attempts: 0, inFlight: false, retryRequested: false })
@@ -257,9 +225,7 @@ export const AgentPanel: React.FC = () => {
     historyRequestSequenceRef.current++
     if (historyRetryTimerRef.current !== null) clearTimeout(historyRetryTimerRef.current)
     historyRetryTimerRef.current = null
-    earlierHistoryRequestRef.current?.abort()
-    earlierHistoryRequestRef.current = null
-    if (isCurrentPanel()) setIsLoadingMoreHistory(false)
+    cancelEarlierHistory()
   }
   const scheduleStreamRecovery = (botId: string, epoch: number) => {
     if (!isCurrentBotRequest(botId, epoch) || historyDeleteControllerRef.current) return
@@ -280,19 +246,7 @@ export const AgentPanel: React.FC = () => {
       }
     }, delay)
   }
-  const invalidateInteractionRequests = () => {
-    questionSubmissionRef.current?.abort()
-    questionSubmissionRef.current = null
-    approvalSubmissionRef.current?.abort()
-    approvalSubmissionRef.current = null
-    if (isCurrentPanel()) {
-      setSubmittingQuestionId(null)
-      setIsResolvingApproval(null)
-    }
-  }
   const messagesEndRef = useRef<HTMLDivElement>(null)
-  const messagesContainerRef = useRef<HTMLDivElement>(null)
-  const [showScrollBottom, setShowScrollBottom] = useState<boolean>(false)
 
   const {
     attachedFiles,
@@ -393,234 +347,31 @@ export const AgentPanel: React.FC = () => {
     }
   }, [activeBotId, activeRunsMap, isGenerating, isStopping])
 
-  // 滚动位置管理：流式吸底与用户自由翻阅保护
-  const userScrolledUpRef = useRef<boolean>(false)
-  const isProgrammaticScrollRef = useRef<boolean>(false)
-  const lastScrollTopRef = useRef<number>(0)
-
-  // 监听鼠标滚轮/触控板意图：感知向上滑动
-  const handleWheel = (e: React.WheelEvent) => {
-    if (e.deltaY < 0) {
-      // 只要用户向上滚轮，立即解除吸底跟随，允许向上查阅历史
-      userScrolledUpRef.current = true
-    } else if (e.deltaY > 0) {
-      // 用户向下滚轮：检查是否已接近底部 (<= 40px)
-      const el = messagesContainerRef.current
-      if (el) {
-        const dist = el.scrollHeight - el.scrollTop - el.clientHeight
-        if (dist <= 40) {
-          userScrolledUpRef.current = false
-          setShowScrollBottom(false)
-        }
-      }
-    }
-  }
-
-  // 监听容器滚动事件：精准感知拖动滚动条、滑轮翻阅或触控板滑动
-  const handleScroll = () => {
-    const el = messagesContainerRef.current
-    if (!el) return
-
-    // 如果是程序内部主动置底触发的滚动，更新 lastScrollTop 后直接返回
-    if (isProgrammaticScrollRef.current) {
-      lastScrollTopRef.current = el.scrollTop
-      return
-    }
-
-    const currentScrollTop = el.scrollTop
-    const isScrollingUp = currentScrollTop < lastScrollTopRef.current
-    lastScrollTopRef.current = currentScrollTop
-
-    const distanceFromBottom = el.scrollHeight - currentScrollTop - el.clientHeight
-
-    // 1. 焦点跟随控制：向上滑动暂停跟随；滑至底部 (<= 40px) 恢复跟随
-    if (isScrollingUp) {
-      userScrolledUpRef.current = true
-    } else if (distanceFromBottom <= 40) {
-      userScrolledUpRef.current = false
-    }
-
-    // 2. 浮动“直达最新”按钮防抖迟滞区间 (Hysteresis):
-    // 只有偏离底部超过 160px 时才展示浮动按钮（彻底根绝轻微滚轮晃动时按钮不停上弹下沉的抖动）；滑回 50px 以内才隐藏
-    if (distanceFromBottom > 160) {
-      setShowScrollBottom(true)
-    } else if (distanceFromBottom <= 50) {
-      setShowScrollBottom(false)
-    }
-
-    // 3. 向上滑动到顶部附近自动触发拉取更早历史会话
-    if (currentScrollTop <= 60 && hasMoreHistory && !isLoadingMoreHistory) {
-      loadEarlierHistory()
-    }
-  }
-
-  // 向上滚动无感拉取更早历史会话并平滑校准视口高度
-  const loadEarlierHistory = async () => {
-    if (!isCurrentPanel() || isLoadingMoreHistory || earlierHistoryRequestRef.current || historyDeleteControllerRef.current
-      || !hasMoreHistory || messages.length === 0 || !activeBotId) return
-    const firstMsg = messages[0]
-    if (!firstMsg || !firstMsg.id) return
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    const historySequence = historyRequestSequenceRef.current
-    const controller = new AbortController()
-    earlierHistoryRequestRef.current = controller
-    const isCurrentPage = () => isCurrentBotRequest(botId, requestEpoch)
-      && historySequence === historyRequestSequenceRef.current && earlierHistoryRequestRef.current === controller
-
-    setIsLoadingMoreHistory(true)
-    const el = messagesContainerRef.current
-    const prevScrollHeight = el ? el.scrollHeight : 0
-    const prevScrollTop = el ? el.scrollTop : 0
-
-    try {
-      const res = await fetch(`/api/agent/bots/${botId}/history?limit=20&before_id=${encodeURIComponent(firstMsg.id)}`, {
-        signal: controller.signal,
-      })
-      if (!res.ok) throw new Error('拉取更早历史失败')
-      const data = await res.json()
-      if (!isCurrentPage()) return
-      if (data.history && data.history.length > 0) {
-        const olderMessages: ChatMessage[] = data.history.map((h: any) => ({
-          id: h.id || `msg-${Math.random()}`,
-          role: h.role,
-          content: h.content,
-          attachments: h.metadata?.attachments || [],
-          thought: h.metadata?.thought || '',
-          codeBlocks: (h.metadata?.code_blocks || []).map((c: any) => ({
-            ...c,
-            status: executionStatus(c.status),
-          })),
-          executionLogs: (h.metadata?.execution_logs || []).map((l: any) => ({
-            ...l,
-            status: executionStatus(l.status),
-          })),
-          toolCalls: h.metadata?.tool_calls || [],
-          orchestrations: h.metadata?.orchestrations || [],
-          metadata: h.metadata || {},
-          timestamp: h.timestamp,
-          isStreaming: false,
-          streamStatus: 'done',
-        }))
-
-        setMessages((prev) => [...olderMessages, ...prev])
-        setHasMoreHistory(Boolean(data.has_more))
-        setTotalHistoryCount(data.total || 0)
-
-        // 保持视口当前位置无感知跳动 (Scroll Anchor Correction)
-        requestAnimationFrame(() => {
-          if (!isCurrentBotRequest(botId, requestEpoch) || historySequence !== historyRequestSequenceRef.current) return
-          if (messagesContainerRef.current) {
-            const newScrollHeight = messagesContainerRef.current.scrollHeight
-            const diff = newScrollHeight - prevScrollHeight
-            isProgrammaticScrollRef.current = true
-            messagesContainerRef.current.scrollTop = prevScrollTop + diff
-            lastScrollTopRef.current = messagesContainerRef.current.scrollTop
-            requestAnimationFrame(() => {
-              isProgrammaticScrollRef.current = false
-            })
-          }
-        })
-      } else {
-        setHasMoreHistory(false)
-      }
-    } catch (err) {
-      console.error('Failed to load earlier history:', err)
-    } finally {
-      if (earlierHistoryRequestRef.current === controller) {
-        earlierHistoryRequestRef.current = null
-        if (isCurrentBotRequest(botId, requestEpoch)) setIsLoadingMoreHistory(false)
-      }
-    }
-  }
-
-  const scrollToBottom = () => {
-    userScrolledUpRef.current = false
-    setShowScrollBottom(false)
-    const el = messagesContainerRef.current
-    if (el) {
-      isProgrammaticScrollRef.current = true
-      el.scrollTop = el.scrollHeight
-      lastScrollTopRef.current = el.scrollHeight
-      requestAnimationFrame(() => {
-        isProgrammaticScrollRef.current = false
-      })
-    }
-  }
-
-  // 流式输出与焦点跟随：只有当用户处于底部时才跟随最新输出；用户回看历史时绝不打断强行拉回
-  useEffect(() => {
-    if (!userScrolledUpRef.current) {
-      const el = messagesContainerRef.current
-      if (el) {
-        isProgrammaticScrollRef.current = true
-        el.scrollTop = el.scrollHeight
-        lastScrollTopRef.current = el.scrollHeight
-        requestAnimationFrame(() => {
-          isProgrammaticScrollRef.current = false
-        })
-      }
-    }
-  }, [messages, isGenerating])
-
-  const handleRegenerate = async (msgId: string) => {
-    if (!isCurrentPanel() || isBotBusy || isClearingHistory || msgId !== lastAssistantMessageId || !activeBotId) return
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    const requestToken = getAccessToken()
-    invalidateHistoryRequests()
-
-    // Keep the original answer and its questions until the server accepts the retry.
-    const assistantMsgId = `ast-${Date.now()}`
-    const placeholderMsg: ChatMessage = {
-      id: assistantMsgId,
-      role: 'assistant',
-      content: '',
-      isStreaming: true,
-      streamStatus: 'thinking',
-      currentStep: 1,
-      startTime: Date.now(),
-    }
-    setIsGenerating(true)
-
-    const controller = new AbortController()
-    abortControllerRef.current = controller
-
-    try {
-      const response = await fetch(`/api/agent/bots/${botId}/regenerate`, {
-        method: 'POST',
-        signal: controller.signal,
-      })
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}))
-        throw new Error(typeof errData.detail === 'string' ? errData.detail : `HTTP ${response.status}`)
-      }
-      if (!isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken()
-        || abortControllerRef.current !== controller) {
-        await response.body?.cancel().catch(() => undefined)
-        return
-      }
-      setMessages((prev) => prev.map((msg) => msg.id === msgId ? placeholderMsg : msg))
-      await consumeSSEStream(response, assistantMsgId, botId, controller)
-    } catch (err: any) {
-      if (err.name !== 'AbortError' && isCurrentBotRequest(botId, requestEpoch)
-        && requestToken === getAccessToken() && abortControllerRef.current === controller) {
-        showToast({ type: 'error', message: err.message || '重新生成失败' })
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.id === assistantMsgId
-              ? { ...msg, isStreaming: false, streamStatus: 'error', content: `[重新生成异常] ${err.message}` }
-              : msg
-          )
-        )
-      }
-    } finally {
-      if (abortControllerRef.current === controller) {
-        abortControllerRef.current = null
-        setIsGenerating(false)
-      }
-    }
-  }
+  const {
+    messagesContainerRef,
+    userScrolledUpRef,
+    showScrollBottom,
+    setShowScrollBottom,
+    isLoadingMoreHistory,
+    cancelEarlierHistory,
+    loadEarlierHistory,
+    handleScroll,
+    handleWheel,
+    scrollToBottom,
+  } = useAgentHistoryScroll({
+    activeBotId,
+    messages,
+    isGenerating,
+    hasMoreHistory,
+    requestEpochRef: botRequestEpochRef,
+    historyRequestSequenceRef,
+    historyDeleteControllerRef,
+    isCurrentPanel,
+    isCurrentBotRequest,
+    setMessages,
+    setHasMoreHistory,
+    setTotalHistoryCount,
+  })
 
   const handleEditUserMessage = (msg: ChatMessage) => {
     setInputMessage(msg.content)
@@ -641,7 +392,7 @@ export const AgentPanel: React.FC = () => {
   }
 
   // 资产右侧抽屉 / Tab
-  const [activeTab, setActiveTab] = useState<'prompt' | 'guidelines' | 'skills' | 'memory' | 'files' | 'knowledge'>('prompt')
+  const [activeTab, setActiveTab] = useState<AgentAssetTab>('prompt')
   const [isDrawerOpen, setIsDrawerOpen] = useState<boolean>(false)
   const [showTopologyModal, setShowTopologyModal] = useState<boolean>(false)
 
@@ -650,7 +401,6 @@ export const AgentPanel: React.FC = () => {
     typeof window !== 'undefined' ? window.innerWidth : 1280
   )
   const isMobile = windowWidth < 1024
-  const isCompact = windowWidth < 1440
   const [isMobileListOpen, setIsMobileListOpen] = useState<boolean>(false)
 
   useEffect(() => {
@@ -678,7 +428,6 @@ export const AgentPanel: React.FC = () => {
   const [isSavingBasePrompt, setIsSavingBasePrompt] = useState<boolean>(false)
 
   // 门禁与导出状态
-  const [isResolvingApproval, setIsResolvingApproval] = useState<string | null>(null)
   const [showExportMenu, setShowExportMenu] = useState<boolean>(false)
   const exportMenuRef = useRef<HTMLDivElement>(null)
 
@@ -691,122 +440,6 @@ export const AgentPanel: React.FC = () => {
     document.addEventListener('mousedown', handleClickOutside)
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
-
-  const handleApprovalDecision = async (approvalId: string, decision: 'approve' | 'reject') => {
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    if (!isCurrentBotRequest(botId, requestEpoch) || isStopping || historyDeleteControllerRef.current || approvalSubmissionRef.current) return
-    const controller = new AbortController()
-    approvalSubmissionRef.current = controller
-    const isCurrentSubmission = () => isCurrentBotRequest(botId, requestEpoch) && approvalSubmissionRef.current === controller
-    try {
-      setIsResolvingApproval(approvalId)
-      const res = await fetch(`/api/agent/bots/${botId}/approvals/${encodeURIComponent(approvalId)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision }),
-        signal: controller.signal,
-      })
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}))
-        throw new Error(errData.detail || '提交授权决议失败')
-      }
-      if (!isCurrentSubmission()) return
-      showToast({
-        type: decision === 'approve' ? 'success' : 'info',
-        message: decision === 'approve' ? '已授权高危操作执行' : '已拒绝此高危操作',
-      })
-      setMessages((prev) =>
-        prev.map((msg) => {
-          if (msg.pendingApproval?.approval_id === approvalId) {
-            return {
-              ...msg,
-              pendingApproval: { ...msg.pendingApproval, decision },
-              streamStatus: decision === 'approve' ? 'executing' : msg.streamStatus,
-            }
-          }
-          return msg
-        })
-      )
-    } catch (err: any) {
-      if (isCurrentSubmission() && err.name !== 'AbortError') showToast({ type: 'error', message: err.message || '操作失败' })
-    } finally {
-      if (approvalSubmissionRef.current === controller) {
-        approvalSubmissionRef.current = null
-        if (isCurrentBotRequest(botId, requestEpoch)) setIsResolvingApproval(null)
-      }
-    }
-  }
-
-  const [submittingQuestionId, setSubmittingQuestionId] = useState<string | null>(null)
-
-  const updateQuestionCard = (questionId: string, update: (question: AgentQuestionData) => AgentQuestionData) => {
-    setMessages((prev) =>
-      prev.map((msg) =>
-        msg.questionCards?.some((question) => question.question_id === questionId)
-          ? { ...msg, questionCards: msg.questionCards.map((question) => (question.question_id === questionId ? update(question) : question)) }
-          : msg
-      )
-    )
-  }
-
-  const handleQuestionResponse = async (
-    question: AgentQuestionData,
-    action: 'answer' | 'skip' | 'reply',
-    body: { answers?: AgentQuestionAnswer[]; text?: string } = {},
-  ): Promise<boolean> => {
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    if (!isCurrentBotRequest(botId, requestEpoch) || isStopping || historyDeleteControllerRef.current
-      || questionSubmissionRef.current || question.status !== 'pending') return false
-    const runId = question.run_id || activeRunsMap[botId]?.run_id
-    if (!botId || !runId) {
-      showToast({ type: 'error', message: '无法定位当前任务，请刷新页面后重试' })
-      return false
-    }
-    const controller = new AbortController()
-    questionSubmissionRef.current = controller
-    const isCurrentSubmission = () => isCurrentBotRequest(botId, requestEpoch) && questionSubmissionRef.current === controller
-    try {
-      setSubmittingQuestionId(question.question_id)
-      const res = await fetch(`/api/agent/bots/${botId}/questions/${encodeURIComponent(question.question_id)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ run_id: runId, action, answers: body.answers || [], text: body.text }),
-        signal: controller.signal,
-      })
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}))
-        if (!isCurrentSubmission()) return false
-        if (res.status === 404 || res.status === 409) {
-          updateQuestionCard(question.question_id, (current) => (current.status === 'pending' ? { ...current, status: 'closed' } : current))
-        }
-        throw new Error(typeof errData.detail === 'string' ? errData.detail : '提交回答失败，请检查后重试')
-      }
-      if (!isCurrentSubmission()) return false
-      const status = action === 'answer' ? 'answered' : action === 'skip' ? 'skipped' : 'replied'
-      updateQuestionCard(question.question_id, (current) =>
-        applyQuestionResolution(current, {
-          question_id: current.question_id,
-          status,
-          answers: (body.answers || []).map((answer) => ({
-            ...answer,
-            question: current.questions.find((item) => item.id === answer.question_id)?.question,
-          })),
-          text: body.text,
-        })
-      )
-      return true
-    } catch (err: any) {
-      if (isCurrentSubmission() && err.name !== 'AbortError') showToast({ type: 'error', message: err.message || '提交回答失败' })
-      return false
-    } finally {
-      if (questionSubmissionRef.current === controller) {
-        questionSubmissionRef.current = null
-        if (isCurrentBotRequest(botId, requestEpoch)) setSubmittingQuestionId(null)
-      }
-    }
-  }
 
   const [isExporting, setIsExporting] = useState<boolean>(false)
 
@@ -960,9 +593,6 @@ export const AgentPanel: React.FC = () => {
   const [isMentionDropdownOpen, setIsMentionDropdownOpen] = useState<boolean>(false)
   const [mentionFilter, setMentionFilter] = useState<string>('')
   const [selectedMentionIndex, setSelectedMentionIndex] = useState<number>(0)
-  const [slashCommands, setSlashCommands] = useState<SlashCommand[]>([])
-  const [slashCommandsLoading, setSlashCommandsLoading] = useState(false)
-  const [slashCommandsError, setSlashCommandsError] = useState('')
   const [isSlashMenuOpen, setIsSlashMenuOpen] = useState(false)
   const [selectedSlashIndex, setSelectedSlashIndex] = useState(0)
   const [slashArguments, setSlashArguments] = useState<Record<string, Record<string, string>>>({})
@@ -1037,7 +667,6 @@ export const AgentPanel: React.FC = () => {
       setMessages([])
       setHasMoreHistory(false)
       setTotalHistoryCount(0)
-      setIsLoadingMoreHistory(false)
       setInputMessage('')
       setSlashArguments({})
       setIsSlashMenuOpen(false)
@@ -1081,70 +710,24 @@ export const AgentPanel: React.FC = () => {
   }, [isCreateBotModalOpen, isCreatingBot])
 
 
-  // 待协同的智能体列表（过滤出匹配项）
-  const filteredMentionBots = useMemo(() => {
-    const kw = mentionFilter.trim().toLowerCase()
-    return bots.filter((b) => {
-      if (!kw) return true
-      return (
-        b.name.toLowerCase().includes(kw) ||
-        b.id.toLowerCase().includes(kw) ||
-        (b.description && b.description.toLowerCase().includes(kw))
-      )
-    })
-  }, [bots, mentionFilter])
-
-  useEffect(() => {
-    setSlashCommands([])
-    setSlashCommandsError('')
-    if (!activeBotId) return
-    const controller = new AbortController()
-    const token = getAccessToken()
-    setSlashCommandsLoading(true)
-    void fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/commands`, { signal: controller.signal })
-      .then(async response => {
-        if (!response.ok) throw new Error('无法读取命令列表，请稍后重试')
-        const data = await response.json()
-        if (!controller.signal.aborted && token === getAccessToken()) setSlashCommands(data.commands || [])
-      }).catch(error => {
-        if (!controller.signal.aborted && token === getAccessToken()) setSlashCommandsError(error.message)
-      }).finally(() => {
-        if (!controller.signal.aborted && token === getAccessToken()) setSlashCommandsLoading(false)
-      })
-    return () => controller.abort()
-  }, [activeBotId, packagesRefresh, currentIdentity.subject, currentIdentity.authMode])
-
-  const slashQuery = commandQuery(inputMessage)
-  const filteredSlashCommands = useMemo(() => filterCommands(slashCommands, slashQuery ?? ''), [slashCommands, slashQuery])
-  const activeSlashCommand = pendingQuestion ? undefined : selectedCommand(inputMessage, slashCommands)
-  const handleSelectSlashCommand = (command: SlashCommand) => {
-    setInputMessage(insertCommand(inputMessage, command))
-    setIsSlashMenuOpen(false)
-    setIsMentionDropdownOpen(false)
-    requestAnimationFrame(() => textareaRef.current?.focus())
-  }
-
-  // 点击外部关闭 @智能体协同下拉框与 / Slash 命令菜单
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      const target = e.target as Node | null
-      if (
-        mentionDropdownRef.current &&
-        target &&
-        !mentionDropdownRef.current.contains(target) &&
-        textareaRef.current &&
-        !textareaRef.current.contains(target)
-      ) {
-        setIsMentionDropdownOpen(false)
-      }
-      if (target instanceof Element && !target.closest('[data-slash-composer]')) {
-        setIsSlashMenuOpen(false)
-      }
-    }
-    document.addEventListener('mousedown', handleClickOutside)
-    return () => document.removeEventListener('mousedown', handleClickOutside)
-  }, [])
-
+  const {
+    slashCommands,
+    slashCommandsLoading,
+    slashCommandsError,
+    slashQuery,
+    filteredSlashCommands,
+    activeSlashCommand,
+    filteredMentionBots,
+  } = useAgentCommandCatalog({
+    activeBotId,
+    packagesRefresh,
+    identitySubject: currentIdentity.subject,
+    authMode: currentIdentity.authMode,
+    inputMessage,
+    hasPendingQuestion: Boolean(pendingQuestion),
+    bots,
+    mentionFilter,
+  })
 
   const fetchBots = async () => {
     if (!isCurrentPanel()) return
@@ -1230,633 +813,137 @@ export const AgentPanel: React.FC = () => {
     isCurrentBotRequest,
   })
 
-  // 消费 SSE 数据流并实时驱动思维链与界面更新
-  const consumeSSEStream = async (
-    response: Response,
-    assistantMsgId: string,
-    botId: string,
-    controller: AbortController,
-    expectedRunId?: string,
-  ) => {
-    const body = response.body
-    const requestEpoch = botRequestEpochRef.current
-    const requestToken = getAccessToken()
-    let terminalEventReceived = false
-    let terminalFailed = false
-    let streamRunId = expectedRunId
-    let replacedRun = false
+  const {
+    consumeSSEStream,
+    attachToActiveRunStream,
+    loadBotHistory,
+  } = useAgentRun({
+    abortControllerRef,
+    requestEpochRef: botRequestEpochRef,
+    isCurrentBotRequest,
+    setIsGenerating,
+    setMessages,
+    setActiveRunsMap,
+    markActiveRunChange,
+    lastTerminalRunRef,
+    fetchActiveRuns,
+    scheduleStreamRecovery,
+    cancelStreamRecovery,
+    fetchBotFiles,
+    loadBotDetails,
+    fetchBots,
+    historyRequestSequenceRef,
+    historyRetryTimerRef,
+    invalidateHistoryRequests,
+    userScrolledUpRef,
+    messagesContainerRef,
+    revokeDetachedPreviewUrls,
+    setShowScrollBottom,
+    setHasMoreHistory,
+    setTotalHistoryCount,
+  })
 
-    if (!body) throw new Error('无法读取响应流')
+  const {
+    isResolvingApproval,
+    submittingQuestionId,
+    invalidateInteractionRequests,
+    handleApprovalDecision,
+    handleQuestionResponse,
+  } = useAgentInteractions({
+    activeBotId,
+    requestEpochRef: botRequestEpochRef,
+    isCurrentBotRequest,
+    isStopping,
+    historyDeleteControllerRef,
+    questionSubmissionRef,
+    approvalSubmissionRef,
+    activeRunsMap,
+    setMessages,
+    showToast,
+  })
 
-    try {
-      for await (const { event: currentEvent, data: rawData } of readSSEEvents(body)) {
-        if (abortControllerRef.current !== controller || !isCurrentBotRequest(botId, requestEpoch)
-          || requestToken !== getAccessToken()) return
-        if (!rawData) continue
+  const {
+    handleRegenerate,
+    handleSendMessage,
+    handleStopGeneration,
+    handleClearHistory,
+  } = useAgentChat({
+    activeBotId,
+    inputMessage,
+    attachedFiles,
+    slashArguments,
+    slashCommands,
+    messages,
+    activeRunsMap,
+    isBotBusy,
+    isStopping,
+    isClearingHistory,
+    lastAssistantMessageId,
+    requestEpochRef: botRequestEpochRef,
+    abortControllerRef,
+    historyDeleteControllerRef,
+    lastTerminalRunRef,
+    userScrolledUpRef,
+    isCurrentPanel,
+    isCurrentBotRequest,
+    invalidateHistoryRequests,
+    invalidateInteractionRequests,
+    markActiveRunChange,
+    consumeSSEStream,
+    fetchActiveRuns,
+    scheduleStreamRecovery,
+    loadBotHistory,
+    revokeDetachedPreviewUrls,
+    setMessages,
+    setInputMessage,
+    setAttachedFiles,
+    setSlashMenuOpen: setIsSlashMenuOpen,
+    setSlashArguments,
+    setIsGenerating,
+    setActiveRunsMap,
+    setIsStopping,
+    setIsClearingHistory,
+    setShowScrollBottom,
+    setHasMoreHistory,
+    setTotalHistoryCount,
+    showToast,
+  })
 
-        try {
-          const parsed = JSON.parse(rawData)
-          // Reconnected terminal events wrap their result in a run snapshot.
-          const payload = parsed.run || parsed
-          if (typeof payload.run_id === 'string') {
-            if (streamRunId && streamRunId !== payload.run_id) {
-              replacedRun = true
-              return
-            }
-            streamRunId = payload.run_id
-          }
-          const terminalStatus = currentEvent === 'sync' ? payload.status : currentEvent
-          const isTerminalEvent = terminalStatus === 'done' || terminalStatus === 'error' || terminalStatus === 'stopped'
-          if (isTerminalEvent) {
-            // React may defer updater execution until after EOF. Record the
-            // terminal state synchronously before scheduling any UI updates.
-            terminalEventReceived = true
-            terminalFailed = terminalStatus === 'error' || terminalStatus === 'stopped'
-              || payload.status === 'error' || payload.status === 'stopped'
-            if (streamRunId) lastTerminalRunRef.current[botId] = streamRunId
-          }
-
-          markActiveRunChange(botId)
-          setActiveRunsMap((prev) => {
-            if (isTerminalEvent) {
-              if (!prev[botId] || (streamRunId && prev[botId].run_id !== streamRunId
-                && prev[botId].run_id !== `run-${assistantMsgId}`)) return prev
-              const next = { ...prev }
-              delete next[botId]
-              return next
-            }
-            if (currentEvent === 'sync') {
-              return {
-                ...prev,
-                [botId]: {
-                  run_id: payload.run_id || prev[botId]?.run_id || '',
-                  bot_id: botId,
-                  status: 'running',
-                  stream_status: payload.stream_status || 'thinking',
-                  start_time: payload.start_time,
-                  current_step: payload.current_step || 1,
-                  user_message: payload.user_message || prev[botId]?.user_message || '',
-                  pending_question: receiveQuestion(payload.pending_question) ?? undefined,
-                },
-              }
-            }
-            const run = prev[botId]
-            if (!run) return prev
-            if (currentEvent === 'code_start') {
-              return { ...prev, [botId]: { ...run, stream_status: 'executing', current_step: payload.step || run.current_step || 1 } }
-            }
-            if (currentEvent === 'approval_required') {
-              return { ...prev, [botId]: { ...run, stream_status: 'waiting_approval', pending_approval: payload } }
-            }
-            if (currentEvent === 'approval_resolved') {
-              return { ...prev, [botId]: { ...run, stream_status: payload.decision === 'approve' ? 'executing' : run.stream_status, pending_approval: undefined } }
-            }
-            if (currentEvent === 'question_required') {
-              return { ...prev, [botId]: { ...run, stream_status: 'waiting_input', pending_question: receiveQuestion(payload) ?? undefined } }
-            }
-            if (currentEvent === 'question_resolved') {
-              return { ...prev, [botId]: { ...run, stream_status: 'executing', pending_question: undefined } }
-            }
-            if (currentEvent === 'answer_start') {
-              return { ...prev, [botId]: { ...run, stream_status: 'answering' } }
-            }
-            return prev
-          })
-
-          setMessages((prev) =>
-            prev.map((msg) => {
-              if (msg.id !== assistantMsgId) return msg
-
-              const updated = { ...msg }
-
-              if (currentEvent === 'start') {
-                if (payload.command) updated.metadata = { ...updated.metadata, command: payload.command }
-              } else if (currentEvent === 'sync') {
-                const r = payload
-                if (r.command) updated.metadata = { ...updated.metadata, command: r.command }
-                if (typeof r.message_id === 'string') {
-                  updated.metadata = { ...updated.metadata, persisted_message_id: r.message_id }
-                }
-                if (Array.isArray(r.interactions)) {
-                  updated.metadata = { ...updated.metadata, interactions: r.interactions }
-                  updated.questionCards = interactionsFromMetadata(updated.metadata)
-                }
-                if (r.thought) updated.thought = r.thought
-                if (r.code_blocks && Array.isArray(r.code_blocks)) {
-                  updated.codeBlocks = r.code_blocks.map((c: any) => ({
-                    ...c,
-                    status: executionStatus(c.status, true),
-                  }))
-                }
-                if (r.execution_logs && Array.isArray(r.execution_logs)) {
-                  updated.executionLogs = r.execution_logs.map((l: any) => ({
-                    ...l,
-                    status: executionStatus(l.status),
-                  }))
-                }
-                if (r.content) updated.content = r.content
-                if (r.status === 'error') updated.content = `❌ **执行遇到错误**: ${r.error || '未知异常'}`
-                if (Array.isArray(r.attachments)) updated.attachments = r.attachments
-                if (r.stream_status) updated.streamStatus = r.stream_status
-                if (r.current_step) updated.currentStep = r.current_step
-                if (r.pending_approval !== undefined) updated.pendingApproval = r.pending_approval
-                const syncedQuestion = receiveQuestion(r.pending_question)
-                if (syncedQuestion) {
-                  updated.questionCards = upsertQuestion(
-                    closePendingQuestions(updated.questionCards, 'closed', syncedQuestion.question_id),
-                    syncedQuestion,
-                  )
-                } else if (r.pending_question === null) {
-                  // Resolved while this client was disconnected; the outcome
-                  // arrives with the persisted turn.
-                  updated.questionCards = closePendingQuestions(updated.questionCards)
-                }
-                if (r.status === 'done' || r.status === 'error' || r.status === 'stopped') {
-                  updated.isStreaming = false
-                  updated.streamStatus = r.status === 'error' ? 'error' : 'done'
-                  updated.questionCards = closePendingQuestions(updated.questionCards, r.status === 'stopped' ? 'cancelled' : 'closed')
-                }
-              } else if (currentEvent === 'thought_chunk') {
-                const delta = payload.delta || ''
-                if (delta) {
-                  updated.thought = (updated.thought || '') + delta
-                  updated.streamStatus = 'thinking'
-                }
-              } else if (currentEvent === 'thought') {
-                const clean = (payload.content || '').trim()
-                if (clean) {
-                  updated.thought = (updated.thought ? updated.thought + '\n\n' : '') + clean
-                }
-              } else if (currentEvent === 'code_start') {
-                updated.streamStatus = 'executing'
-                updated.currentStep = payload.step || 1
-                const existingCodes = [...(updated.codeBlocks || [])]
-                const idx = existingCodes.findIndex((c) => (c.step || 1) === (payload.step || 1))
-                const item = { step: payload.step || 1, code: payload.code || '', status: 'running' as const }
-                if (idx >= 0) {
-                  existingCodes[idx] = item
-                } else {
-                  existingCodes.push(item)
-                }
-                updated.codeBlocks = existingCodes
-              } else if (currentEvent === 'code') {
-                updated.codeBlocks = [
-                  ...(updated.codeBlocks || []),
-                  { step: payload.step || 1, code: payload.code || '', status: 'running' as const },
-                ]
-              } else if (currentEvent === 'execution_result') {
-                const stepNum = payload.step || 1
-                const status = executionStatus(payload.status)
-                const existingLogs = [...(updated.executionLogs || [])]
-                const logIdx = existingLogs.findIndex((l) => (l.step || 1) === stepNum)
-                const logItem = { step: stepNum, output: payload.output || '', status }
-                if (logIdx >= 0) {
-                  existingLogs[logIdx] = logItem
-                } else {
-                  existingLogs.push(logItem)
-                }
-                updated.executionLogs = existingLogs
-
-                if (updated.codeBlocks) {
-                  updated.codeBlocks = updated.codeBlocks.map((c) =>
-                    (c.step || 1) === stepNum ? { ...c, status } : c
-                  )
-                }
-              } else if (currentEvent === 'execution' || currentEvent === 'tool') {
-                const stepNum = payload.step || 1
-                const status = executionStatus(payload.status)
-                updated.executionLogs = [
-                  ...(updated.executionLogs || []),
-                  { step: stepNum, output: payload.output || '', status },
-                ]
-                if (updated.codeBlocks) {
-                  updated.codeBlocks = updated.codeBlocks.map((c) =>
-                    (c.step || 1) === stepNum ? { ...c, status } : c
-                  )
-                }
-              } else if (currentEvent === 'approval_required') {
-                updated.pendingApproval = payload
-                updated.streamStatus = 'waiting_approval'
-              } else if (currentEvent === 'approval_resolved') {
-                if (updated.pendingApproval && updated.pendingApproval.approval_id === payload.approval_id) {
-                  updated.pendingApproval = {
-                    ...updated.pendingApproval,
-                    decision: payload.decision,
-                  }
-                }
-                if (payload.decision === 'approve') {
-                  updated.streamStatus = 'executing'
-                }
-              } else if (currentEvent === 'question_required') {
-                const question = receiveQuestion(payload)
-                if (question) {
-                  updated.questionCards = upsertQuestion(updated.questionCards, question)
-                  updated.streamStatus = 'waiting_input'
-                }
-              } else if (currentEvent === 'question_resolved') {
-                updated.questionCards = resolveQuestionInList(updated.questionCards, payload)
-                updated.streamStatus = 'executing'
-              } else if (currentEvent === 'orchestration') {
-                const existingOrchs = [...(updated.orchestrations || [])]
-                existingOrchs.push(payload)
-                updated.orchestrations = existingOrchs
-              } else if (currentEvent === 'answer_start') {
-                updated.streamStatus = 'answering'
-                if (updated.codeBlocks) {
-                  updated.codeBlocks = updated.codeBlocks.map((c) =>
-                    c.status === 'running' ? { ...c, status: 'success' as const } : c
-                  )
-                }
-              } else if (currentEvent === 'chunk' || currentEvent === 'message') {
-                let text = currentEvent === 'chunk' ? (payload.delta || '') : (payload.content || '')
-                updated.streamStatus = 'answering'
-                if (updated.codeBlocks) {
-                  updated.codeBlocks = updated.codeBlocks.map((c) =>
-                    c.status === 'running' ? { ...c, status: 'success' as const } : c
-                  )
-                }
-                if (text.includes('<think>')) {
-                  const thinkMatch = text.match(/<think>([\s\S]*?)(?:<\/think>|$)/i)
-                  if (thinkMatch) {
-                    const extracted = thinkMatch[1].trim()
-                    if (extracted) {
-                      updated.thought = (updated.thought ? updated.thought + '\n\n' : '') + extracted
-                    }
-                    text = text.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '').trim()
-                  }
-                }
-                if (currentEvent === 'chunk') {
-                  updated.content = (updated.content || '') + text
-                } else {
-                  updated.content = text || updated.content
-                }
-              } else if (currentEvent === 'done' || currentEvent === 'stopped') {
-                updated.isStreaming = false
-                if (typeof payload.message_id === 'string') {
-                  updated.metadata = { ...updated.metadata, persisted_message_id: payload.message_id }
-                }
-                updated.streamStatus = payload.status === 'error' ? 'error' : 'done'
-                updated.questionCards = closePendingQuestions(
-                  updated.questionCards,
-                  currentEvent === 'stopped' || payload.status === 'stopped' ? 'cancelled' : 'closed',
-                )
-                if (payload.orchestrations) {
-                  updated.orchestrations = payload.orchestrations
-                }
-                if (payload.attachments && payload.attachments.length > 0) {
-                  updated.attachments = payload.attachments
-                } else if (payload.files && payload.files.length > 0) {
-                  updated.attachments = payload.files
-                }
-                if (updated.codeBlocks) {
-                  updated.codeBlocks = updated.codeBlocks.map((c) =>
-                    c.status === 'running' ? { ...c, status: terminalFailed ? 'error' as const : 'success' as const } : c
-                  )
-                }
-                if (updated.startTime) {
-                  updated.elapsedSeconds = Number(((Date.now() - updated.startTime) / 1000).toFixed(1))
-                }
-              } else if (currentEvent === 'error') {
-                updated.isStreaming = false
-                updated.streamStatus = 'error'
-                updated.content = `❌ **执行遇到错误**: ${payload.error || '未知异常'}`
-                updated.questionCards = closePendingQuestions(updated.questionCards)
-              }
-
-              return updated
-            })
-          )
-          if (terminalEventReceived) break
-        } catch (err) {
-          console.warn('Error parsing SSE json:', err)
-        }
-      }
-    } finally {
-      // 清理全局流状态必须无条件执行。切换 Bot 后，旧流仍会进入 finally，
-      // 不能因为当前视图已变化而留下 isGenerating 或旧控制器引用。
-      const isCurrentController = abortControllerRef.current === controller
-      if (!isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken() || !isCurrentController) return
-      if (isCurrentController) {
-        setIsGenerating(false)
-        abortControllerRef.current = null
-      }
-      // Losing an SSE reader does not stop its server-side run. Keep the
-      // input inbox mounted until a terminal event or authoritative poll.
-      void fetchActiveRuns()
-
-      // 旧 Bot 的流只清理运行状态，不再更新当前视图中的消息或详情。
-      if (!isCurrentController || !isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken()) return
-
-      if (!terminalEventReceived && !controller.signal.aborted) {
-        scheduleStreamRecovery(botId, requestEpoch)
-        setMessages((prev) =>
-          prev.map((msg) => msg.id === assistantMsgId
-            ? {
-                ...msg,
-                isStreaming: false,
-                streamStatus: 'error',
-                content: `${msg.content || ''}\n\n${replacedRun ? '后台任务已变化，正在同步最新会话。' : '❌ 连接意外中断，正在尝试恢复。'}`.trim(),
-                codeBlocks: msg.codeBlocks?.map((c) =>
-                  c.status === 'running' ? { ...c, status: 'error' as const } : c
-                ),
-              }
-            : msg
-          )
-        )
-      } else if (terminalEventReceived) {
-        cancelStreamRecovery()
-      }
-
-      setMessages((prev) =>
-        prev.map((msg) => {
-          if (msg.id === assistantMsgId) {
-            const elapsed = msg.startTime ? Number(((Date.now() - msg.startTime) / 1000).toFixed(1)) : undefined
-            return {
-              ...msg,
-              isStreaming: false,
-              streamStatus: msg.streamStatus === 'error' ? 'error' : 'done',
-              pendingApproval: terminalEventReceived && !msg.pendingApproval?.decision ? undefined : msg.pendingApproval,
-              elapsedSeconds: msg.elapsedSeconds || elapsed,
-              codeBlocks: msg.codeBlocks?.map((c) =>
-                (!terminalEventReceived || terminalFailed) && c.status === 'running'
-                  ? { ...c, status: 'error' as const }
-                  : terminalEventReceived && c.status === 'running'
-                    ? { ...c, status: 'success' as const }
-                    : c
-              ),
-            }
-          }
-          return msg
-        })
-      )
-
-      // 刷新当前智能体的资产（可能已经自增强了提示词、写入了记忆或沉淀了新技能）
-      fetchBotFiles(botId)
-      loadBotDetails(botId, botRequestEpochRef.current)
-      fetchBots()
-    }
-  }
-
-  // 页面刷新或切换智能体时无感重连后台执行中的流
-  const attachToActiveRunStream = async (botId: string, assistantMsgId: string, runId: string) => {
-    if (activeBotIdRef.current !== botId) return
-    const requestEpoch = botRequestEpochRef.current
-    const requestToken = getAccessToken()
-    const controller = new AbortController()
-    abortControllerRef.current = controller
-    try {
-      const response = await fetch(`/api/agent/bots/${botId}/chat/stream`, {
-        signal: controller.signal,
-      })
-      if (response.status === 404) {
-        // The background run likely finished between /active-run and /chat/stream.
-        // Reconcile immediately from persisted history instead of flashing an error.
-        if (abortControllerRef.current === controller) {
-          abortControllerRef.current = null
-          setIsGenerating(false)
-        }
-        if (isCurrentBotRequest(botId, requestEpoch) && requestToken === getAccessToken()) {
-          void loadBotHistory(botId, requestEpoch, true)
-          void fetchActiveRuns()
-        }
-        return
-      }
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`)
-      }
-      if (!isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken()
-        || abortControllerRef.current !== controller) {
-        await response.body?.cancel().catch(() => undefined)
-        return
-      }
-      await consumeSSEStream(response, assistantMsgId, botId, controller, runId)
-    } catch (err: any) {
-      if (err.name !== 'AbortError' && isCurrentBotRequest(botId, requestEpoch)
-        && requestToken === getAccessToken() && abortControllerRef.current === controller) {
-        console.error('Failed to attach to active run stream:', err)
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.id === assistantMsgId
-              ? {
-                  ...msg,
-                  isStreaming: false,
-                  streamStatus: 'error',
-                  content: msg.content || `❌ 连接中断: ${err.message || '网络连接失败'}`,
-                }
-              : msg
-          )
-        )
-      }
-      if (abortControllerRef.current === controller) {
-        abortControllerRef.current = null
-        setIsGenerating(false)
-        if (isCurrentBotRequest(botId, requestEpoch)) scheduleStreamRecovery(botId, requestEpoch)
-      }
-    }
-  }
-
-  const loadBotHistory = async (botId: string, requestEpoch = botRequestEpochRef.current, recovering = false) => {
-    if (!isCurrentBotRequest(botId, requestEpoch)) return
-    invalidateHistoryRequests(!recovering)
-    const sequence = historyRequestSequenceRef.current
-    const isCurrentHistory = () => isCurrentBotRequest(botId, requestEpoch) && sequence === historyRequestSequenceRef.current
-    try {
-      userScrolledUpRef.current = false
-      setShowScrollBottom(false)
-
-      const res = await fetch(`/api/agent/bots/${botId}/history?limit=30`)
-      if (!res.ok) throw new Error(`读取会话失败 (HTTP ${res.status})`)
-      const data = await res.json()
-      if (!isCurrentHistory()) return
-      setHasMoreHistory(Boolean(data.has_more))
-      setTotalHistoryCount(data.total || data.history?.length || 0)
-      let initialMessages: ChatMessage[] = []
-      if (data.history) {
-        initialMessages = data.history.map((h: any) => ({
-          id: h.id || `msg-${Math.random()}`,
-          role: h.role,
-          content: h.content,
-          attachments: h.metadata?.attachments || [],
-          thought: h.metadata?.thought || '',
-          codeBlocks: (h.metadata?.code_blocks || []).map((c: any) => ({
-            ...c,
-            status: executionStatus(c.status),
-          })),
-          executionLogs: (h.metadata?.execution_logs || []).map((l: any) => ({
-            ...l,
-            status: executionStatus(l.status),
-          })),
-          toolCalls: h.metadata?.tool_calls || [],
-          orchestrations: h.metadata?.orchestrations || [],
-          metadata: h.metadata || {},
-          timestamp: h.timestamp,
-          isStreaming: false,
-          streamStatus: 'done',
-        }))
-      }
-
-      // 检查当前智能体是否存在后台正在运行的会话（刷新/切换恢复）
-      let activeRunData: any = null
-      const activeRes = await fetch(`/api/agent/bots/${botId}/active-run`)
-      if (!activeRes.ok) throw new Error(`读取后台任务失败 (HTTP ${activeRes.status})`)
-      const runJson = await activeRes.json()
-      if (typeof runJson.has_active_run !== 'boolean') throw new Error('后台任务状态不完整')
-      if (runJson.has_active_run && runJson.run?.status === 'running') {
-        if (typeof runJson.run.run_id !== 'string' || !runJson.run.run_id) throw new Error('后台任务缺少编号')
-        activeRunData = runJson.run
-      }
-
-      if (!isCurrentHistory()) return
-
-      if (activeRunData) {
-        // 当前任务仍在后台运行中：检查最后一条是否为该 user message，若不是则补全
-        const lastMsg = initialMessages[initialMessages.length - 1]
-        if (!lastMsg || lastMsg.role !== 'user' || lastMsg.content !== activeRunData.user_message) {
-          initialMessages.push({
-            id: activeRunData.user_msg_id || `usr-${Date.now()}`,
-            role: 'user',
-            content: activeRunData.user_message,
-            metadata: {
-              ...(activeRunData.command ? { command: activeRunData.command } : {}),
-              ...(activeRunData.question_followup ? { question_followup: activeRunData.question_followup } : {}),
-            },
-            attachments: activeRunData.attachments || [],
-            timestamp: activeRunData.start_time
-              ? new Date(activeRunData.start_time * 1000).toISOString()
-              : new Date().toISOString(),
-          })
-        }
-
-        const assistantMsgId = activeRunData.assistant_msg_id || `ast-${Date.now()}`
-        const inProgressAssistant: ChatMessage = {
-          id: assistantMsgId,
-          role: 'assistant',
-          content: activeRunData.content || '',
-          thought: activeRunData.thought || '',
-          codeBlocks: (activeRunData.code_blocks || []).map((c: any) => ({
-            ...c,
-            status: executionStatus(c.status, true),
-          })),
-          executionLogs: (activeRunData.execution_logs || []).map((l: any) => ({
-            ...l,
-            status: executionStatus(l.status),
-          })),
-          pendingApproval: activeRunData.pending_approval || undefined,
-          questionCards: (() => {
-            const cards = interactionsFromMetadata(activeRunData)
-            const question = receiveQuestion(activeRunData.pending_question)
-            return question ? upsertQuestion(cards, question) : cards
-          })(),
-          toolCalls: [],
-          metadata: {
-            ...(activeRunData.command ? { command: activeRunData.command } : {}),
-            ...(activeRunData.message_id ? { persisted_message_id: activeRunData.message_id } : {}),
-            interactions: activeRunData.interactions || [],
-          },
-          isStreaming: true,
-          streamStatus: (activeRunData.stream_status as any) || 'thinking',
-          currentStep: activeRunData.current_step || 1,
-          startTime: activeRunData.start_time ? activeRunData.start_time * 1000 : Date.now(),
-          timestamp: new Date().toISOString(),
-        }
-        initialMessages.push(inProgressAssistant)
-
-        revokeDetachedPreviewUrls(initialMessages)
-        setMessages(initialMessages)
-        setIsGenerating(true)
-        markActiveRunChange(botId)
-        setActiveRunsMap((prev) => ({
-          ...prev,
-          [botId]: {
-            run_id: activeRunData.run_id,
-            bot_id: botId,
-            status: 'running',
-            stream_status: activeRunData.stream_status || 'thinking',
-            start_time: activeRunData.start_time,
-            current_step: activeRunData.current_step || 1,
-            user_message: activeRunData.user_message,
-            pending_approval: activeRunData.pending_approval,
-            pending_question: receiveQuestion(activeRunData.pending_question) ?? undefined,
-          },
-        }))
-
-        requestAnimationFrame(() => {
-          if (messagesContainerRef.current) {
-            messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight
-          }
-        })
-
-        // 重新接管 SSE 实时流
-        if (isCurrentHistory()) attachToActiveRunStream(botId, assistantMsgId, activeRunData.run_id)
-      } else {
-        cancelStreamRecovery()
-        markActiveRunChange(botId)
-        setActiveRunsMap((prev) => {
-          if (!prev[botId]) return prev
-          const next = { ...prev }
-          delete next[botId]
-          return next
-        })
-        revokeDetachedPreviewUrls(initialMessages)
-        setMessages(initialMessages)
-        setIsGenerating(false)
-
-        requestAnimationFrame(() => {
-          if (messagesContainerRef.current) {
-            messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight
-          }
-        })
-
-        // 毫秒级竞态兜底：如果历史最后一条是 user 消息且目前没有 active run，稍后轻量再重拉一次历史
-        const lastMsg = initialMessages[initialMessages.length - 1]
-        if (lastMsg && lastMsg.role === 'user') {
-          historyRetryTimerRef.current = setTimeout(async () => {
-            historyRetryTimerRef.current = null
-            if (!isCurrentHistory()) return
-            try {
-              const retryRes = await fetch(`/api/agent/bots/${botId}/history`)
-              const retryData = await retryRes.json()
-              if (isCurrentHistory() && retryRes.ok && retryData.history && retryData.history.length > initialMessages.length) {
-                setMessages(
-                  retryData.history.map((h: any) => ({
-                    id: h.id || `msg-${Math.random()}`,
-                    role: h.role,
-                    content: h.content,
-                    attachments: h.metadata?.attachments || [],
-                    thought: h.metadata?.thought || '',
-                    codeBlocks: (h.metadata?.code_blocks || []).map((c: any) => ({
-                      ...c,
-                      status: executionStatus(c.status),
-                    })),
-                    executionLogs: (h.metadata?.execution_logs || []).map((l: any) => ({
-                      ...l,
-                      status: executionStatus(l.status),
-                    })),
-                    toolCalls: h.metadata?.tool_calls || [],
-                    orchestrations: h.metadata?.orchestrations || [],
-                    metadata: h.metadata || {},
-                    timestamp: h.timestamp,
-                    isStreaming: false,
-                    streamStatus: 'done',
-                  }))
-                )
-                requestAnimationFrame(() => {
-                  if (messagesContainerRef.current) {
-                    messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight
-                  }
-                })
-              }
-            } catch (error) {
-              console.warn('Failed to parse retry history', error)
-            }
-          }, 800)
-        }
-      }
-    } catch (e) {
-      console.error('Failed to load history:', e)
-      if (isCurrentHistory()) scheduleStreamRecovery(botId, requestEpoch)
-    }
-  }
+  const {
+    handleInputChange,
+    handleInputKeyDown,
+    handleComposerSubmit,
+    handleSelectSlashCommand,
+    handleSelectMentionBot,
+    handleStartMention,
+  } = useAgentComposer({
+    activeBotId,
+    inputMessage,
+    pendingQuestion,
+    isGenerating,
+    hasAttachments: attachedFiles.length > 0,
+    submittingQuestionId,
+    requestEpochRef: botRequestEpochRef,
+    textareaRef,
+    mentionDropdownRef,
+    isSlashMenuOpen,
+    selectedSlashIndex,
+    filteredSlashCommands,
+    isMentionDropdownOpen,
+    selectedMentionIndex,
+    filteredMentionBots,
+    setInputMessage,
+    setIsSlashMenuOpen,
+    setSelectedSlashIndex,
+    setIsMentionDropdownOpen,
+    setSelectedMentionIndex,
+    setMentionFilter,
+    canSubmit: () => isCurrentPanel() && !isStopping && !historyDeleteControllerRef.current,
+    isCurrentBotRequest,
+    handleSendMessage,
+    submitQuestionReply: (question, text) => handleQuestionResponse(question, 'reply', { text }),
+    onReplyWithAttachments: () => showToast({ type: 'info', message: '回复提问时不能附带文件，请先移除附件' }),
+  })
 
   const fetchLlmConfig = async () => {
     try {
@@ -1867,275 +954,6 @@ export const AgentPanel: React.FC = () => {
       }
     } catch (e) {
       console.error('Failed to fetch llm config:', e)
-    }
-  }
-
-  // 发送消息并接收 SSE 流
-  const handleSendMessage = async (textToSend?: string, questionFollowup?: AgentQuestionFollowup): Promise<boolean> => {
-    const rawText = (textToSend ?? inputMessage).trim()
-    const currentAttachments = questionFollowup ? [] : [...attachedFiles]
-    const draftArguments = slashArguments
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    const requestToken = getAccessToken()
-    if (!isCurrentPanel() || (!rawText && currentAttachments.length === 0) || isBotBusy || isClearingHistory || !botId) return false
-
-    if (rawText === '/') {
-      setIsSlashMenuOpen(true)
-      return false
-    }
-    const selected = questionFollowup ? undefined : selectedCommand(rawText, slashCommands)
-    let command
-    try {
-      command = selected ? commandInvocation(selected, slashArguments[selected.id] || {}, rawText) : undefined
-    } catch (error) {
-      showToast({ type: 'error', message: (error as Error).message })
-      return false
-    }
-
-    const text = rawText || (currentAttachments.length > 0 ? '请分析并处理上传的文件附件。' : '')
-    invalidateHistoryRequests()
-
-    if (!questionFollowup) {
-      setInputMessage('')
-      setAttachedFiles([])
-      setIsSlashMenuOpen(false)
-      setSlashArguments({})
-    }
-    userScrolledUpRef.current = false
-    setShowScrollBottom(false)
-    const userMsgId = `usr-${Date.now()}`
-    const assistantMsgId = `ast-${Date.now()}`
-
-    // 追加用户消息
-    setMessages((prev) => {
-      const inheritedCommand = questionFollowup
-        ? prev.find(message =>
-          (message.metadata?.persisted_message_id || message.id) === questionFollowup.message_id)?.metadata?.command
-        : undefined
-      const userMetadata = questionFollowup
-        ? { question_followup: questionFollowup, ...(inheritedCommand ? { command: inheritedCommand } : {}) }
-        : selected && command ? { command: { ...selected, arguments: command.arguments } } : undefined
-      return [
-        ...prev,
-        {
-          id: userMsgId,
-          role: 'user',
-          content: text,
-          attachments: currentAttachments,
-          metadata: userMetadata,
-          timestamp: new Date().toISOString(),
-        },
-        {
-          id: assistantMsgId,
-          role: 'assistant',
-          content: '',
-          thought: '',
-          codeBlocks: [],
-          executionLogs: [],
-          toolCalls: [],
-          isStreaming: true,
-          streamStatus: 'thinking',
-          currentStep: 1,
-          startTime: Date.now(),
-          timestamp: new Date().toISOString(),
-        },
-      ]
-    })
-
-    setIsGenerating(true)
-    markActiveRunChange(botId)
-    setActiveRunsMap((prev) => ({
-      ...prev,
-      [botId]: {
-        run_id: `run-${assistantMsgId}`,
-        bot_id: botId,
-        status: 'running',
-        stream_status: 'thinking',
-        start_time: Date.now() / 1000,
-        user_message: text,
-        current_step: 1,
-      },
-    }))
-    const controller = new AbortController()
-    abortControllerRef.current = controller
-    let accepted = false
-    let rejected = false
-
-    try {
-      const response = await fetch(`/api/agent/bots/${botId}/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: text,
-          client_msg_id: assistantMsgId,
-          attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
-          command,
-          question_followup: questionFollowup,
-        }),
-        signal: controller.signal,
-      })
-
-      if (!response.ok) {
-        rejected = true
-        const error = await response.json().catch(() => ({}))
-        throw new Error(typeof error.detail === 'string' ? error.detail : `HTTP ${response.status}`)
-      }
-
-      accepted = true
-      if (!isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken()
-        || abortControllerRef.current !== controller) {
-        await response.body?.cancel().catch(() => undefined)
-        return true
-      }
-      if (questionFollowup) {
-        setMessages(previous => {
-          const inheritedCommand = previous.find(message =>
-            (message.metadata?.persisted_message_id || message.id) === questionFollowup.message_id)?.metadata?.command
-          return previous.map(message => message.id === userMsgId
-            ? { ...message, metadata: { ...message.metadata, question_followup: questionFollowup,
-              ...(inheritedCommand ? { command: inheritedCommand } : {}) } }
-            : message)
-        })
-      }
-      await consumeSSEStream(response, assistantMsgId, botId, controller)
-      return true
-    } catch (err: any) {
-      if (isCurrentBotRequest(botId, requestEpoch) && requestToken === getAccessToken()
-        && abortControllerRef.current === controller) {
-        if (rejected) {
-          setMessages(previous => previous.filter(message => message.id !== userMsgId && message.id !== assistantMsgId))
-          markActiveRunChange(botId)
-          setActiveRunsMap(previous => {
-            if (previous[botId]?.run_id !== `run-${assistantMsgId}`) return previous
-            const next = { ...previous }
-            delete next[botId]
-            return next
-          })
-          if (!questionFollowup) {
-            setInputMessage(current => current || rawText)
-            setAttachedFiles(current => [...current, ...currentAttachments.filter(attachment =>
-              !current.some(item => item.id === attachment.id))])
-            setSlashArguments(current => Object.keys(current).length ? current : draftArguments)
-          }
-          showToast({ type: 'error', message: err.message || '请求被拒绝，请重试' })
-        } else if (err.name !== 'AbortError') {
-          // No HTTP response means acceptance is unknown. Retain the local turn
-          // and query the background run instead of inviting a duplicate send.
-          setMessages(previous => previous.map(message => message.id === assistantMsgId
-            ? { ...message, isStreaming: false, streamStatus: 'error',
-              content: `❌ 请求连接中断: ${err.message || '网络连接中断'}，请检查后台任务状态。` }
-            : message))
-        }
-      }
-      if (abortControllerRef.current === controller) {
-        abortControllerRef.current = null
-        setIsGenerating(false)
-        if (!rejected && !accepted && isCurrentBotRequest(botId, requestEpoch)) scheduleStreamRecovery(botId, requestEpoch)
-      }
-      void fetchActiveRuns()
-      return accepted
-    }
-  }
-
-  const handleStopGeneration = async () => {
-    if (!isCurrentPanel() || !activeBotId || isStopping || historyDeleteControllerRef.current) return
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    const requestToken = getAccessToken()
-    const messageId = [...messages].reverse().find(message => message.isStreaming)?.id
-    setIsStopping(true)
-    invalidateHistoryRequests()
-    invalidateInteractionRequests()
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort()
-      abortControllerRef.current = null
-    }
-    setIsGenerating(false)
-    try {
-      const response = await fetch(`/api/agent/bots/${botId}/stop`, { method: 'POST' })
-      const data = await response.json().catch(() => ({}))
-      if (!response.ok) {
-        throw new Error(typeof data.detail === 'string' ? data.detail : `停止请求失败 (HTTP ${response.status})`)
-      }
-      if (!isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken()) return
-      markActiveRunChange(botId)
-      const knownRunId = activeRunsMap[botId]?.run_id
-      setActiveRunsMap(previous => {
-        const currentRunId = previous[botId]?.run_id
-        if (!currentRunId) return previous
-        if (knownRunId && currentRunId !== knownRunId && !knownRunId.startsWith('run-')) return previous
-        lastTerminalRunRef.current[botId] = currentRunId
-        const next = { ...previous }
-        delete next[botId]
-        return next
-      })
-      setMessages(previous => previous.map(message => message.id === messageId
-        || message.questionCards?.some(question => question.status === 'pending')
-        || message.pendingApproval && !message.pendingApproval.decision
-        ? { ...message, isStreaming: false, streamStatus: 'done',
-          pendingApproval: message.pendingApproval?.decision ? message.pendingApproval : undefined,
-          questionCards: closePendingQuestions(message.questionCards, data.success ? 'cancelled' : 'closed'),
-          codeBlocks: message.codeBlocks?.map(code => code.status === 'running' ? { ...code, status: 'error' as const } : code) }
-        : message))
-      showToast({ type: 'info', message: data.success ? '已中断智能体执行' : '当前任务已结束' }, 2000)
-    } catch (error: any) {
-      if (isCurrentBotRequest(botId, requestEpoch) && requestToken === getAccessToken()) {
-        showToast({ type: 'error', message: `${error.message || '停止请求失败'}，任务可能仍在后台运行` })
-        await loadBotHistory(botId, requestEpoch)
-      }
-    } finally {
-      if (isCurrentBotRequest(botId, requestEpoch) && requestToken === getAccessToken()) setIsStopping(false)
-      void fetchActiveRuns()
-    }
-  }
-
-  const handleClearHistory = async () => {
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    if (!isCurrentBotRequest(botId, requestEpoch) || historyDeleteControllerRef.current) return
-    if (!confirm('确定清空当前智能体的会话历史吗？记忆和技能将被保留。')) return
-    const controller = new AbortController()
-    historyDeleteControllerRef.current = controller
-    setIsClearingHistory(true)
-    invalidateHistoryRequests()
-    try {
-      const response = await fetch(`/api/agent/bots/${botId}/history`, { method: 'DELETE', signal: controller.signal })
-      if (!response.ok) {
-        const error = await response.json().catch(() => ({}))
-        throw new Error(typeof error.detail === 'string' ? error.detail : `清空会话失败 (HTTP ${response.status})`)
-      }
-      if (!isCurrentBotRequest(botId, requestEpoch) || historyDeleteControllerRef.current !== controller) return
-      invalidateHistoryRequests()
-      invalidateInteractionRequests()
-      abortControllerRef.current?.abort()
-      abortControllerRef.current = null
-      setIsGenerating(false)
-      markActiveRunChange(botId)
-      const knownRunId = activeRunsMap[botId]?.run_id
-      setActiveRunsMap(previous => {
-        const currentRunId = previous[botId]?.run_id
-        if (!currentRunId) return previous
-        if (knownRunId && currentRunId !== knownRunId && !knownRunId.startsWith('run-')) return previous
-        lastTerminalRunRef.current[botId] = currentRunId
-        const next = { ...previous }
-        delete next[botId]
-        return next
-      })
-      revokeDetachedPreviewUrls([])
-      setMessages([])
-      setHasMoreHistory(false)
-      setTotalHistoryCount(0)
-      showToast({ type: 'success', message: '会话已清空' }, 2000)
-    } catch (error: any) {
-      if (isCurrentBotRequest(botId, requestEpoch) && error.name !== 'AbortError') {
-        showToast({ type: 'error', message: error.message || '清空会话失败' })
-      }
-    } finally {
-      if (historyDeleteControllerRef.current === controller) {
-        historyDeleteControllerRef.current = null
-        if (isCurrentBotRequest(botId, requestEpoch)) setIsClearingHistory(false)
-      }
     }
   }
 
@@ -2245,149 +1063,6 @@ export const AgentPanel: React.FC = () => {
     } finally {
       setIsDeletingBot(false)
     }
-  }
-
-  // 渲染包含智能体名称/协同的用户发言气泡 (支持自然语言及 @ 智能体)
-  const renderUserContentWithMentions = (content: string, allBots: BotSummary[]) => {
-    if (!content) return null
-    // 过滤出有实际名字的智能体（长度>=2），按名称长度降序排列优先匹配长词
-    const botNames = allBots
-      .map((b) => b.name)
-      .filter((n) => n && n.length >= 2)
-      .sort((a, b) => b.length - a.length)
-
-    if (botNames.length === 0) return content
-
-    // 匹配 @智能体名称 或 直接出现的智能体名称
-    const escaped = botNames.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
-    const regex = new RegExp(`(@?(?:${escaped}))`, 'g')
-    const parts = content.split(regex)
-
-    return parts.map((part, i) => {
-      const cleanName = part.startsWith('@') ? part.slice(1) : part
-      const matchedBot = allBots.find((b) => b.name === cleanName)
-      if (matchedBot && cleanName) {
-        return (
-          <span
-            key={i}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md font-bold text-blue-900 bg-white/95 dark:bg-slate-900/90 dark:text-blue-300 text-[11px] shadow-2xs mx-0.5 align-baseline"
-          >
-            <span>{matchedBot.avatar || '🤖'}</span>
-            <span>{part.startsWith('@') ? part : `@${matchedBot.name}`}</span>
-          </span>
-        )
-      }
-      return <span key={i}>{part}</span>
-    })
-  }
-
-  // 键盘与输入管理：支持 @ 触发智能体协同下拉选择
-  const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const val = e.target.value
-    setInputMessage(val)
-    setIsSlashMenuOpen(!pendingQuestion && !isGenerating && commandQuery(val) !== null)
-    setSelectedSlashIndex(0)
-
-    const cursorPos = e.target.selectionStart || val.length
-    const textBeforeCursor = val.slice(0, cursorPos)
-    const match = textBeforeCursor.match(/@([^\s@]*)$/)
-    if (match) {
-      setMentionFilter(match[1])
-      setIsMentionDropdownOpen(true)
-      setSelectedMentionIndex(0)
-    } else {
-      setIsMentionDropdownOpen(false)
-    }
-  }
-
-  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return
-    if (isSlashMenuOpen && !pendingQuestion && !isGenerating) {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        setIsSlashMenuOpen(false)
-        return
-      }
-      if (filteredSlashCommands.length > 0) {
-        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-          e.preventDefault()
-          setSelectedSlashIndex(index => (index + (e.key === 'ArrowDown' ? 1 : -1) + filteredSlashCommands.length) % filteredSlashCommands.length)
-          return
-        }
-        if (e.key === 'Enter' || e.key === 'Tab') {
-          e.preventDefault()
-          handleSelectSlashCommand(filteredSlashCommands[selectedSlashIndex] || filteredSlashCommands[0])
-          return
-        }
-      }
-    }
-    if (isMentionDropdownOpen && filteredMentionBots.length > 0) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault()
-        setSelectedMentionIndex((prev) => (prev + 1) % filteredMentionBots.length)
-        return
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        setSelectedMentionIndex((prev) => (prev - 1 + filteredMentionBots.length) % filteredMentionBots.length)
-        return
-      }
-      if (e.key === 'Enter' || e.key === 'Tab') {
-        e.preventDefault()
-        handleSelectMentionBot(filteredMentionBots[selectedMentionIndex] || filteredMentionBots[0])
-        return
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        setIsMentionDropdownOpen(false)
-        return
-      }
-    }
-
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault()
-      void handleComposerSubmit()
-    }
-  }
-
-  // While the agent waits on a question, the composer answers it instead of
-  // starting a new turn (which would stop the waiting run).
-  const handleComposerSubmit = async () => {
-    if (!isCurrentPanel() || isStopping || historyDeleteControllerRef.current) return
-    if (!pendingQuestion) {
-      handleSendMessage()
-      return
-    }
-    const text = inputMessage.trim()
-    const draft = inputMessage
-    const botId = activeBotId
-    const requestEpoch = botRequestEpochRef.current
-    if (!text || submittingQuestionId) return
-    if (attachedFiles.length > 0) {
-      showToast({ type: 'info', message: '回复提问时不能附带文件，请先移除附件' })
-      return
-    }
-    if (await handleQuestionResponse(pendingQuestion, 'reply', { text }) && isCurrentBotRequest(botId, requestEpoch)) {
-      setInputMessage(current => current === draft ? '' : current)
-    }
-  }
-
-  const handleSelectMentionBot = (bot: BotSummary) => {
-    const textarea = textareaRef.current
-    const cursorPos = textarea?.selectionStart ?? inputMessage.length
-    const textBeforeCursor = inputMessage.slice(0, cursorPos)
-    const textAfterCursor = inputMessage.slice(cursorPos)
-    const replacedBefore = textBeforeCursor.replace(/@([^\s@]*)$/, `@${bot.name} `)
-    const nextVal = replacedBefore + textAfterCursor
-    setInputMessage(nextVal)
-    setIsMentionDropdownOpen(false)
-    setTimeout(() => {
-      if (textarea) {
-        textarea.focus()
-        const newPos = replacedBefore.length
-        textarea.setSelectionRange(newPos, newPos)
-      }
-    }, 10)
   }
 
   const handleRefreshSuggestedPrompts = async () => {
@@ -3091,328 +1766,30 @@ export const AgentPanel: React.FC = () => {
                 </div>
               )}
 
-              {messages.map((msg) => {
-              const isUser = msg.role === 'user'
-
-              return isUser ? (
-                /* 用户消息：无头像、无名字，纯粹极简右侧气泡，移动划过时才展示操作 */
-                <div
-                  key={msg.id}
-                  className="flex flex-col items-end w-full max-w-4xl mx-auto px-2 sm:px-4 group"
-                >
-                  <div className="max-w-2xl p-3.5 rounded-2xl bg-blue-600 text-white text-xs leading-relaxed shadow-sm text-left select-text whitespace-pre-wrap">
-                    {/* 消息附带的文档/图片展示 */}
-                    {msg.attachments && msg.attachments.length > 0 && (
-                      <div className="mb-2 space-y-1.5 not-prose">
-                        {msg.attachments.map((att, attIdx) => (
-                          <div
-                            key={att.id || attIdx}
-                            className="flex items-center gap-2.5 p-2 rounded-xl bg-blue-700/70 border border-blue-400/40 text-white"
-                          >
-                            {att.data_url || (att.category === 'image' && att.url) ? (
-<AuthenticatedImage
-                                src={att.data_url || att.url}
-                                alt={att.name}
-                                onClick={() => setPreviewImage({ url: att.url || att.data_url || '', name: att.name })}
-                                className="w-10 h-10 object-cover rounded-lg border border-white/20 shrink-0 bg-black/10 cursor-zoom-in hover:opacity-85 hover:border-white/50 transition-all"
-                                title="点击查看原图"
-                              />
-                            ) : (
-                              <div className="w-8 h-8 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
-                                {getAttachmentIcon(att.category, att.type)}
-                              </div>
-                            )}
-                            <div className="flex-1 min-w-0">
-                              <div className="text-xs font-semibold truncate" title={att.name}>
-                                {att.name}
-                              </div>
-                              <div className="text-[10px] text-blue-200 truncate">
-                                {att.type?.toUpperCase()} · {att.size_formatted || `${Math.round(att.size / 1024)} KB`}
-                              </div>
-                            </div>
-                            {att.url && (
-                              <a
-                                href={att.url}
-                                target="_blank"
-                                rel="noreferrer"
-                                download={att.name}
-                                className="p-1 rounded-lg hover:bg-white/20 text-white/80 hover:text-white transition-colors"
-                                title="查看或下载文件"
-                              >
-                                <Download className="h-3.5 w-3.5" />
-                              </a>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {msg.metadata?.command && (
-                      <div className="mb-2 text-[11px] text-blue-100" title={msg.metadata.command.version}>
-                        {msg.metadata.command.kind === 'skill' ? '技能包' : 'MCP 提示'} · {msg.metadata.command.name} · 版本 {msg.metadata.command.version.slice(0, 8)}
-                      </div>
-                    )}
-                    {renderUserContentWithMentions(msg.content, bots)}
-                  </div>
-
-                  {/* ChatGPT 风格 Hover 悬浮操作栏：默认隐藏不占界面，鼠标划过消息时平滑淡入 */}
-                  <div className="flex items-center gap-1.5 mt-1 mr-1 text-[11px] text-slate-400 opacity-0 group-hover:opacity-100 transition-opacity duration-150 select-none">
-                    {msg.timestamp && (
-                      <span className="text-[10px] text-slate-400/70 mr-1 font-mono">
-                        {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                      </span>
-                    )}
-                    <button
-                      onClick={() => copyToClipboard(msg.content, `${msg.id}-user-copy`)}
-                      className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors cursor-pointer"
-                      title="复制消息内容"
-                    >
-                      {copiedCodeId === `${msg.id}-user-copy` ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-500" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                    <button
-                      onClick={() => handleEditUserMessage(msg)}
-                      className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors cursor-pointer"
-                      title="编辑并重新发送"
-                    >
-                      <Edit3 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                /* 智能体消息：无头像、无名字，全宽优雅自适应阅读流 */
-                <div
-                  key={msg.id}
-                  className="w-full max-w-4xl mx-auto px-2 sm:px-4 space-y-2 text-left min-w-0 group"
-                >
-                  {(() => {
-                    const run = buildAgentRunFromMessage({
-                      thought: msg.thought,
-                      codeBlocks: msg.codeBlocks,
-                      executionLogs: msg.executionLogs,
-                      toolCalls: msg.toolCalls,
-                      metadata: msg.metadata,
-                      orchestrations: msg.orchestrations || msg.metadata?.orchestrations,
-                      isStreaming: msg.isStreaming,
-                      streamStatus: msg.streamStatus,
-                      currentStep: msg.currentStep,
-                      elapsedSeconds: msg.elapsedSeconds,
-                    })
-
-                    const hasExecutionRun = Boolean(
-                      run.planning ||
-                        run.steps.length > 0 ||
-                        run.verification ||
-                        (run.orchestrations && run.orchestrations.length > 0) ||
-                        (msg.thought && msg.thought.trim())
-                    )
-
-                    return (
-                      <>
-                        {/* 会话内嵌执行轨迹 (第一级概览 + 第二级步骤 + 第三级技术按需展开) */}
-                        {hasExecutionRun && (
-                          <AgentExecutionRun
-                            run={run}
-                            isStreaming={Boolean(msg.isStreaming && msg.streamStatus !== 'answering')}
-                            currentStreamingStep={msg.currentStep || 1}
-                            streamingStage={msg.streamStatus === 'thinking' ? 'thinking' : 'executing'}
-                            onCopyText={copyToClipboard}
-                            copiedId={copiedCodeId}
-                          />
-                        )}
-
-                        {msg.isStreaming && activeBotId && activeRunsMap[activeBotId]?.status === 'running' && (
-                          <McpActivityInbox key={activeRunsMap[activeBotId].run_id} botId={activeBotId} runId={activeRunsMap[activeBotId].run_id} />
-                        )}
-
-                        {/* 人机协同高危操作安全门禁卡片 (Consent Gate) */}
-                        {msg.pendingApproval && (
-                          <ConsentGateCard
-                            approval={msg.pendingApproval}
-                            onOpenExtensions={(connectionId) => setExtensionDialog({ connectionId })}
-                            onDecide={(decision) => handleApprovalDecision(msg.pendingApproval!.approval_id, decision)}
-                            isResolving={isStopping || isClearingHistory || isResolvingApproval === msg.pendingApproval.approval_id}
-                          />
-                        )}
-
-                        {applyQuestionFollowups(msg.questionCards ?? interactionsFromMetadata(msg.metadata),
-                          msg.metadata?.persisted_message_id || msg.id, messages).map((question) => (
-                          <AgentQuestionCard
-                            key={question.question_id}
-                            question={question}
-                            onSubmit={(answers) => void handleQuestionResponse(question, 'answer', { answers })}
-                            onSkip={() => void handleQuestionResponse(question, 'skip')}
-                            onAnswerLater={(answers) => handleSendMessage(lateAnswerMessage(question.questions, answers), {
-                              message_id: msg.metadata?.persisted_message_id || msg.id, question_id: question.question_id, answers,
-                            })}
-                            canAnswerLater={!isBotBusy && !isClearingHistory && msg.id === lastAssistantMessageId}
-                            isSubmitting={isStopping || isClearingHistory || submittingQuestionId === question.question_id}
-                          />
-                        ))}
-
-                        {/* 最终业务回复正文 */}
-                        {(msg.content || msg.streamStatus === 'answering') && (
-                          <div className="min-w-0 max-w-full">
-                            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs leading-relaxed text-slate-800 dark:text-slate-100 shadow-xs relative min-w-0 max-w-full">
-                              {msg.content ? (
-                                <div className="relative">
-                                  <MarkdownView content={msg.content} />
-                                  {msg.isStreaming && msg.streamStatus === 'answering' && (
-                                    <span className="inline-block w-2 h-4 bg-blue-500 dark:bg-blue-400 animate-pulse ml-1 align-middle rounded-xs" />
-                                  )}
-                                </div>
-                              ) : (
-                                <div className="flex items-center gap-2 text-slate-400 text-xs py-1">
-                                  <Sparkles className="h-3.5 w-3.5 animate-spin text-blue-500" />
-                                  <span>正在流式组织最终专业回复...</span>
-                                </div>
-                              )}
-
-                              {/* 产出物与生成文件一键下载中心 (Artifacts & Output Files Hub) */}
-                              {msg.attachments && msg.attachments.length > 0 && (
-                                <div className="mt-3.5 pt-3 border-t border-slate-100 dark:border-slate-800/80 not-prose">
-                                  <div className="flex items-center justify-between mb-2">
-                                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-                                      <FolderArchive className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                                      <span>本次生成产出物 ({msg.attachments.length})</span>
-                                    </div>
-                                    {msg.attachments.length > 1 && (
-                                      <button
-                                        type="button"
-                                        onClick={handleExportAllFiles}
-                                        className="text-[10px] text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 cursor-pointer"
-                                        title="打包下载全部生成文件为 ZIP"
-                                      >
-                                        <Archive className="h-3 w-3" />
-                                        <span>打包下载全部 (.zip)</span>
-                                      </button>
-                                    )}
-                                  </div>
-                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                    {msg.attachments.map((att, attIdx) => {
-                                      const dlUrl = att.url
-                                        ? att.url.includes('?')
-                                          ? `${att.url}&download=true`
-                                          : `${att.url}?download=true`
-                                        : '#'
-                                      return (
-                                        <div
-                                          key={att.id || attIdx}
-                                          className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-slate-50/90 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 hover:border-blue-300 dark:hover:border-blue-700 transition-all group/att shadow-2xs"
-                                        >
-                                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                            <div className="w-8 h-8 rounded-lg bg-blue-100/70 dark:bg-blue-950/80 border border-blue-200 dark:border-blue-800 flex items-center justify-center shrink-0">
-                                              {getAttachmentIcon(att.category, att.type)}
-                                            </div>
-                                            <div className="min-w-0 flex-1">
-                                              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate" title={att.name}>
-                                                {att.name}
-                                              </div>
-                                              <div className="text-[10px] text-slate-400 flex items-center gap-1.5 mt-0.5 font-mono">
-                                                <span>{att.type?.toUpperCase()}</span>
-                                                <span>·</span>
-                                                <span>{att.size_formatted || `${Math.round(att.size / 1024)} KB`}</span>
-                                              </div>
-                                            </div>
-                                          </div>
-                                          <div className="flex items-center gap-1 shrink-0">
-                                            {att.category === 'image' && (
-                                              <button
-                                                type="button"
-                                                onClick={() => setPreviewImage({ url: att.url || att.data_url || '', name: att.name })}
-                                                className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-blue-600 transition-colors cursor-pointer"
-                                                title="预览原图"
-                                              >
-                                                <Eye className="h-3.5 w-3.5" />
-                                              </button>
-                                            )}
-                                            <a
-                                              href={dlUrl}
-                                              download={att.name}
-                                              target="_blank"
-                                              rel="noreferrer"
-                                              className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-medium shadow-xs transition-colors cursor-pointer no-underline"
-                                              title="点击立即下载该文件"
-                                            >
-                                              <Download className="h-3 w-3" />
-                                              <span>下载</span>
-                                            </a>
-                                          </div>
-                                        </div>
-                                      )
-                                    })}
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-
-                            {/* ChatGPT 风格底部操作栏：默认隐藏，鼠标移动到消息上才显示，避免UI复杂 */}
-                            {!msg.isStreaming && msg.content && (
-                              <div className="flex items-center justify-between text-[11px] text-slate-400 select-none mt-1.5 px-1 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
-                                <div className="flex items-center gap-1">
-                                  <button
-                                    onClick={() => copyToClipboard(msg.content, `${msg.id}-answer`)}
-                                    className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
-                                    title="复制回答"
-                                  >
-                                    {copiedCodeId === `${msg.id}-answer` ? (
-                                      <span className="flex items-center gap-1 text-emerald-600 font-medium text-[10px]">
-                                        <Check className="h-3.5 w-3.5 text-emerald-500" />
-                                        <span>已复制</span>
-                                      </span>
-                                    ) : (
-                                      <Copy className="h-3.5 w-3.5" />
-                                    )}
-                                  </button>
-
-                                  {msg.id === lastAssistantMessageId && <button
-                                    onClick={() => handleRegenerate(msg.id)}
-                                    disabled={isBotBusy || isClearingHistory}
-                                    className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
-                                    title="重新生成回答"
-                                  >
-                                    <RotateCcw className="h-3.5 w-3.5" />
-                                  </button>}
-                                </div>
-
-                                <div className="font-mono text-[10px] text-slate-400 flex items-center gap-1.5 flex-wrap">
-                                  {msg.metadata?.metrics ? (
-                                    <>
-                                      <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
-                                        ⏱️ {msg.metadata.metrics.elapsed_seconds}s
-                                      </span>
-                                      <span
-                                        className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-help"
-                                        title={`输入 Token: ${msg.metadata.metrics.input_tokens} · 输出 Token: ${msg.metadata.metrics.output_tokens}`}
-                                      >
-                                        🔢 {msg.metadata.metrics.total_tokens} tokens
-                                      </span>
-                                      {msg.metadata.metrics.code_executions > 0 && (
-                                        <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400">
-                                          💻 {msg.metadata.metrics.code_executions}次执行
-                                        </span>
-                                      )}
-                                      <span className="text-slate-400">{msg.metadata.metrics.model || activeBot?.model_override?.model_name || llmConfig.model_name}</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <span>{activeBot?.model_override?.model_name || llmConfig.model_name || 'deepseek-chat'}</span>
-                                      {msg.elapsedSeconds ? <span>· 耗时 {msg.elapsedSeconds}s</span> : null}
-                                    </>
-                                  )}
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </>
-                    )
-                  })()}
-                </div>
-              )
-            })}
+              <AgentChatMessages
+                messages={messages}
+                bots={bots}
+                activeBotId={activeBotId}
+                activeRun={activeRunsMap[activeBotId]}
+                modelName={activeBot?.model_override?.model_name || llmConfig.model_name}
+                lastAssistantMessageId={lastAssistantMessageId}
+                isBotBusy={isBotBusy}
+                isStopping={isStopping}
+                isClearingHistory={isClearingHistory}
+                isResolvingApproval={isResolvingApproval}
+                submittingQuestionId={submittingQuestionId}
+                copiedCodeId={copiedCodeId}
+                copyToClipboard={copyToClipboard}
+                getAttachmentIcon={getAttachmentIcon}
+                setPreviewImage={setPreviewImage}
+                handleEditUserMessage={handleEditUserMessage}
+                handleRegenerate={handleRegenerate}
+                handleExportAllFiles={handleExportAllFiles}
+                onOpenExtensions={(connectionId) => setExtensionDialog({ connectionId })}
+                handleApprovalDecision={handleApprovalDecision}
+                handleQuestionResponse={handleQuestionResponse}
+                handleSendMessage={handleSendMessage}
+              />
             </>
           )}
           {activeBotId && activeRunsMap[activeBotId]?.status === 'running' && <McpInputInbox key={activeBotId} botId={activeBotId} runId={activeRunsMap[activeBotId]?.run_id} />}
@@ -3591,14 +1968,7 @@ export const AgentPanel: React.FC = () => {
               {/* 快捷输入 @ 协同指挥按钮 */}
               <button
                 type="button"
-                onClick={() => {
-                  const textBefore = inputMessage.endsWith(' ') || !inputMessage ? inputMessage : inputMessage + ' '
-                  setInputMessage(textBefore + '@')
-                  setMentionFilter('')
-                  setIsMentionDropdownOpen(true)
-                  setSelectedMentionIndex(0)
-                  setTimeout(() => textareaRef.current?.focus(), 10)
-                }}
+                onClick={handleStartMention}
                 title="协同指挥其他智能体 (@)"
                 className="h-8.5 px-2 rounded-xl text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-1 text-xs font-medium cursor-pointer shrink-0"
               >
@@ -3648,286 +2018,90 @@ export const AgentPanel: React.FC = () => {
         </div>
       </section>
 
-      {/* 3. 右侧抽屉 / 看板：智能体资产与自我进化 (提示词准则、技能库、记忆、模型) */}
-      <AnimatePresence>
-        {isDrawerOpen && (
-          <>
-            {/* 紧凑/移动端屏幕下的背景遮罩 (点击自动关闭，防止挤压会话窗口) */}
-            {isCompact && (
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.15 }}
-                onClick={() => setIsDrawerOpen(false)}
-                className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-40"
-              />
-            )}
-            <motion.aside
-              initial={isCompact ? { x: '100%' } : { width: 0, opacity: 0 }}
-              animate={isCompact ? { x: 0 } : { width: Math.min(640, windowWidth * 0.4), opacity: 1 }}
-              exit={isCompact ? { x: '100%' } : { width: 0, opacity: 0 }}
-              transition={isCompact ? { type: 'spring', damping: 25, stiffness: 250 } : { duration: 0.2 }}
-              className={`${
-                isCompact
-                  ? 'fixed inset-y-0 right-0 z-50 w-full sm:w-[580px] lg:w-[680px] max-w-[95vw] shadow-2xl'
-                  : 'relative z-20 shrink-0 shadow-xl'
-              } border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col h-full overflow-hidden`}
-            >
-              {/* 抽屉头部 */}
-              <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-950/50">
-                <div className="flex items-center gap-2">
-                  <div className="w-6 h-6 rounded-lg bg-blue-500/10 flex items-center justify-center text-blue-600 dark:text-blue-400">
-                    <Settings className="h-3.5 w-3.5" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                      <span>智能体设置</span>
-                    </div>
-                    <div className="text-[10px] text-slate-400">
-                      人设设定 · 准则与技能 · 记忆与知识库挂载
-                    </div>
-                  </div>
-                </div>
-                <button
-                  onClick={() => setIsDrawerOpen(false)}
-                  className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 rounded-md cursor-pointer text-base leading-none"
-                  title="关闭设置"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              {activeBot?.visibility === 'public' && (
-                <p className="px-3 pt-3 text-xs text-slate-500 dark:text-slate-400">
-                  共享助手人设；对话、偏好记忆、技能、文件与知识库仅属于当前用户。共享准则由对应范围的管理员显式维护。
-                </p>
-              )}
-
-              {isAdminUser && activeBot && activeBot.visibility !== 'public' && (
-                <div className="mx-3 mt-3 rounded-lg border border-amber-200 bg-amber-50 p-2.5 dark:border-amber-800 dark:bg-amber-950/30">
-                  <div className="mb-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                    {activeBot.owner_id ? '智能体所有权重新转移' : '历史智能体所有权迁移'}
-                  </div>
-                  {activeBot.owner_id && (
-                    <div className="mb-1.5 text-[11px] text-amber-700 dark:text-amber-400">
-                      当前所有者：<span className="font-mono">{activeBot.owner_id}</span>
-                    </div>
-                  )}
-                  <div className="mb-1.5 text-[11px] text-amber-700 dark:text-amber-400">
-                    当前身份：<span className="font-mono">{currentIdentity.subject || '加载中'}</span>
-                    {currentIdentity.authMode === 'local' && '。本地模式填 local；所有浏览器共享此开发身份。'}
-                  </div>
-                  <div className="flex gap-1.5">
-                    <input
-                      value={ownershipSubject}
-                      onChange={(event) => setOwnershipSubject(event.target.value)}
-                      placeholder="输入目标用户 subject"
-                      className="min-w-0 flex-1 rounded-md border border-amber-200 bg-white px-2 py-1 text-[11px] dark:border-amber-700 dark:bg-slate-900"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setOwnershipSubject(currentIdentity.subject)}
-                      disabled={!currentIdentity.subject}
-                      className="shrink-0 rounded-md border border-amber-200 px-2 py-1 text-[11px] disabled:opacity-50 dark:border-amber-700"
-                    >
-                      使用当前身份
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleTransferOwnership}
-                      disabled={!ownershipSubject.trim()}
-                      className="rounded-md bg-amber-600 px-2 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
-                    >
-                      {activeBot.owner_id ? '重新转移' : '转移'}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Tab 切换栏 (6个 Tab: 人设设定、强化准则、自编技能、长期记忆、文件产出、企业知识库) */}
-            <div className="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-1 text-xs overflow-x-auto scrollbar-none">
-              <button
-                onClick={() => setActiveTab('prompt')}
-                className={`flex-1 min-w-[70px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                  activeTab === 'prompt'
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                    : 'text-slate-500 hover:text-slate-700'
-                }`}
-                title="查看与编辑人设、实时组装提示词与智能体档案"
-              >
-                <FileText className="h-3 w-3 shrink-0" />
-                <span>设定</span>
-              </button>
-
-              <button
-                onClick={() => setActiveTab('guidelines')}
-                className={`flex-1 min-w-[76px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                  activeTab === 'guidelines'
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                    : 'text-slate-500 hover:text-slate-700'
-                }`}
-              >
-                <Shield className="h-3 w-3 shrink-0" />
-                <span>准则 ({activeBot?.learned_guidelines?.length || 0})</span>
-              </button>
-
-              <button
-                onClick={() => setActiveTab('skills')}
-                className={`flex-1 min-w-[76px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                  activeTab === 'skills'
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                    : 'text-slate-500 hover:text-slate-700'
-                }`}
-              >
-                <Zap className="h-3 w-3 shrink-0" />
-                <span>技能 ({activeBot?.script_skills?.length || 0})</span>
-              </button>
-
-              <button
-                onClick={() => setActiveTab('memory')}
-                className={`flex-1 min-w-[76px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                  activeTab === 'memory'
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                    : 'text-slate-500 hover:text-slate-700'
-                }`}
-              >
-                <Brain className="h-3 w-3 shrink-0" />
-                <span>记忆 ({activeBot?.memories?.length || 0})</span>
-              </button>
-
-              <button
-                onClick={() => {
-                  setActiveTab('files')
-                  fetchBotFiles()
-                }}
-                className={`flex-1 min-w-[76px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                  activeTab === 'files'
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                    : 'text-slate-500 hover:text-slate-700'
-                }`}
-                title="查看与管理该智能体处理过的所有文件与产出物"
-              >
-                <FolderArchive className="h-3 w-3 shrink-0" />
-                <span>文件 ({activeBot?.files_count ?? botFiles.length})</span>
-              </button>
-
-              <button
-                onClick={() => {
-                  setActiveTab('knowledge')
-                  fetchKnowledgeDocs()
-                }}
-                className={`flex-1 min-w-[82px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                  activeTab === 'knowledge'
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                    : 'text-slate-500 hover:text-slate-700'
-                }`}
-                title="挂载业务规范文档与排障手册 (Lightweight RAG)"
-              >
-                <BookOpen className="h-3 w-3" />
-                <span>知识库 ({knowledgeDocs.length})</span>
-              </button>
-            </div>
-
-            {/* Tab 内容区 */}
-            {/* Tab 内容区 */}
-            <div className="flex-1 overflow-y-auto p-3 text-xs space-y-3">
-              {activeTab === 'prompt' && (
-                <AgentPromptTab
-                  key={activeBotId}
-                  activeBot={activeBot}
-                  llmConfig={llmConfig}
-                  botFilesCount={botFiles.length}
-                  onSaveBasePrompt={handleSaveBasePrompt}
-                  isSavingBasePrompt={isSavingBasePrompt}
-                  onOpenEditProfileModal={handleOpenEditProfileModal}
-                  onOpenModelModal={() => setIsModelModalOpen(true)}
-                  onDeleteActiveBot={handleDeleteActiveBot}
-                  onDeleteGuideline={handleDeleteGuideline}
-                  onDeleteMemory={handleDeleteMemory}
-                  onInspectSkill={(s) => {
-                    setInspectingSkill(s)
-                    setIsSkillModalOpen(true)
-                  }}
-                  showToast={showToast}
-                />
-              )}
-
-              {activeTab === 'guidelines' && (
-                <AgentGuidelinesTab
-                  guidelines={activeBot?.learned_guidelines || []}
-                  isPublicBot={activeBot?.visibility === 'public'}
-                  canEdit={Boolean(activeBot?.permissions?.can_edit_definition)}
-                  onDeleteGuideline={handleDeleteGuideline}
-                />
-              )}
-
-              {activeTab === 'skills' && (
-                <AgentSkillsTab
-                  scriptSkills={activeBot?.script_skills || []}
-                  isPublicBot={activeBot?.visibility === 'public'}
-                  onInspectScriptSkill={(s) => {
-                    setInspectingSkill(s)
-                    setIsSkillModalOpen(true)
-                  }}
-                  onDeleteScriptSkill={setDeletingScriptSkill}
-                  botId={activeBotId}
-                  refreshKey={packagesRefresh}
-                  onOpenPackages={packageId => setExtensionDialog({ tab: 'skill_package', packageId })}
-                  onEditScriptSkill={skill => { setEditingScriptSkill(skill); setIsSaveSkillModalOpen(true) }}
-                  onPackageDraft={skill => void generatePackageDraft(skill)}
-                  onCreateScriptSkill={() => {
-                    setEditingScriptSkill(null)
-                    setIsSaveSkillModalOpen(true)
-                  }}
-                  onRunScriptSkill={(name) => handleSendMessage(`请运行脚本技能 ${name}`)}
-                />
-              )}
-
-              {activeTab === 'memory' && (
-                <AgentMemoryTab
-                  memories={activeBot?.memories || []}
-                  onDeleteMemory={handleDeleteMemory}
-                />
-              )}
-
-              {activeTab === 'files' && (
-                <FilesTab
-                  botFiles={botFiles}
-                  isLoadingFiles={isLoadingFiles}
-                  isCleaningFiles={isCleaningFiles}
-                  onCleanupOrphanFiles={handleCleanupOrphanFiles}
-                  onExportAllFiles={handleExportAllFiles}
-                  onDeleteBotFile={handleDeleteBotFile}
-                  onPreviewImage={setPreviewImage}
-                  getAttachmentIcon={getAttachmentIcon}
-                />
-              )}
-
-              {activeTab === 'knowledge' && (
-                <AgentKnowledgeTab
-                  activeBotId={activeBotId}
-                  isPublicBot={activeBot?.visibility === 'public'}
-                  knowledgeDocs={knowledgeDocs}
-                  isLoadingKnowledge={isLoadingKnowledge}
-                  isUploadingKnowledge={isUploadingKnowledge}
-                  isSearchingKnowledge={isSearchingKnowledge}
-                  knowledgeSearchQuery={knowledgeSearchQuery}
-                  setKnowledgeSearchQuery={setKnowledgeSearchQuery}
-                  knowledgeSearchResults={knowledgeSearchResults}
-                  hasSearchedKnowledge={hasSearchedKnowledge}
-                  knowledgeFileInputRef={knowledgeFileInputRef}
-                  onUploadKnowledge={handleUploadKnowledge}
-                  onToggleKnowledgeDoc={handleToggleKnowledgeDoc}
-                  onDeleteKnowledgeDoc={handleDeleteKnowledgeDoc}
-                  onTestSearchKnowledge={handleTestSearchKnowledge}
-                />
-              )}
-            </div>
-          </motion.aside>
-        </>
-        )}
-      </AnimatePresence>
+      <AgentAssetDrawer
+        isDrawerOpen={isDrawerOpen}
+        onClose={() => setIsDrawerOpen(false)}
+        windowWidth={windowWidth}
+        activeTab={activeTab}
+        onSelectTab={(tab) => {
+          setActiveTab(tab)
+          if (tab === 'files') void fetchBotFiles()
+          if (tab === 'knowledge') void fetchKnowledgeDocs()
+        }}
+        activeBotId={activeBotId}
+        activeBot={activeBot}
+        isAdminUser={isAdminUser}
+        currentIdentity={currentIdentity}
+        ownershipSubject={ownershipSubject}
+        setOwnershipSubject={setOwnershipSubject}
+        handleTransferOwnership={handleTransferOwnership}
+        prompt={{
+          activeBot,
+          llmConfig,
+          botFilesCount: botFiles.length,
+          onSaveBasePrompt: handleSaveBasePrompt,
+          isSavingBasePrompt,
+          onOpenEditProfileModal: handleOpenEditProfileModal,
+          onOpenModelModal: () => setIsModelModalOpen(true),
+          onDeleteActiveBot: handleDeleteActiveBot,
+          onDeleteGuideline: handleDeleteGuideline,
+          onDeleteMemory: handleDeleteMemory,
+          onInspectSkill: (skill) => {
+            setInspectingSkill(skill)
+            setIsSkillModalOpen(true)
+          },
+          showToast,
+        }}
+        skills={{
+          scriptSkills: activeBot?.script_skills || [],
+          isPublicBot: activeBot?.visibility === 'public',
+          onInspectScriptSkill: (skill) => {
+            setInspectingSkill(skill)
+            setIsSkillModalOpen(true)
+          },
+          onDeleteScriptSkill: setDeletingScriptSkill,
+          botId: activeBotId,
+          refreshKey: packagesRefresh,
+          onOpenPackages: (packageId) => setExtensionDialog({ tab: 'skill_package', packageId }),
+          onEditScriptSkill: (skill) => {
+            setEditingScriptSkill(skill)
+            setIsSaveSkillModalOpen(true)
+          },
+          onPackageDraft: (skill) => void generatePackageDraft(skill),
+          onCreateScriptSkill: () => {
+            setEditingScriptSkill(null)
+            setIsSaveSkillModalOpen(true)
+          },
+          onRunScriptSkill: (name) => handleSendMessage(`请运行脚本技能 ${name}`),
+        }}
+        files={{
+          botFiles,
+          isLoadingFiles,
+          isCleaningFiles,
+          onCleanupOrphanFiles: handleCleanupOrphanFiles,
+          onExportAllFiles: handleExportAllFiles,
+          onDeleteBotFile: handleDeleteBotFile,
+          onPreviewImage: setPreviewImage,
+          getAttachmentIcon,
+        }}
+        knowledge={{
+          activeBotId,
+          isPublicBot: activeBot?.visibility === 'public',
+          knowledgeDocs,
+          isLoadingKnowledge,
+          isUploadingKnowledge,
+          isSearchingKnowledge,
+          knowledgeSearchQuery,
+          setKnowledgeSearchQuery,
+          knowledgeSearchResults,
+          hasSearchedKnowledge,
+          knowledgeFileInputRef,
+          onUploadKnowledge: handleUploadKnowledge,
+          onToggleKnowledgeDoc: handleToggleKnowledgeDoc,
+          onDeleteKnowledgeDoc: handleDeleteKnowledgeDoc,
+          onTestSearchKnowledge: handleTestSearchKnowledge,
+        }}
+      />
 
       {/* 二次确认删除智能体安全弹窗 */}
       {isDeleteConfirmModalOpen && activeBot && (

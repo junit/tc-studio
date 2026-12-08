@@ -1,0 +1,454 @@
+"""智能体会话、流式运行和人机协同 REST 路由。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import Response, StreamingResponse
+
+from core.agent.commands import command_catalog, resolve_command
+from core.agent.questions import QuestionValidationError, resolve_question_followup
+from core.agent.run_manager import MAX_EVENTS_PER_RUN, AgentRun
+from core.auth import CurrentUser, current_user, require_operator
+from core.extensions.store import (
+    ExtensionConflict,
+    ExtensionNotFound,
+    ExtensionPermissionError,
+)
+
+from . import agent_dependencies
+from .agent_dependencies import require_bot_access
+from .agent_schemas import (
+    ApprovalDecisionPayload,
+    ChatPayload,
+    QuestionResponsePayload,
+    TruncateHistoryPayload,
+)
+
+
+router = APIRouter()
+
+
+def _stream_run_sse(run: AgentRun):
+    """为指定 AgentRun 构造线程安全的 SSE 流式响应。"""
+
+    async def sse_event_generator():
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue(
+            maxsize=MAX_EVENTS_PER_RUN
+        )
+        subscriber, snapshot = run.register_subscriber(queue, loop)
+        try:
+            sync_payload = json.dumps({"run": snapshot}, ensure_ascii=False)
+            yield f"event: sync\ndata: {sync_payload}\n\n"
+
+            if snapshot.get("status") in ("done", "error", "stopped"):
+                event_name = "error" if snapshot.get("status") == "error" else "done"
+                yield f"event: {event_name}\ndata: {sync_payload}\n\n"
+                return
+
+            terminal_events = {"done", "error", "stopped"}
+            terminal_status = {"done", "error", "stopped"}
+
+            def render_event(event_obj: dict) -> tuple[str, str]:
+                event_name = event_obj.get("event", "message")
+                data = json.dumps(event_obj.get("data", {}), ensure_ascii=False)
+                return event_name, f"event: {event_name}\ndata: {data}\n\n"
+
+            while True:
+                try:
+                    event_obj = await asyncio.wait_for(queue.get(), timeout=1.0)
+                except TimeoutError:
+                    if run.status not in terminal_status:
+                        yield ": ping\n\n"
+                        continue
+                    snapshot = run.resync_subscriber(subscriber)
+                    sync_payload = json.dumps({"run": snapshot}, ensure_ascii=False)
+                    yield f"event: sync\ndata: {sync_payload}\n\n"
+                    event_name = "error" if snapshot["status"] == "error" else "done"
+                    yield f"event: {event_name}\ndata: {sync_payload}\n\n"
+                    return
+                else:
+                    if subscriber.needs_sync:
+                        snapshot = run.resync_subscriber(subscriber)
+                        sync_payload = json.dumps({"run": snapshot}, ensure_ascii=False)
+                        yield f"event: sync\ndata: {sync_payload}\n\n"
+                        if snapshot["status"] in terminal_status:
+                            event_name = "error" if snapshot["status"] == "error" else "done"
+                            yield f"event: {event_name}\ndata: {sync_payload}\n\n"
+                            return
+                        continue
+                    event_name, payload = render_event(event_obj)
+                    yield payload
+                    if event_name in terminal_events:
+                        break
+        finally:
+            run.unregister_subscriber(subscriber)
+
+    return StreamingResponse(
+        sse_event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/active-runs")
+def list_all_active_runs(user: CurrentUser = Depends(current_user)):
+    """查询当前用户活跃运行状态，管理员也只返回自己的运行状态。"""
+    return {
+        "active_runs": agent_dependencies.agent_run_manager.list_active_runs(
+            user.subject,
+            user.issuer,
+            user.tenant_id,
+            is_admin=user.is_admin,
+        )
+    }
+
+
+@router.get(
+    "/bots/{bot_id}/active-run",
+    dependencies=[Depends(require_bot_access)],
+)
+def get_bot_active_run(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """查询指定智能体当前是否有正在进行的会话任务。"""
+    run = agent_dependencies.agent_run_manager.get_active_run(
+        bot_id,
+        user.subject,
+        user.issuer,
+        user.tenant_id,
+    )
+    if not run:
+        return {"has_active_run": False, "run": None}
+    return {"has_active_run": True, "run": run.to_dict()}
+
+
+def _resolve_chat_command(bot_id, message, selection=None, *, replay=False):
+    try:
+        return resolve_command(
+            agent_dependencies.bot_manager,
+            bot_id,
+            message,
+            selection,
+            replay=replay,
+        )
+    except ExtensionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ExtensionNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except ExtensionPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@router.get(
+    "/bots/{bot_id}/commands",
+    dependencies=[Depends(require_bot_access)],
+)
+def available_chat_commands(bot_id: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"commands": command_catalog(agent_dependencies.bot_manager, bot_id)}
+
+
+@router.post(
+    "/bots/{bot_id}/chat",
+    dependencies=[Depends(require_bot_access)],
+)
+async def chat_with_bot_stream(
+    bot_id: str,
+    payload: ChatPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """与指定智能体进行流式对话。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+
+    message = payload.message
+    followup = None
+    if payload.question_followup and payload.command:
+        raise HTTPException(status_code=422, detail="补答使用原提问的命令，不能同时选择其他命令")
+    command = None if payload.question_followup else _resolve_chat_command(
+        bot_id,
+        message,
+        payload.command.model_dump() if payload.command else None,
+    )
+
+    raw_attachments = []
+    for attachment in payload.attachments or []:
+        item = attachment.model_dump()
+        item["path"] = ""
+        item["data_url"] = None
+        item["meta"] = None
+        raw_attachments.append(item)
+    raw_attachments = raw_attachments or None
+
+    with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+        if payload.question_followup:
+            if agent_dependencies.agent_run_manager.get_active_run(
+                bot_id,
+                user.subject,
+                user.issuer,
+                user.tenant_id,
+            ):
+                raise HTTPException(status_code=409, detail="请等待当前运行结束后补答")
+            try:
+                message, followup, recorded_command = resolve_question_followup(
+                    agent_dependencies.bot_manager.get_history(
+                        bot_id,
+                        limit=1,
+                        user_id=user.subject,
+                    ),
+                    payload.question_followup.model_dump(),
+                )
+            except QuestionValidationError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            command = (
+                _resolve_chat_command(
+                    bot_id,
+                    message,
+                    recorded_command,
+                    replay=True,
+                )
+                if recorded_command
+                else None
+            )
+        run = agent_dependencies.agent_run_manager.start_run(
+            bot_id=bot_id,
+            user_message=message,
+            engine=agent_dependencies.agent_engine,
+            bot_manager=agent_dependencies.bot_manager,
+            client_msg_id=payload.client_msg_id,
+            attachments=raw_attachments,
+            user_id=user.subject,
+            is_admin=user.is_admin,
+            is_operator=user.is_operator,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            **({"command": command} if command else {}),
+            **({"question_followup": followup} if followup else {}),
+        )
+    return _stream_run_sse(run)
+
+
+@router.post(
+    "/bots/{bot_id}/regenerate",
+    dependencies=[Depends(require_bot_access)],
+)
+async def regenerate_bot_stream(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """重新生成最后一条助手回复。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+
+    with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+        last_user = agent_dependencies.bot_manager.get_last_user_message(
+            bot_id,
+            user_id=user.subject,
+        )
+        if not last_user:
+            raise HTTPException(status_code=400, detail="当前暂无用户历史消息，无法重新生成")
+
+        recorded_command = last_user.get("metadata", {}).get("command")
+        command = (
+            _resolve_chat_command(
+                bot_id,
+                last_user.get("content", ""),
+                recorded_command,
+                replay=True,
+            )
+            if recorded_command
+            else None
+        )
+        agent_dependencies.agent_run_manager.stop_run(
+            bot_id,
+            user.subject,
+            user.issuer,
+            user.tenant_id,
+        )
+        agent_dependencies.bot_manager.pop_last_assistant_message(
+            bot_id,
+            user_id=user.subject,
+        )
+
+        attachments = last_user.get("metadata", {}).get("attachments")
+        run = agent_dependencies.agent_run_manager.start_run(
+            bot_id=bot_id,
+            user_message=last_user.get("content", ""),
+            engine=agent_dependencies.agent_engine,
+            bot_manager=agent_dependencies.bot_manager,
+            attachments=attachments,
+            skip_user_append=True,
+            user_id=user.subject,
+            is_admin=user.is_admin,
+            is_operator=user.is_operator,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            **({"command": command} if command else {}),
+            **(
+                {"question_followup": last_user["metadata"]["question_followup"]}
+                if last_user.get("metadata", {}).get("question_followup")
+                else {}
+            ),
+        )
+    return _stream_run_sse(run)
+
+
+@router.post(
+    "/bots/{bot_id}/truncate-history",
+    dependencies=[Depends(require_bot_access)],
+)
+def truncate_bot_history(
+    bot_id: str,
+    payload: TruncateHistoryPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """截断会话历史至指定消息 ID。"""
+    with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+        agent_dependencies.agent_run_manager.stop_run(
+            bot_id,
+            user.subject,
+            user.issuer,
+            user.tenant_id,
+        )
+        ok = agent_dependencies.bot_manager.truncate_history(
+            bot_id,
+            payload.message_id,
+            user_id=user.subject,
+        )
+    if not ok:
+        raise HTTPException(status_code=404, detail="未找到指定的消息 ID")
+    return {"success": True}
+
+
+@router.get(
+    "/bots/{bot_id}/chat/stream",
+    dependencies=[Depends(require_bot_access)],
+)
+async def resume_chat_stream(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """断线恢复当前正在进行中的会话流。"""
+    run = agent_dependencies.agent_run_manager.get_active_run(
+        bot_id,
+        user.subject,
+        user.issuer,
+        user.tenant_id,
+    )
+    if not run:
+        raise HTTPException(status_code=404, detail="当前无进行中的会话任务")
+    return _stream_run_sse(run)
+
+
+@router.post(
+    "/bots/{bot_id}/stop",
+    dependencies=[Depends(require_bot_access)],
+)
+def stop_bot_chat(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """中断当前正在执行的会话任务。"""
+    stopped = agent_dependencies.agent_run_manager.stop_run(
+        bot_id,
+        user.subject,
+        user.issuer,
+        user.tenant_id,
+    )
+    return {"success": stopped}
+
+
+@router.post(
+    "/bots/{bot_id}/approvals/{approval_id}",
+    dependencies=[
+        Depends(require_bot_access),
+        Depends(require_operator),
+    ],
+)
+def resolve_bot_approval(
+    bot_id: str,
+    approval_id: str,
+    payload: ApprovalDecisionPayload,
+    user: CurrentUser = Depends(require_operator),
+):
+    """为高危操作提交人机协同授权决策。"""
+    ok = agent_dependencies.agent_run_manager.resolve_approval(
+        bot_id,
+        approval_id,
+        payload.decision,
+        user.subject,
+        user.issuer,
+        user.tenant_id,
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="未找到对应的待审批高危操作或已超时关闭")
+    return {
+        "success": True,
+        "approval_id": approval_id,
+        "decision": payload.decision,
+    }
+
+
+@router.post(
+    "/bots/{bot_id}/questions/{question_id}",
+    dependencies=[Depends(require_bot_access)],
+)
+def resolve_bot_question(
+    bot_id: str,
+    question_id: str,
+    payload: QuestionResponsePayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """回答当前对话中的主动提问。"""
+    try:
+        outcome = agent_dependencies.agent_run_manager.resolve_question(
+            bot_id,
+            payload.run_id,
+            question_id,
+            payload.action,
+            answers=[item.model_dump() for item in payload.answers],
+            text=payload.text,
+            user_id=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
+    except QuestionValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    if outcome == "not_found":
+        raise HTTPException(status_code=404, detail="未找到进行中的对话，提问可能已结束")
+    if outcome == "forbidden":
+        raise HTTPException(status_code=403, detail="只有发起本轮对话的用户可以回答该问题")
+    if outcome == "conflict":
+        raise HTTPException(status_code=409, detail="该问题已被回答、已超时或已取消")
+    return {"success": True, "question_id": question_id, "action": payload.action}
+
+
+__all__ = [
+    "_resolve_chat_command",
+    "_stream_run_sse",
+    "available_chat_commands",
+    "chat_with_bot_stream",
+    "get_bot_active_run",
+    "list_all_active_runs",
+    "regenerate_bot_stream",
+    "resolve_bot_approval",
+    "resolve_bot_question",
+    "resume_chat_stream",
+    "stop_bot_chat",
+    "truncate_bot_history",
+]

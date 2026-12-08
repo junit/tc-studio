@@ -38,12 +38,12 @@ def _reset_scope(tokens):
 
 
 def test_agent_state_isolated_by_issuer_and_tenant(tmp_path, monkeypatch):
-    import apis.agent as agent_api
+    from apis import agent_dependencies
     from core.agent.bot_manager import BotManager
     from core.auth import CurrentUser
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     tenant_a = CurrentUser(
         "same-subject",
         claims={"iss": "https://issuer-a.example", "tenant_id": "tenant-a"},
@@ -63,13 +63,13 @@ def test_agent_state_isolated_by_issuer_and_tenant(tmp_path, monkeypatch):
             tenant_id=tenant_a.tenant_id,
         )
         manager.append_history(bot.id, "user", "tenant-a secret", user_id=tenant_a.subject)
-        assert agent_api.require_bot_access(bot.id, tenant_a).subject == tenant_a.subject
+        assert agent_dependencies.require_bot_access(bot.id, tenant_a).subject == tenant_a.subject
         assert manager.get_history(bot.id, user_id=tenant_a.subject)[0]["content"] == "tenant-a secret"
     finally:
         _reset_scope(tokens)
 
     with pytest.raises(HTTPException) as exc_info:
-        agent_api.require_bot_access(bot.id, tenant_b)
+        agent_dependencies.require_bot_access(bot.id, tenant_b)
     assert exc_info.value.status_code == 404
 
     tokens = _set_scope(tenant_b)
@@ -151,7 +151,7 @@ def test_call_agent_explicit_id_cannot_cross_issuer_or_tenant(tmp_path):
 
 
 def test_admin_bot_maintenance_is_scope_bound_and_audited(tmp_path, monkeypatch):
-    from apis import agent as agent_api
+    from apis import agent_dependencies
     from app import app
     from core import auth
     from core.agent.bot_manager import BotManager
@@ -174,9 +174,9 @@ def test_admin_bot_maintenance_is_scope_bound_and_audited(tmp_path, monkeypatch)
         frozenset({"admin"}),
         claims={"iss": "https://issuer-b.example", "tenant_id": "tenant-b"},
     )
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     app.dependency_overrides[auth.current_user] = lambda: admin_b
-    app.dependency_overrides[agent_api.current_user] = lambda: admin_b
+    app.dependency_overrides[agent_dependencies.current_user] = lambda: admin_b
     try:
         client = TestClient(app)
         transfer = client.post(
@@ -185,7 +185,7 @@ def test_admin_bot_maintenance_is_scope_bound_and_audited(tmp_path, monkeypatch)
         )
     finally:
         app.dependency_overrides.pop(auth.current_user, None)
-        app.dependency_overrides.pop(agent_api.current_user, None)
+        app.dependency_overrides.pop(agent_dependencies.current_user, None)
 
     assert transfer.status_code == 404
     assert manager.get_bot(bot.id).owner_id == source.subject
@@ -509,9 +509,9 @@ def test_file_upload_quota_is_atomic_across_processes(tmp_path):
 import io
 import sys
 from fastapi.testclient import TestClient
-import apis.agent as agent
+from apis import agent_files
 from app import app
-agent.MAX_AGENT_FILES_PER_BOT = 1
+agent_files.MAX_AGENT_FILES_PER_BOT = 1
 name = sys.argv[1]
 response = TestClient(app).post(
     '/api/agent/bots/quota-bot/upload',
@@ -549,7 +549,7 @@ print(response.status_code)
 
 
 def test_file_operations_write_scoped_audit_events(tmp_path, monkeypatch):
-    import apis.agent as agent_api
+    from apis import agent_dependencies
     from core.agent.bot_manager import BotManager
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
@@ -559,7 +559,7 @@ def test_file_operations_write_scoped_audit_events(tmp_path, monkeypatch):
         owner_id="local",
         visibility="private",
     )
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     client = TestClient(__import__("app").app)
 
     uploaded = client.post(

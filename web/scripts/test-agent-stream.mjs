@@ -18,6 +18,7 @@ const original = { id: 'original-answer', role: 'assistant', content: 'Original 
 
 async function mount(t, history = [original], network = {}) {
   const hooks = [], effects = [], layouts = [], calls = [], toasts = [], timers = new Map(), updatesAfterUnmount = []
+  const animationFrames = []
   let cursor = 0, dirty = true, mounted = true, tree, timerId = 0, identity = 'synthetic-identity'
   function hook(kind, initialize) {
     const index = cursor++
@@ -73,7 +74,8 @@ async function mount(t, history = [original], network = {}) {
   }
   compiled.runInNewContext({
     exports, module: { exports }, AbortController, TextEncoder, TextDecoder, URL, URLSearchParams, FormData, confirm: () => true,
-    requestAnimationFrame: callback => callback(), setTimeout: callback => timer(callback), clearTimeout: id => timers.delete(id),
+    requestAnimationFrame: callback => animationFrames.push(callback),
+    setTimeout: callback => timer(callback), clearTimeout: id => timers.delete(id),
     setInterval: callback => timer(callback, true), clearInterval: id => timers.delete(id),
     document: { addEventListener() {}, removeEventListener() {}, querySelector: () => null },
     window: { innerWidth: 1440, addEventListener() {}, removeEventListener() {} },
@@ -120,9 +122,17 @@ async function mount(t, history = [original], network = {}) {
       while (effects.length) effects.shift()()
     }
   }
-  async function flush() { for (let i = 0; i < 3; i++) { await nextTurn(); render() } }
+  async function flush() {
+    for (let iteration = 0; iteration < 3; iteration++) {
+      await nextTurn()
+      render()
+      for (const callback of animationFrames.splice(0)) callback()
+    }
+    render()
+  }
   function elements(node = tree) {
     if (!node || typeof node !== 'object') return []
+    if (typeof node.type === 'function') return elements(node.type(node.props))
     return [node, ...[node.props?.children].flat(Infinity)
       .filter(child => child && typeof child === 'object').flatMap(child => elements(child))]
   }
@@ -132,6 +142,31 @@ async function mount(t, history = [original], network = {}) {
     return matches[0]
   }
   function content() { return elements().filter(element => element.type === 'MarkdownView').map(element => element.props.content) }
+  function messageViewport(scrollHeight, messageOffset = () => 0) {
+    const viewport = () => elements().find(element => element.props.onScroll && element.props.onWheel)
+    let scrollTop = 0
+    const message = {
+      getBoundingClientRect() {
+        const top = messageOffset() - scrollTop
+        return { top, bottom: top + 100 }
+      },
+    }
+    const container = {
+      clientHeight: 400,
+      get scrollHeight() { return scrollHeight() },
+      get scrollTop() { return scrollTop },
+      set scrollTop(top) { scrollTop = Math.max(0, Math.min(top, this.scrollHeight - this.clientHeight)) },
+      getBoundingClientRect() { return { top: 0, bottom: this.clientHeight } },
+      querySelectorAll: () => [message],
+      contains: node => node === message,
+    }
+    viewport().props.ref.current = container
+    return {
+      container,
+      scrollTo(top) { container.scrollTop = top; viewport().props.onScroll(); render() },
+      wheel(deltaY) { viewport().props.onWheel({ deltaY }); render() },
+    }
+  }
   function regeneration() {
     button('重新生成回答').props.onClick(); render()
     return calls.findLast(call => call.url.endsWith('/regenerate') && call.method === 'POST')
@@ -163,11 +198,117 @@ async function mount(t, history = [original], network = {}) {
   }
   t.after(unmount)
   render(); await flush()
-  return { calls, toasts, flush, render, elements, button, content, regeneration, send, draft, switchBot, tick, unmount, updatesAfterUnmount,
+  return { calls, toasts, flush, render, elements, button, content, messageViewport, regeneration, send, draft, switchBot, tick, unmount, updatesAfterUnmount,
     identity: value => { identity = value },
     runs: () => elements().filter(element => element.type === 'AgentExecutionRun').map(element => element.props.run),
   }
 }
+
+test('the asset drawer opens the current bot tabs and reloads files and knowledge on selection', async t => {
+  const panel = await mount(t)
+  const settings = panel.elements().find(element => element.props.title === '智能体设置与资产')
+  assert.ok(settings)
+  settings.props.onClick()
+  panel.render()
+  assert.equal(panel.elements().find(element => element.type === 'AgentPromptTab').key, 'default_assistant')
+
+  const select = (title, tabType, endpoint) => {
+    const previousRequests = panel.calls.filter(call => call.url === endpoint).length
+    panel.button(title).props.onClick()
+    panel.render()
+    assert.equal(panel.calls.filter(call => call.url === endpoint).length, previousRequests + 1)
+    assert.ok(panel.elements().some(element => element.type === tabType))
+    assert.ok(!panel.elements().some(element => element.type === 'AgentPromptTab'))
+  }
+  select('查看与管理该智能体处理过的所有文件与产出物', 'AgentFilesTab', '/api/agent/bots/default_assistant/files')
+  select('挂载业务规范文档与排障手册 (Lightweight RAG)', 'AgentKnowledgeTab', '/api/agent/bots/default_assistant/knowledge/docs')
+  panel.button('关闭设置').props.onClick()
+  await panel.flush()
+  assert.ok(!panel.elements().some(element => element.type === 'AgentKnowledgeTab'))
+})
+
+test('Enter confirms composition without selecting a command or submitting chat', async t => {
+  const skill = { id: 'skill:summary', kind: 'skill', asset_id: 'summary', name: 'Summary', description: '',
+    token: '/summary', version: 'v1', arguments: [] }
+  const panel = await mount(t, [original], {
+    response: (url, body) => url.endsWith('/commands') ? { commands: [skill] } : body,
+  })
+  const textarea = () => panel.elements().find(element => element.type === 'textarea')
+  const press = ({ isComposing = false, shiftKey = false } = {}) => {
+    let prevented = false
+    textarea().props.onKeyDown({ key: 'Enter', shiftKey, nativeEvent: { isComposing }, preventDefault: () => { prevented = true } })
+    panel.render()
+    return prevented
+  }
+  panel.draft('/sum')
+  assert.equal(press({ isComposing: true }), false)
+  assert.equal(textarea().props.value, '/sum')
+  assert.equal(press(), true)
+  assert.equal(textarea().props.value, '/summary ')
+
+  panel.draft('中文输入')
+  assert.equal(press({ isComposing: true }), false)
+  assert.equal(press({ shiftKey: true }), false)
+  assert.equal(panel.calls.filter(call => call.method === 'POST').length, 0)
+  assert.equal(press(), true)
+  const request = panel.calls.find(call => call.url.endsWith('/chat') && call.method === 'POST')
+  assert.equal(JSON.parse(request.options.body).message, '中文输入')
+  request.stream([['done', {}]])
+  await panel.flush()
+})
+
+test('switching bots discards a late command catalog and submits the current command version', async t => {
+  const panel = await mount(t, [original], { defer: url => url.endsWith('/commands') })
+  const oldRequest = panel.calls.findLast(call => call.url === '/api/agent/bots/default_assistant/commands')
+  panel.switchBot('Synthetic Beta')
+  assert.equal(oldRequest.options.signal.aborted, true)
+  panel.draft('/syn')
+  const slashMenu = () => panel.elements().find(element => element.type === 'SlashCommandMenu')
+  assert.equal(slashMenu().props.loading, true)
+
+  const skill = { id: 'skill:beta', kind: 'skill', asset_id: 'beta', name: 'Synthetic skill', description: '',
+    token: '/synthetic', version: 'beta-v2', arguments: [] }
+  const unrelated = { ...skill, id: 'skill:other', name: 'Other', token: '/other' }
+  const betaRequest = panel.calls.findLast(call => call.url === '/api/agent/bots/beta/commands')
+  betaRequest.respond({ commands: [skill, unrelated] })
+  await panel.flush()
+  oldRequest.respond({ commands: [{ ...skill, id: 'skill:alpha', version: 'alpha-v1' }] })
+  await panel.flush()
+
+  assert.equal(slashMenu().props.loading, false)
+  assert.deepEqual(Array.from(slashMenu().props.commands, command => command.id), [skill.id])
+  slashMenu().props.onSelect(slashMenu().props.commands[0])
+  panel.render()
+  assert.equal(panel.elements().find(element => element.type === 'SlashCommandSelection').props.command.version, skill.version)
+  const request = panel.send('/synthetic details')
+  assert.equal(request.url, '/api/agent/bots/beta/chat')
+  assert.deepEqual(JSON.parse(request.options.body).command, { id: skill.id, version: skill.version, arguments: {} })
+  request.stream([['done', {}]])
+  await panel.flush()
+})
+
+test('mention suggestions match bot name, ID and description and insert the selected name', async t => {
+  const panel = await mount(t, [original], {
+    response: (url, body) => url === '/api/agent/bots'
+      ? { bots: [bots[0], { ...bots[1], id: 'beta-worker', description: 'Audit checks' }] }
+      : body,
+  })
+  const mentionOptions = () => {
+    const dropdown = panel.elements().find(element => element.props.ref
+      && panel.elements(element).some(child => child.props.children === '协同指挥智能体'))
+    assert.ok(dropdown)
+    return panel.elements(dropdown).filter(element => element.type === 'button')
+  }
+  for (const query of ['@BETA', '@worker', '@audit']) {
+    panel.draft(query)
+    const options = mentionOptions()
+    assert.equal(options.length, 1)
+    assert.equal(options[0].key, 'beta-worker')
+  }
+  mentionOptions()[0].props.onClick()
+  panel.render()
+  assert.equal(panel.elements().find(element => element.type === 'textarea').props.value, '@Synthetic Beta ')
+})
 
 test('a rejected regeneration restores the complete original answer and question context', async t => {
   const panel = await mount(t)
@@ -611,6 +752,65 @@ test('the composer cannot answer a question while history deletion is pending', 
   panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
   panel.send('A reply during history deletion')
   assert.equal(panel.calls.some(call => call.url.includes('/questions/')), false)
+})
+
+test('scrolling near the top loads one earlier page and preserves the reading position', async t => {
+  const older = { ...original, id: 'older', content: 'Earlier answer' }
+  const panel = await mount(t, [{ ...original, id: 'current/answer' }], {
+    defer: url => url.includes('before_id='),
+    response: (url, body) => url.endsWith('/history?limit=30') ? { ...body, has_more: true, total: 2 } : body,
+  })
+  const hasEarlierMessage = () => panel.content().includes(older.content)
+  const viewport = panel.messageViewport(
+    () => hasEarlierMessage() ? 1300 : 1000,
+    () => hasEarlierMessage() ? 290 : 20,
+  )
+  viewport.scrollTo(600)
+  viewport.wheel(-80)
+  viewport.scrollTo(60)
+  viewport.scrollTo(35)
+  const pages = panel.calls.filter(call => call.url.includes('before_id='))
+  assert.equal(pages.length, 1)
+  assert.equal(pages[0].url, '/api/agent/bots/default_assistant/history?limit=20&before_id=current%2Fanswer')
+
+  pages[0].respond({ history: [older], total: 2, has_more: false })
+  await panel.flush()
+  assert.deepEqual(panel.content(), [older.content, original.content])
+  assert.equal(viewport.container.scrollTop, 305)
+  assert.ok(panel.elements().some(element => element.type === 'span'
+    && [element.props.children].flat().join('') === '已展示全部历史会话（共 2 条记录）'))
+  viewport.scrollTo(0)
+  assert.equal(panel.calls.filter(call => call.url.includes('before_id=')).length, 1)
+})
+
+test('reading history pauses stream following and jumping to the latest restores it', async t => {
+  const panel = await mount(t)
+  let height = 1000
+  const viewport = panel.messageViewport(() => height)
+  const stream = panel.send()
+  await panel.flush()
+  assert.equal(viewport.container.scrollTop, 600)
+  viewport.wheel(-80)
+  viewport.scrollTo(300)
+
+  height = 1200
+  stream.stream([['chunk', { delta: 'First stream update' }]], true)
+  await panel.flush()
+  assert.equal(viewport.container.scrollTop, 300)
+  const jumpToLatest = panel.elements().find(element => element.type === 'button'
+    && panel.elements(element).some(child => child.props.children === '发现新内容，点击直达最新'))
+  assert.ok(jumpToLatest)
+  jumpToLatest.props.onClick()
+  await panel.flush()
+  assert.equal(viewport.container.scrollTop, 800)
+
+  height = 1400
+  stream.emit('chunk', { delta: ' Second stream update' })
+  await panel.flush()
+  assert.equal(viewport.container.scrollTop, 1000)
+  stream.emit('done', {})
+  stream.finish()
+  await panel.flush()
 })
 
 test('a late history page cannot restore messages after successful deletion', async t => {

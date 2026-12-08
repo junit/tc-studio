@@ -298,7 +298,7 @@ def test_stream_pdf_helper_uses_server_layout_and_preserves_previous_valid_file(
 def test_generated_pdf_download_matches_published_bytes(run_artifact_scenario, monkeypatch):
     from fastapi.testclient import TestClient
     from app import app
-    import apis.agent as routes
+    from apis import agent_dependencies
 
     run, manager, _ = run_artifact_scenario
 
@@ -307,7 +307,7 @@ def test_generated_pdf_download_matches_published_bytes(run_artifact_scenario, m
         yield
 
     artifact = run(scenario)["files"][0]
-    monkeypatch.setattr(routes, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     response = TestClient(app).get(artifact["download_url"])
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/pdf"

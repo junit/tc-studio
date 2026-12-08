@@ -207,7 +207,7 @@ def test_history_message_and_metadata_are_bounded(tmp_path):
 
 
 def test_file_export_truncates_at_aggregate_size_budget(tmp_path, monkeypatch):
-    import apis.agent as agent_api
+    from apis import agent_dependencies, agent_files
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("bounded-export", "Bounded export")
@@ -222,9 +222,9 @@ def test_file_export_truncates_at_aggregate_size_budget(tmp_path, monkeypatch):
                                   stored_name=f"f_{1 if name == 'first' else 2}_{name}.txt",
                                   content_type="text/plain", size_bytes=700, sha256=None)
 
-    monkeypatch.setattr(agent_api, "MAX_AGENT_EXPORT_BYTES", 1024)
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
-    response = agent_api.export_all_bot_files(bot.id, user=app_module.CurrentUser("local", frozenset({"operator"})))
+    monkeypatch.setattr(agent_files, "MAX_AGENT_EXPORT_BYTES", 1024)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
+    response = agent_files.export_all_bot_files(bot.id, user=app_module.CurrentUser("local", frozenset({"operator"})))
     assert response.status_code == 200
     assert response.media_type == "application/zip"
     import zipfile
@@ -236,28 +236,28 @@ def test_file_export_truncates_at_aggregate_size_budget(tmp_path, monkeypatch):
 
 
 def test_chat_export_rejects_history_before_rendering(tmp_path, monkeypatch):
-    import apis.agent as agent_api
+    from apis import agent, agent_dependencies
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("bounded-chat-export", "Bounded chat export")
     manager.append_history(bot.id, "user", "x" * 32)
-    monkeypatch.setattr(agent_api, "MAX_AGENT_EXPORT_BYTES", 8)
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
+    monkeypatch.setattr(agent, "MAX_AGENT_EXPORT_BYTES", 8)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
 
     with pytest.raises(HTTPException) as exc_info:
-        agent_api.export_bot_chat(bot.id, format="markdown")
+        agent.export_bot_chat(bot.id, format="markdown")
     assert exc_info.value.status_code == 413
 
 
 def test_html_chat_preview_sets_browser_defense_headers(tmp_path, monkeypatch):
-    import apis.agent as agent_api
+    from apis import agent, agent_dependencies
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("header-export", "Header export")
     manager.append_history(bot.id, "user", "safe")
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
 
-    response = agent_api.export_bot_chat(bot.id, format="html", preview=True)
+    response = agent.export_bot_chat(bot.id, format="html", preview=True)
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["x-frame-options"] == "DENY"
     assert response.headers["cache-control"] == "no-store"
@@ -275,14 +275,14 @@ def test_html_chat_preview_sets_browser_defense_headers(tmp_path, monkeypatch):
 def test_chat_export_streams_large_body_in_bounded_chunks(tmp_path, monkeypatch, format_name):
     """Large reports must not be returned as one full-size BytesIO chunk."""
     import asyncio
-    import apis.agent as agent_api
+    from apis import agent, agent_dependencies
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("streaming-chat-export", "Streaming export")
     manager.append_history(bot.id, "user", "x" * (150 * 1024))
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
 
-    response = agent_api.export_bot_chat(bot.id, format=format_name)
+    response = agent.export_bot_chat(bot.id, format=format_name)
 
     async def collect_chunks():
         return [chunk async for chunk in response.body_iterator]
@@ -417,7 +417,7 @@ def test_bot_history_sqlite_pagination_and_session_locks(tmp_path):
 
 def test_chat_payload_rejects_unbounded_runtime_input():
     from pydantic import ValidationError
-    from apis.agent import ChatPayload
+    from apis.agent_schemas import ChatPayload
 
     with pytest.raises(ValidationError):
         ChatPayload(message="x" * (1_048_576 + 1))
@@ -438,7 +438,7 @@ def test_chat_payload_rejects_unbounded_runtime_input():
 def test_attachment_data_url_accepts_real_inline_image_payload_and_bounds_request_size():
     """The 3 MiB inline-image path expands to about 4 MiB in base64."""
     from pydantic import ValidationError
-    from apis.agent import ChatPayload, MAX_ATTACHMENT_DATA_URL_LENGTH
+    from apis.agent_schemas import ChatPayload, MAX_ATTACHMENT_DATA_URL_LENGTH
 
     for raw_size in (1_500_000, 3 * 1024 * 1024):
         raw = b"\x89PNG\r\n\x1a\n" + b"x" * (raw_size - 8)
@@ -472,7 +472,7 @@ def test_attachment_data_url_accepts_real_inline_image_payload_and_bounds_reques
 
 
 def test_file_export_limits_count_without_rejecting_the_bounded_prefix(tmp_path, monkeypatch):
-    import apis.agent as agent_api
+    from apis import agent_dependencies, agent_files
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("bounded-count-export", "Bounded count export")
@@ -485,9 +485,9 @@ def test_file_export_limits_count_without_rejecting_the_bounded_prefix(tmp_path,
                                   stored_name=f"f_{index}_report-{index}.txt", content_type="text/plain",
                                   size_bytes=len(f"report-{index}".encode()), sha256=None)
 
-    monkeypatch.setattr(agent_api, "MAX_AGENT_FILES_PER_BOT", 2)
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
-    response = agent_api.export_all_bot_files(bot.id, user=app_module.CurrentUser("local", frozenset({"operator"})))
+    monkeypatch.setattr(agent_files, "MAX_AGENT_FILES_PER_BOT", 2)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
+    response = agent_files.export_all_bot_files(bot.id, user=app_module.CurrentUser("local", frozenset({"operator"})))
 
     async def collect_body():
         return b"".join([chunk async for chunk in response.body_iterator])

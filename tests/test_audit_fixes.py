@@ -20,7 +20,7 @@ from fastapi import HTTPException
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from apis.agent import _validate_model_base_url
+from apis.agent_runtime_routes import _validate_model_base_url
 from apis.base import safe_int
 from apis.c2c_msg import BatchSendMsgApi, SendMsgApi
 from apis.group import AddGroupMemberApi
@@ -475,7 +475,7 @@ def test_api_aliases_resolution():
 
 
 def test_zip_archive_name_dedup_avoids_preexisting_suffix(tmp_path):
-    from apis.agent import _unique_archive_name
+    from apis.agent_files import _unique_archive_name
 
     used = {"report.txt", "report (1).txt"}
     assert _unique_archive_name("report.txt", used) == "report (2).txt"
@@ -684,12 +684,12 @@ def test_code_executor_supports_unconfined_env_override(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_export_bot_chat_isolates_user_history(tmp_path, monkeypatch):
-    import apis.agent as agent_api
+    from apis import agent, agent_dependencies
     from core.auth import CurrentUser
     from core.agent.bot_manager import BotManager
 
     mgr = BotManager(data_dir=str(tmp_path / "data"))
-    monkeypatch.setattr(agent_api, "bot_manager", mgr)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", mgr)
 
     bot = mgr.create_bot("public_bot", "Public Bot", visibility="public")
     mgr.append_history(bot.id, "user", "Alice secret prompt", user_id="alice")
@@ -698,12 +698,12 @@ async def test_export_bot_chat_isolates_user_history(tmp_path, monkeypatch):
     mgr.append_history(bot.id, "user", "Bob secret prompt", user_id="bob")
     mgr.append_history(bot.id, "assistant", "Bob secret answer", user_id="bob")
 
-    alice_resp = agent_api.export_bot_chat(bot.id, format="markdown", user=CurrentUser("alice", frozenset()))
+    alice_resp = agent.export_bot_chat(bot.id, format="markdown", user=CurrentUser("alice", frozenset()))
     alice_content = b"".join([chunk async for chunk in alice_resp.body_iterator]).decode("utf-8")
     assert "Alice secret" in alice_content
     assert "Bob secret" not in alice_content
 
-    bob_resp = agent_api.export_bot_chat(bot.id, format="markdown", user=CurrentUser("bob", frozenset()))
+    bob_resp = agent.export_bot_chat(bot.id, format="markdown", user=CurrentUser("bob", frozenset()))
     bob_content = b"".join([chunk async for chunk in bob_resp.body_iterator]).decode("utf-8")
     assert "Bob secret" in bob_content
     assert "Alice secret" not in bob_content

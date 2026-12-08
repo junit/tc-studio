@@ -421,83 +421,58 @@ test('D-16 AgentPanel mounts the actual input-inbox expression only while its BO
   assert.equal(panel.elements().filter(node => node.type === 'McpInputInbox').length, 0)
 })
 
-async function compileActualSSEConsumer() {
-  const source = await readFile(new URL('../src/components/panels/AgentPanel.tsx', import.meta.url), 'utf8')
-  const start = source.indexOf('  const consumeSSEStream = async (')
-  const end = source.indexOf('\n  // 页面刷新或切换智能体时无感重连后台执行中的流', start)
-  assert.ok(start >= 0 && end > start, 'AgentPanel SSE consumer boundaries changed')
-  const functionSource = source.slice(start, end)
-  const entry = 'review-agent-sse-consumer.ts'
-  const moduleSource = `
-    let activeRuns = {}
-    let messages = []
-    const calls = { refreshes: 0, recoveries: 0 }
-    const activeBotIdRef = { current: 'bot-1' }
-    const botRequestEpochRef = { current: 1 }
-    const abortControllerRef = { current: null }
-    const lastTerminalRunRef = { current: {} }
-    const getAccessToken = () => 'synthetic-identity'
-    const isCurrentBotRequest = (botId, epoch) => activeBotIdRef.current === botId && botRequestEpochRef.current === epoch
-    const markActiveRunChange = () => {}
-    const setActiveRunsMap = update => { activeRuns = typeof update === 'function' ? update(activeRuns) : update }
-    const setMessages = update => { messages = typeof update === 'function' ? update(messages) : update }
-    const setIsGenerating = () => {}
-    const fetchActiveRuns = async () => { calls.refreshes++ }
-    const scheduleStreamRecovery = () => { calls.recoveries++ }
-    const cancelStreamRecovery = () => {}
-    const fetchBotFiles = async () => {}
-    const loadBotDetails = async () => {}
-    const fetchBots = async () => {}
-    const { closePendingQuestions, receiveQuestion, upsertQuestion, resolveQuestionInList, interactionsFromMetadata } = globalThis.__questionHelpers
-    const readSSEEvents = async function* () {
-      for (const event of globalThis.__reviewSseEvents || []) yield event
-      if (globalThis.__reviewSseFailure) throw new Error('simulated reader failure')
-    }
-    ${functionSource}
-    export async function exercise(mode) {
-      activeRuns = { 'bot-1': {
-        run_id: 'run-1', bot_id: 'bot-1', status: 'running', stream_status: 'thinking',
-        start_time: 1, current_step: 1, user_message: 'fixture',
-      } }
-      messages = [{ id: 'assistant-1', role: 'assistant', content: '', isStreaming: true,
-        streamStatus: 'thinking', codeBlocks: [], startTime: 1 }]
-      calls.refreshes = 0
-      calls.recoveries = 0
-      activeBotIdRef.current = 'bot-1'
-      const controller = { signal: { aborted: Boolean(mode.aborted) } }
-      abortControllerRef.current = controller
-      globalThis.__reviewSseEvents = mode.events || []
-      globalThis.__reviewSseFailure = Boolean(mode.failure)
-      globalThis.__parseWarnings.length = 0
-      let error = null
-      try {
-        await consumeSSEStream({ body: {} }, 'assistant-1', 'bot-1', controller)
-      } catch (cause) {
-        error = cause instanceof Error ? cause.message : String(cause)
-      }
-      return { activeRuns, messages, refreshes: calls.refreshes, recoveries: calls.recoveries, error, warnings: [...globalThis.__parseWarnings] }
-    }
-  `
-  const built = await build({
-    configFile: false, publicDir: false, logLevel: 'silent',
-    plugins: [{
-      name: 'actual-agent-sse-consumer',
-      resolveId: id => id.endsWith(entry) ? `\0${entry}` : null,
-      load: id => id === `\0${entry}` ? moduleSource : null,
-    }],
-    build: { write: false, minify: false, lib: { entry, formats: ['cjs'] }, rollupOptions: { external: () => false } },
-  })
-  const chunks = (Array.isArray(built) ? built : [built]).flatMap(bundle => bundle.output)
-  assert.equal(chunks.length, 1)
+async function exerciseSSEConsumer(script, { events = [], failure = false }) {
+  let activeRuns = { 'bot-1': {
+    run_id: 'run-1', bot_id: 'bot-1', status: 'running', stream_status: 'thinking',
+    start_time: 1, current_step: 1, user_message: 'fixture',
+  } }
+  let messages = [{ id: 'assistant-1', role: 'assistant', content: '', isStreaming: true,
+    streamStatus: 'thinking', codeBlocks: [], startTime: 1 }]
+  let refreshes = 0
+  let recoveries = 0
   const warnings = []
-  const context = { exports: {}, module: { exports: {} }, __questionHelpers: questionHelpers,
-    __parseWarnings: warnings, console: { ...console, warn: (...args) => warnings.push(args.map(String).join(' ')) } }
-  new vm.Script(chunks[0].code).runInNewContext(context)
-  return context.exports.exercise
+  const modules = new Map([
+    ['@/lib/auth', { getAccessToken: () => 'synthetic-identity' }],
+    ['@/lib/agent-questions', questionHelpers],
+    ['@/lib/sse', { async *readSSEEvents() {
+      yield* events
+      if (failure) throw new Error('simulated reader failure')
+    } }],
+  ])
+  const exports = {}
+  script.runInNewContext({
+    exports, module: { exports },
+    console: { ...console, warn: (...args) => warnings.push(args.map(String).join(' ')) },
+    require(id) { assert.ok(modules.has(id), `Unexpected runtime import: ${id}`); return modules.get(id) },
+  })
+  const controller = new AbortController()
+  const { consumeSSEStream } = exports.useAgentRun({
+    abortControllerRef: { current: controller },
+    requestEpochRef: { current: 1 },
+    isCurrentBotRequest: (botId, epoch) => botId === 'bot-1' && epoch === 1,
+    setIsGenerating: () => {},
+    setMessages: update => { messages = typeof update === 'function' ? update(messages) : update },
+    setActiveRunsMap: update => { activeRuns = typeof update === 'function' ? update(activeRuns) : update },
+    markActiveRunChange: () => {},
+    lastTerminalRunRef: { current: {} },
+    fetchActiveRuns: async () => { refreshes++ },
+    scheduleStreamRecovery: () => { recoveries++ },
+    cancelStreamRecovery: () => {},
+    fetchBotFiles: async () => {},
+    loadBotDetails: async () => {},
+    fetchBots: async () => {},
+  })
+  let error = null
+  try {
+    await consumeSSEStream({ body: {} }, 'assistant-1', 'bot-1', controller)
+  } catch (cause) {
+    error = cause instanceof Error ? cause.message : String(cause)
+  }
+  return { activeRuns, messages, refreshes, recoveries, error, warnings }
 }
 
 test('D-16 nonterminal SSE loss preserves the running inbox until authoritative polling', async () => {
-  const exercise = await compileActualSSEConsumer()
+  const script = await compileComponent('useAgentRun.ts')
   const cases = [
     {
       name: 'clean EOF',
@@ -506,7 +481,7 @@ test('D-16 nonterminal SSE loss preserves the running inbox until authoritative 
     { name: 'reader failure', mode: { failure: true } },
   ]
   for (const { name, mode } of cases) {
-    const result = await exercise(mode)
+    const result = await exerciseSSEConsumer(script, mode)
     assert.equal(result.activeRuns['bot-1']?.status, 'running', name)
     assert.equal(result.refreshes, 1, name)
     assert.equal(result.recoveries, 1, name)
@@ -514,7 +489,7 @@ test('D-16 nonterminal SSE loss preserves the running inbox until authoritative 
     if (mode.failure) assert.match(result.error, /simulated reader failure/)
     else assert.equal(result.error, null)
   }
-  const terminal = await exercise({ events: [{ event: 'done', data: '{}' }] })
+  const terminal = await exerciseSSEConsumer(script, { events: [{ event: 'done', data: '{}' }] })
   assert.equal(terminal.activeRuns['bot-1'], undefined)
   assert.equal(terminal.error, null)
   assert.equal(terminal.warnings.length, 0)

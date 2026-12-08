@@ -414,15 +414,15 @@ def _identity(subject, issuer="https://issuer-a", tenant="tenant-a"):
 @pytest.fixture
 def api(bot_manager, monkeypatch):
     import app as app_module
-    import apis.agent as routes
+    from apis import agent_dependencies
     import core.agent.bot_manager as bot_module
     import core.auth as auth
 
     runs = AgentRunManager()
     runs._bot_manager = bot_manager
     monkeypatch.setattr(bot_module, "bot_manager", bot_manager)
-    monkeypatch.setattr(routes, "bot_manager", bot_manager)
-    monkeypatch.setattr(routes, "agent_run_manager", runs)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", bot_manager)
+    monkeypatch.setattr(agent_dependencies, "agent_run_manager", runs)
     state = SimpleNamespace(user=_identity("alice"))
     monkeypatch.setattr(auth, "authenticate_request", lambda _request: state.user)
     return TestClient(app_module.app), runs, state

@@ -11,13 +11,13 @@ from pydantic import ValidationError
 def test_legacy_state_migration_api_is_removed(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
-    from apis import agent as agent_api
+    from apis import agent_dependencies
     from app import app
     from core.agent.bot_manager import BotManager
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("legacy-api", "Legacy API", visibility="public")
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
 
     client = TestClient(app)
     response = client.post(
@@ -79,7 +79,7 @@ def test_public_bot_prompt_contains_only_current_users_personal_knowledge(tmp_pa
 def test_public_bot_personal_knowledge_upload_is_allowed(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
-    from apis import agent as agent_api
+    from apis import agent_dependencies
     from app import app
     from core.agent.bot_manager import BotManager
     from core.agent.rag_manager import RagManager
@@ -88,12 +88,12 @@ def test_public_bot_personal_knowledge_upload_is_allowed(tmp_path, monkeypatch):
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("public-upload", "Public upload", visibility="public")
     monkeypatch.setattr(bot_module, "bot_manager", manager)
-    monkeypatch.setattr(agent_api, "rag_manager", RagManager(data_root=manager.bots_dir))
-    with patch.object(agent_api, "bot_manager", manager):
-        response = TestClient(app).post(
-            f"/api/agent/bots/{bot.id}/knowledge/upload",
-            files={"file": ("secret.txt", b"private content", "text/plain")},
-        )
+    monkeypatch.setattr(agent_dependencies, "rag_manager", RagManager(data_root=manager.bots_dir))
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
+    response = TestClient(app).post(
+        f"/api/agent/bots/{bot.id}/knowledge/upload",
+        files={"file": ("secret.txt", b"private content", "text/plain")},
+    )
     assert response.status_code == 200
 
 

@@ -261,7 +261,7 @@ def api(setup, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from unittest.mock import MagicMock
     import app as app_module
-    import apis.agent as routes
+    from apis import agent_chat_routes, agent_dependencies
     import core.agent.bot_manager as bot_module
     import core.auth as auth
 
@@ -272,9 +272,9 @@ def api(setup, tmp_path, monkeypatch):
     state = SimpleNamespace(user=auth.CurrentUser(scope.subject, frozenset({"operator"}),
                             claims={"iss": scope.issuer, "tenant_id": scope.tenant_id}))
     monkeypatch.setattr(bot_module, "bot_manager", manager)
-    monkeypatch.setattr(routes, "bot_manager", manager)
-    monkeypatch.setattr(routes, "agent_run_manager", runs)
-    monkeypatch.setattr(routes, "_stream_run_sse", lambda _: JSONResponse({"started": True}))
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "agent_run_manager", runs)
+    monkeypatch.setattr(agent_chat_routes, "_stream_run_sse", lambda _: JSONResponse({"started": True}))
     monkeypatch.setattr(auth, "authenticate_request", lambda _: state.user)
     return TestClient(app_module.app), manager, runs, state
 

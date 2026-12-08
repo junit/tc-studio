@@ -13,7 +13,7 @@ from core.runtime_context import runtime_auth_scope, runtime_user_id
 
 def test_public_bot_personal_files_history_memory_and_rag_isolate_full_http_chain(tmp_path, monkeypatch):
     import app as app_module
-    import apis.agent as routes
+    from apis import agent_dependencies
     import core.auth as auth
     import core.agent.bot_manager as bot_module
     import core.agent.rag_manager as rag_module
@@ -21,9 +21,9 @@ def test_public_bot_personal_files_history_memory_and_rag_isolate_full_http_chai
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot_id = "default_assistant"
     rag = RagManager(data_root=manager.bots_dir)
-    monkeypatch.setattr(routes, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     monkeypatch.setattr(bot_module, "bot_manager", manager)
-    monkeypatch.setattr(routes, "rag_manager", rag)
+    monkeypatch.setattr(agent_dependencies, "rag_manager", rag)
     monkeypatch.setattr(rag_module, "rag_manager", rag)
     alice = CurrentUser("alice", frozenset({"operator"}), claims={"iss": "https://issuer-a", "tenant_id": "tenant-a"})
     user = alice

@@ -3,45 +3,57 @@
 from __future__ import annotations
 
 import json
-import sys
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from core.agent.bot_manager import ResourceQuotaExceeded
 from core.agent.risk import matching_confirmation_paths, resolve_api
 from core.agent.tools import RunScriptSkillTool, _validate_skill_ast
+from core.auth import require_operator
 from core.tim_client import TimClient
 
-from . import agent as agent_api
+from . import agent_dependencies
+from .agent_dependencies import (
+    require_bot_access,
+    require_bot_definition_editor,
+)
+from .agent_schemas import (
+    GuidelineCreatePayload,
+    GuidelineReplacePayload,
+    MemoryPayload,
+    RollbackSkillPayload,
+    RunScriptSkillPayload,
+    SaveScriptSkillPayload,
+)
 
 router = APIRouter()
 
 
 @router.get(
     "/bots/{bot_id}/memory",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def list_bot_memories(bot_id: str):
     """获取指定智能体的长期记忆"""
     return {
         "memories": [
             item.model_dump()
-            for item in agent_api.bot_manager.list_memories(bot_id)
+            for item in agent_dependencies.bot_manager.list_memories(bot_id)
         ]
     }
 
 
 @router.post(
     "/bots/{bot_id}/memory",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def add_or_update_memory(
     bot_id: str,
-    payload: agent_api.MemoryPayload,
+    payload: MemoryPayload,
 ):
     """保存或更新长期记忆"""
     try:
-        item = agent_api.bot_manager.save_memory(
+        item = agent_dependencies.bot_manager.save_memory(
             bot_id,
             payload.key,
             payload.content,
@@ -53,21 +65,21 @@ def add_or_update_memory(
 
 @router.delete(
     "/bots/{bot_id}/memory/{key}",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def delete_memory(bot_id: str, key: str):
     """删除长期记忆"""
-    removed = agent_api.bot_manager.delete_memory(bot_id, key)
+    removed = agent_dependencies.bot_manager.delete_memory(bot_id, key)
     return {"success": removed}
 
 
 @router.get(
     "/bots/{bot_id}/guidelines",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def list_bot_guidelines(bot_id: str):
     """获取指定智能体的提示词自我强化准则"""
-    bot = agent_api.bot_manager.get_bot(bot_id)
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
     if not bot:
         raise HTTPException(status_code=404, detail="智能体不存在")
     return {"guidelines": [item.model_dump() for item in bot.learned_guidelines]}
@@ -75,15 +87,15 @@ def list_bot_guidelines(bot_id: str):
 
 @router.post(
     "/bots/{bot_id}/guidelines",
-    dependencies=[Depends(agent_api.require_bot_definition_editor)],
+    dependencies=[Depends(require_bot_definition_editor)],
 )
 def add_guideline(
     bot_id: str,
-    payload: agent_api.GuidelineCreatePayload,
+    payload: GuidelineCreatePayload,
 ):
     """手动或代添加行为准则"""
     try:
-        guideline = agent_api.bot_manager.add_learned_guideline(
+        guideline = agent_dependencies.bot_manager.add_learned_guideline(
             bot_id,
             payload.instruction,
             payload.reason or "",
@@ -99,16 +111,16 @@ def add_guideline(
 
 @router.put(
     "/bots/{bot_id}/guidelines/{guideline_id}",
-    dependencies=[Depends(agent_api.require_bot_definition_editor)],
+    dependencies=[Depends(require_bot_definition_editor)],
 )
 def replace_guideline(
     bot_id: str,
     guideline_id: str,
-    payload: agent_api.GuidelineReplacePayload,
+    payload: GuidelineReplacePayload,
 ):
     """替换某条增强准则并校验读取时的旧内容"""
     try:
-        guideline = agent_api.bot_manager.replace_learned_guideline(
+        guideline = agent_dependencies.bot_manager.replace_learned_guideline(
             bot_id,
             guideline_id,
             payload.instruction,
@@ -126,11 +138,11 @@ def replace_guideline(
 
 @router.delete(
     "/bots/{bot_id}/guidelines/{guideline_id}",
-    dependencies=[Depends(agent_api.require_bot_definition_editor)],
+    dependencies=[Depends(require_bot_definition_editor)],
 )
 def delete_guideline(bot_id: str, guideline_id: str):
     """删除某条增强准则"""
-    removed = agent_api.bot_manager.remove_learned_guideline(
+    removed = agent_dependencies.bot_manager.remove_learned_guideline(
         bot_id,
         guideline_id,
     )
@@ -139,24 +151,24 @@ def delete_guideline(bot_id: str, guideline_id: str):
 
 @router.get(
     "/bots/{bot_id}/script-skills",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def list_bot_skills(bot_id: str):
     """获取指定智能体沉淀的技能列表"""
-    skills = agent_api.bot_manager.list_script_skills(bot_id)
+    skills = agent_dependencies.bot_manager.list_script_skills(bot_id)
     return {"script_skills": [skill.model_dump() for skill in skills]}
 
 
 @router.post(
     "/bots/{bot_id}/script-skills",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def create_or_save_script_skill(
     bot_id: str,
-    payload: agent_api.SaveScriptSkillPayload,
+    payload: SaveScriptSkillPayload,
 ):
     """保存通过静态检查的脚本，保存不代表业务验证通过。"""
-    bot = agent_api.bot_manager.get_bot(bot_id)
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
     if not bot:
         raise HTTPException(status_code=404, detail="智能体不存在")
     try:
@@ -167,7 +179,7 @@ def create_or_save_script_skill(
             detail=f"技能代码预检失败: {exc}",
         ) from exc
     try:
-        skill = agent_api.bot_manager.save_script_skill(
+        skill = agent_dependencies.bot_manager.save_script_skill(
             bot_id=bot_id,
             name=payload.name,
             description=payload.description,
@@ -188,11 +200,11 @@ def create_or_save_script_skill(
 
 @router.get(
     "/bots/{bot_id}/script-skills/{name}",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def get_bot_skill(bot_id: str, name: str):
     """获取指定技能代码与入参"""
-    skill = agent_api.bot_manager.get_script_skill(bot_id, name)
+    skill = agent_dependencies.bot_manager.get_script_skill(bot_id, name)
     if not skill:
         raise HTTPException(status_code=404, detail="技能不存在")
     return {"skill": skill.model_dump()}
@@ -200,7 +212,7 @@ def get_bot_skill(bot_id: str, name: str):
 
 @router.get(
     "/bots/{bot_id}/script-skills/{name}/versions",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def list_bot_skill_versions(bot_id: str, name: str):
     return {
@@ -210,7 +222,7 @@ def list_bot_skill_versions(bot_id: str, name: str):
                 for key, value in version.items()
                 if key not in {"code_uri", "code_sha256"}
             }
-            for version in agent_api.bot_manager.list_script_skill_versions(
+            for version in agent_dependencies.bot_manager.list_script_skill_versions(
                 bot_id,
                 name,
             )
@@ -220,16 +232,16 @@ def list_bot_skill_versions(bot_id: str, name: str):
 
 @router.get(
     "/bots/{bot_id}/script-skills/{name}/versions/{revision}",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def read_script_skill_version(bot_id: str, name: str, revision: int):
     from core.extensions.skill_review import script_skill_version
     from core.extensions.store import ExtensionNotFound
 
     try:
-        with agent_api.bot_manager._history_storage_lock(bot_id):
+        with agent_dependencies.bot_manager._history_storage_lock(bot_id):
             version, code = script_skill_version(
-                agent_api.bot_manager,
+                agent_dependencies.bot_manager,
                 bot_id,
                 name,
                 revision,
@@ -248,17 +260,17 @@ def read_script_skill_version(bot_id: str, name: str, revision: int):
 
 @router.post(
     "/bots/{bot_id}/script-skills/{name}/rollback",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def rollback_bot_skill(
     bot_id: str,
     name: str,
-    payload: agent_api.RollbackSkillPayload,
+    payload: RollbackSkillPayload,
 ):
     from core.extensions.store import ExtensionConflict
 
     try:
-        skill = agent_api.bot_manager.rollback_script_skill(
+        skill = agent_dependencies.bot_manager.rollback_script_skill(
             bot_id,
             name,
             payload.revision,
@@ -274,14 +286,14 @@ def rollback_bot_skill(
 
 @router.delete(
     "/bots/{bot_id}/script-skills/{name}/versions/{revision}",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def archive_bot_skill_version(bot_id: str, name: str, revision: int):
     """Explicitly release one historical script version and keep the current one."""
     if revision < 1:
         raise HTTPException(status_code=422, detail="版本必须为正整数")
     try:
-        agent_api.bot_manager.archive_script_skill_version(
+        agent_dependencies.bot_manager.archive_script_skill_version(
             bot_id,
             name,
             revision,
@@ -295,7 +307,7 @@ def archive_bot_skill_version(bot_id: str, name: str, revision: int):
 
 @router.get(
     "/bots/{bot_id}/script-skills/{name}/package-draft",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def script_skill_package_draft(
     bot_id: str,
@@ -307,9 +319,9 @@ def script_skill_package_draft(
     from core.extensions.store import ExtensionNotFound
 
     try:
-        with agent_api.bot_manager._history_storage_lock(bot_id):
+        with agent_dependencies.bot_manager._history_storage_lock(bot_id):
             metadata, code = script_skill_version(
-                agent_api.bot_manager,
+                agent_dependencies.bot_manager,
                 bot_id,
                 name,
                 revision,
@@ -356,15 +368,15 @@ def script_skill_package_draft(
 @router.post(
     "/bots/{bot_id}/script-skills/{name}/run",
     dependencies=[
-        Depends(agent_api.require_bot_access),
-        Depends(agent_api.require_operator),
+        Depends(require_bot_access),
+        Depends(require_operator),
     ],
 )
 def run_bot_skill(
     bot_id: str,
     name: str,
-    payload: agent_api.RunScriptSkillPayload,
-    _user=Depends(agent_api.require_operator),
+    payload: RunScriptSkillPayload,
+    _user=Depends(require_operator),
 ):
     """手动测试运行某个技能"""
     tim_client = TimClient()
@@ -394,7 +406,7 @@ def run_bot_skill(
 
     runner = RunScriptSkillTool(
         bot_id,
-        agent_api.bot_manager,
+        agent_dependencies.bot_manager,
         tim_client,
         approval_requester=approve_specific_high_risk_call,
     )
@@ -407,7 +419,7 @@ def run_bot_skill(
 
 @router.delete(
     "/bots/{bot_id}/script-skills/{name}",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def delete_bot_skill(
     bot_id: str,
@@ -416,7 +428,7 @@ def delete_bot_skill(
 ):
     """删除技能"""
     try:
-        removed = agent_api.bot_manager.delete_script_skill(
+        removed = agent_dependencies.bot_manager.delete_script_skill(
             bot_id,
             name,
             expected_revision=expected_revision,
@@ -429,33 +441,3 @@ def delete_bot_skill(
             detail=str(exc),
         ) from exc
     return {"success": removed}
-
-
-_EXPORTED_ROUTE_NAMES = (
-    "add_guideline",
-    "add_or_update_memory",
-    "archive_bot_skill_version",
-    "create_or_save_script_skill",
-    "delete_bot_skill",
-    "delete_guideline",
-    "delete_memory",
-    "get_bot_skill",
-    "list_bot_guidelines",
-    "list_bot_memories",
-    "list_bot_skills",
-    "list_bot_skill_versions",
-    "read_script_skill_version",
-    "replace_guideline",
-    "rollback_bot_skill",
-    "run_bot_skill",
-    "script_skill_package_draft",
-)
-
-for _route_name in _EXPORTED_ROUTE_NAMES:
-    setattr(agent_api, _route_name, globals()[_route_name])
-
-if not getattr(agent_api, "_REGISTERING_AGENT_SUBROUTERS", False):
-    agent_api.router.include_router(router)
-    knowledge_module = sys.modules.get(f"{__package__}.agent_knowledge")
-    if knowledge_module is not None:
-        agent_api.router.include_router(knowledge_module.router)

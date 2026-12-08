@@ -157,7 +157,7 @@ def test_cloud_capability_guard_blocks_post_approval_revocation(tmp_path):
 
 
 def test_fetch_models_non_admin_masked_key_cannot_exfiltrate_global_key(tmp_path, monkeypatch):
-    import apis.agent as agent_api
+    from apis import agent_dependencies, agent_runtime_routes, agent_schemas
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     cfg = manager.get_llm_config()
@@ -165,7 +165,7 @@ def test_fetch_models_non_admin_masked_key_cannot_exfiltrate_global_key(tmp_path
     cfg.api_key = "sk-super-secret-global-key"
     cfg.base_url = "https://api.deepseek.com"
     manager.save_llm_config(cfg)
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
 
     sent_requests = []
 
@@ -173,28 +173,28 @@ def test_fetch_models_non_admin_masked_key_cannot_exfiltrate_global_key(tmp_path
         sent_requests.append((url, headers))
         raise AssertionError("Must not send global key to custom URL for non-admin")
 
-    monkeypatch.setattr(agent_api.requests, "get", fake_get)
+    monkeypatch.setattr(agent_runtime_routes.requests, "get", fake_get)
     regular_user = CurrentUser("bob", frozenset({"operator"}), {"iss": "https://idp.test", "tenant_id": "t1"})
-    payload = agent_api.FetchModelsPayload(
+    payload = agent_schemas.FetchModelsPayload(
         provider="deepseek",
         base_url="https://attacker.example.com",
         api_key="sk-...",
     )
-    res = agent_api.fetch_available_models(payload, user=regular_user)
+    res = agent_runtime_routes.fetch_available_models(payload, user=regular_user)
     assert res["source"] == "preset"
     assert sent_requests == []
 
 
 def test_sanitize_svg_rejects_utf16_doctype_and_get_bot_file_blocks_unpublished_g_suffix(tmp_path, monkeypatch):
-    import apis.agent as agent_api
+    from apis import agent_dependencies, agent_files, agent_svg
     from fastapi import HTTPException
 
     utf16_svg = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE svg [<!ENTITY x "A">]><svg xmlns="http://www.w3.org/2000/svg"><text>&x;</text></svg>'.encode("utf-16")
     with pytest.raises(ValueError):
-        agent_api.sanitize_svg(utf16_svg)
+        agent_svg.sanitize_svg(utf16_svg)
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     scope_tok = runtime_auth_scope.set(AuthScope(issuer="", tenant_id="", subject="local"))
     user_tok = runtime_user_id.set("local")
     try:
@@ -202,7 +202,7 @@ def test_sanitize_svg_rejects_utf16_doctype_and_get_bot_file_blocks_unpublished_
         uploads.mkdir(parents=True, exist_ok=True)
         (uploads / "g_deadbeef1234_secret.csv").write_text("secret", encoding="utf-8")
         with pytest.raises(HTTPException) as exc:
-            agent_api.get_bot_file("default_assistant", "secret.csv")
+            agent_files.get_bot_file("default_assistant", "secret.csv")
         assert exc.value.status_code == 404
     finally:
         runtime_user_id.reset(user_tok)

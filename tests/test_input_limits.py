@@ -5,14 +5,14 @@ from pydantic import ValidationError
 
 
 def test_memory_and_guideline_payloads_reject_unbounded_text():
-    from apis.agent import GuidelineCreatePayload, GuidelinePayload, MemoryPayload
+    from apis.agent_schemas import GuidelineCreatePayload, MemoryPayload
 
     with pytest.raises(ValidationError):
         MemoryPayload(key="x", content="x" * 16_385)
     with pytest.raises(ValidationError):
-        GuidelinePayload(instruction="x" * 16_385)
+        GuidelineCreatePayload(instruction="x" * 16_385)
     with pytest.raises(ValidationError):
-        GuidelinePayload(instruction="ok", reason="x" * 4_097)
+        GuidelineCreatePayload(instruction="ok", reason="x" * 4_097)
     with pytest.raises(ValidationError):
         GuidelineCreatePayload(
             instruction="ok",
@@ -21,7 +21,7 @@ def test_memory_and_guideline_payloads_reject_unbounded_text():
 
 
 def test_bot_payload_rejects_large_prompt_and_model_override():
-    from apis.agent import CreateBotPayload, UpdateBotPayload
+    from apis.agent_schemas import CreateBotPayload, UpdateBotPayload
 
     with pytest.raises(ValidationError):
         CreateBotPayload(name="bot", base_prompt="x" * 65_537)
@@ -30,7 +30,7 @@ def test_bot_payload_rejects_large_prompt_and_model_override():
 
 
 def test_knowledge_query_and_top_k_are_bounded():
-    from apis.agent import SearchKnowledgePayload
+    from apis.agent_schemas import SearchKnowledgePayload
 
     with pytest.raises(ValidationError):
         SearchKnowledgePayload(query="x" * 4_097)

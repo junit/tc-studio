@@ -284,11 +284,11 @@ def test_running_process_reads_latest_policy_without_restart(store):
 
 def test_http_deployment_permission_cas_and_tenant_settings(tmp_path, monkeypatch):
     import app as app_module
-    import apis.agent as api
+    from apis import agent_dependencies
     import core.auth as auth
     from core.agent.bot_manager import BotManager
     manager = BotManager(data_dir=str(tmp_path / "data"))
-    monkeypatch.setattr(api, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     user = CurrentUser("alice", frozenset({"admin"}), {"iss": "issuer", "tenant_id": "tenant"})
     monkeypatch.setattr(auth, "authenticate_request", lambda request: user)
     http = TestClient(app_module.app)

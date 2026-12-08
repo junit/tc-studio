@@ -537,10 +537,10 @@ def test_another_running_process_reads_web_policy_without_restart(manager):
 
 def test_http_requires_admin_validates_policy_and_isolates_issuer(manager, monkeypatch):
     import app as app_module
-    import apis.agent as routes
+    from apis import agent_dependencies
     import core.auth as auth
     user = CurrentUser("reader", frozenset({"operator"}), claims={"iss": "issuer-a", "tenant_id": "tenant-a"})
-    monkeypatch.setattr(routes, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     monkeypatch.setattr(auth, "authenticate_request", lambda request: user)
     client = TestClient(app_module.app)
     assert client.get("/api/agent/capabilities").status_code == 403

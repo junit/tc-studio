@@ -561,7 +561,7 @@ def test_terminal_snapshots_close_pending_questions_and_unfinished_code(event, p
 @pytest.mark.asyncio
 async def test_terminal_sse_sync_keeps_question_outcomes_and_persisted_message_id():
     import json
-    from apis.agent import _stream_run_sse
+    from apis.agent_chat_routes import _stream_run_sse
     from core.agent.run_manager import AgentRun
 
     run = AgentRun("terminal-sse-run", "sample-bot", "task")

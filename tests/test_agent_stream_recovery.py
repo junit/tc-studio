@@ -87,11 +87,11 @@ async def test_a_stalled_subscriber_does_not_drop_a_healthy_subscribers_ordered_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("terminal_is_dropped", [True, False])
 async def test_overflowed_sse_reader_receives_final_snapshot_and_termination(monkeypatch, terminal_is_dropped):
-    import apis.agent as routes
+    from apis import agent_chat_routes
 
-    monkeypatch.setattr(routes, "MAX_EVENTS_PER_RUN", 2)
+    monkeypatch.setattr(agent_chat_routes, "MAX_EVENTS_PER_RUN", 2)
     run = AgentRun("overflow-run", "sample-bot", "task")
-    stream = routes._stream_run_sse(run).body_iterator
+    stream = agent_chat_routes._stream_run_sse(run).body_iterator
     assert (await anext(stream)).startswith("event: sync\n")
     try:
         for text in ["first ", "second ", "third "]:
@@ -120,11 +120,11 @@ async def test_overflowed_sse_reader_receives_final_snapshot_and_termination(mon
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["error", "stopped"])
 async def test_overflow_recovers_terminal_question_and_execution_outcomes(monkeypatch, status):
-    import apis.agent as routes
+    from apis import agent_chat_routes
 
-    monkeypatch.setattr(routes, "MAX_EVENTS_PER_RUN", 2)
+    monkeypatch.setattr(agent_chat_routes, "MAX_EVENTS_PER_RUN", 2)
     run = AgentRun("terminal-overflow", "sample-bot", "task")
-    stream = routes._stream_run_sse(run).body_iterator
+    stream = agent_chat_routes._stream_run_sse(run).body_iterator
     await anext(stream)
     try:
         run.dispatch_event("code_start", {"step": 1, "code": "synthetic_work()"})
@@ -148,13 +148,13 @@ async def test_overflow_recovers_terminal_question_and_execution_outcomes(monkey
 
 @pytest.mark.asyncio
 async def test_live_overflow_restores_a_real_waiting_question_and_accepts_its_answer(monkeypatch):
-    import apis.agent as routes
+    from apis import agent_chat_routes
     import threading
     from core.agent.questions import normalize_questions
 
-    monkeypatch.setattr(routes, "MAX_EVENTS_PER_RUN", 2)
+    monkeypatch.setattr(agent_chat_routes, "MAX_EVENTS_PER_RUN", 2)
     run = AgentRun("question-overflow", "sample-bot", "task")
-    stream = routes._stream_run_sse(run).body_iterator
+    stream = agent_chat_routes._stream_run_sse(run).body_iterator
     await anext(stream)
     asked = threading.Event()
     dispatch = run.dispatch_event
@@ -195,11 +195,11 @@ async def test_live_overflow_restores_a_real_waiting_question_and_accepts_its_an
 
 @pytest.mark.asyncio
 async def test_running_overflow_resync_drops_already_scheduled_callbacks_then_continues(monkeypatch):
-    import apis.agent as routes
+    from apis import agent_chat_routes
 
-    monkeypatch.setattr(routes, "MAX_EVENTS_PER_RUN", 2)
+    monkeypatch.setattr(agent_chat_routes, "MAX_EVENTS_PER_RUN", 2)
     run = AgentRun("live-overflow", "sample-bot", "task")
-    stream = routes._stream_run_sse(run).body_iterator
+    stream = agent_chat_routes._stream_run_sse(run).body_iterator
     await anext(stream)
     try:
         for text in ["one ", "two ", "three "]:

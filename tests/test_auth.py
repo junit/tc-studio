@@ -222,28 +222,28 @@ def test_dry_run_redacts_tc3_authorization_header_for_non_admin(monkeypatch):
 
 
 def test_regenerate_does_not_duplicate_user_message(monkeypatch, tmp_path):
-    import apis.agent as agent_api
+    from apis import agent_chat_routes, agent_dependencies
     from core.agent.bot_manager import BotManager
 
     captured = {}
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("regenerate-fixture", "Regenerate fixture")
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     monkeypatch.setattr(
-        agent_api.bot_manager,
+        agent_dependencies.bot_manager,
         "get_last_user_message",
         lambda _bot_id, user_id=None: {"content": "retry me", "metadata": {"attachments": []}},
     )
-    monkeypatch.setattr(agent_api.bot_manager, "pop_last_assistant_message", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent_dependencies.bot_manager, "pop_last_assistant_message", lambda *args, **kwargs: None)
     monkeypatch.setattr(
-        agent_api.agent_run_manager,
+        agent_dependencies.agent_run_manager,
         "start_run",
         lambda **kwargs: captured.update(kwargs) or object(),
     )
-    monkeypatch.setattr(agent_api, "_stream_run_sse", lambda _run: "stream")
+    monkeypatch.setattr(agent_chat_routes, "_stream_run_sse", lambda _run: "stream")
 
     result = asyncio.run(
-        agent_api.regenerate_bot_stream(bot.id, CurrentUser("user-1", frozenset({"operator"})))
+        agent_chat_routes.regenerate_bot_stream(bot.id, CurrentUser("user-1", frozenset({"operator"})))
     )
 
     assert result == "stream"

@@ -13,13 +13,40 @@ import vm from 'node:vm'
 import { build } from 'vite'
 
 export async function compileComponent(filename) {
-  const componentPath = fileURLToPath(new URL(`../src/components/panels/agent/${filename}.tsx`, import.meta.url))
+  const sourceFile = filename.endsWith('.ts') ? filename : `${filename}.tsx`
+  const componentPath = fileURLToPath(new URL(`../src/components/panels/agent/${sourceFile}`, import.meta.url))
+  const inlinedAgentModules = [
+    'useAgentAttachments',
+    'useAgentFiles',
+    'useAgentKnowledge',
+    'useAgentRun',
+    'useAgentInteractions',
+    'useAgentChat',
+    'useAgentHistoryScroll',
+    'useAgentCommandCatalog',
+    'useAgentComposer',
+    'AgentChatMessages',
+    'AgentAssetDrawer',
+    'runUtils',
+  ]
   const built = await build({
     configFile: false, root: fileURLToPath(new URL('../', import.meta.url)), publicDir: false, logLevel: 'silent',
     build: {
       write: false, emptyOutDir: false, minify: false, sourcemap: false,
       lib: { entry: componentPath, formats: ['cjs'] },
-      rollupOptions: { external: (_id, importer) => Boolean(importer) },
+      rollupOptions: {
+        external: (id, importer) =>
+          Boolean(importer)
+          && !inlinedAgentModules.some((moduleName) =>
+            id === `./agent/${moduleName}`
+            || id === `./${moduleName}`
+            || id === `./${moduleName}.ts`
+            || id === `./${moduleName}.tsx`
+            || id.endsWith(`/agent/${moduleName}`)
+            || id.endsWith(`/agent/${moduleName}.ts`)
+            || id.endsWith(`/agent/${moduleName}.tsx`)
+          ),
+      },
     },
   })
   const output = (Array.isArray(built) ? built : [built]).flatMap(bundle => bundle.output)

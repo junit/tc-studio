@@ -20,23 +20,36 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
-from core.auth import CurrentUser
+from core.agent.file_parser import parse_file_summary
+from core.auth import CurrentUser, current_user
 
-from . import agent as agent_api
+from . import agent_dependencies
+from .agent_dependencies import require_bot_access
+from .agent_svg import (
+    MAX_SAFE_SVG_BYTES,
+    sanitize_svg,
+)
 
 router = APIRouter()
 
+MAX_AGENT_UPLOAD_BYTES = 50 * 1024 * 1024
+# Bound both the number and aggregate size of files an export can materialize
+# in memory.  The per-file upload limit alone does not bound generated files
+# or a long-lived bot's total export size.
+MAX_AGENT_FILES_PER_BOT = 1000
+MAX_AGENT_EXPORT_BYTES = 100 * 1024 * 1024
 
-@router.post("/bots/{bot_id}/files/cleanup", dependencies=[Depends(agent_api.require_bot_access)])
-def cleanup_bot_files(bot_id: str, user: CurrentUser = Depends(agent_api.current_user)):
+
+@router.post("/bots/{bot_id}/files/cleanup", dependencies=[Depends(require_bot_access)])
+def cleanup_bot_files(bot_id: str, user: CurrentUser = Depends(current_user)):
     """主动扫描并清理未在历史消息中引用的孤儿文件"""
     try:
-        deleted = agent_api.bot_manager.cleanup_unreferenced_files(
+        deleted = agent_dependencies.bot_manager.cleanup_unreferenced_files(
             bot_id,
             user_id=user.subject,
         )
     except Exception as exc:
-        agent_api._write_agent_audit(
+        agent_dependencies._write_agent_audit(
             user,
             action="agent.file.cleanup",
             bot_id=bot_id,
@@ -44,7 +57,7 @@ def cleanup_bot_files(bot_id: str, user: CurrentUser = Depends(agent_api.current
             metadata={"error_type": type(exc).__name__},
         )
         raise
-    agent_api._write_agent_audit(
+    agent_dependencies._write_agent_audit(
         user,
         action="agent.file.cleanup",
         bot_id=bot_id,
@@ -53,22 +66,22 @@ def cleanup_bot_files(bot_id: str, user: CurrentUser = Depends(agent_api.current
     return {"success": True, "cleaned_count": deleted}
 
 
-@router.post("/bots/{bot_id}/upload", dependencies=[Depends(agent_api.require_bot_access)])
+@router.post("/bots/{bot_id}/upload", dependencies=[Depends(require_bot_access)])
 async def upload_bot_file(
     bot_id: str,
     file: UploadFile = File(...),
-    user: CurrentUser = Depends(agent_api.current_user),
+    user: CurrentUser = Depends(current_user),
 ):
     """
     上传文件/文档/图片附件给智能体处理
     支持 DOCX, XLSX/XLS, CSV, TXT, JSON, MD, LOG, PDF, 以及各类图片
     自动提取结构化数据摘要供大模型理解
     """
-    bot = agent_api.bot_manager.get_bot(bot_id)
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
     if not bot:
         raise HTTPException(status_code=404, detail="智能体不存在")
 
-    bot_dir = agent_api.bot_manager._runtime_dir(bot_id)
+    bot_dir = agent_dependencies.bot_manager._runtime_dir(bot_id)
     uploads_dir = os.path.join(bot_dir, "uploads")
     try:
         os.makedirs(uploads_dir, exist_ok=True)
@@ -84,9 +97,9 @@ async def upload_bot_file(
     saved_name = f"{file_id}_{safe_name}"
     saved_path = os.path.abspath(os.path.join(uploads_dir, saved_name))
 
-    content = await file.read(agent_api.MAX_AGENT_UPLOAD_BYTES + 1)
-    if len(content) > agent_api.MAX_AGENT_UPLOAD_BYTES:
-        agent_api._write_agent_audit(
+    content = await file.read(MAX_AGENT_UPLOAD_BYTES + 1)
+    if len(content) > MAX_AGENT_UPLOAD_BYTES:
+        agent_dependencies._write_agent_audit(
             user,
             action="agent.file.upload",
             bot_id=bot_id,
@@ -99,19 +112,19 @@ async def upload_bot_file(
         )
         raise HTTPException(status_code=413, detail="上传文件超过 50 MiB 限制")
 
-    bot_scope = agent_api.bot_manager._metadata_scope(
+    bot_scope = agent_dependencies.bot_manager._metadata_scope(
         bot_id,
         user_id=user.subject,
         bot=bot,
     )
-    reserved = agent_api.bot_manager.metadata_store.reserve_file_slot(
+    reserved = agent_dependencies.bot_manager.metadata_store.reserve_file_slot(
         reservation_id=file_id,
         bot_id=bot_id,
-        max_files=agent_api.MAX_AGENT_FILES_PER_BOT,
+        max_files=MAX_AGENT_FILES_PER_BOT,
         **bot_scope,
     )
     if not reserved:
-        agent_api._write_agent_audit(
+        agent_dependencies._write_agent_audit(
             user,
             action="agent.file.upload",
             bot_id=bot_id,
@@ -127,11 +140,11 @@ async def upload_bot_file(
         with open(saved_path, "wb") as output:
             output.write(content)
     except OSError as exc:
-        agent_api.bot_manager.metadata_store.release_file_slot(
+        agent_dependencies.bot_manager.metadata_store.release_file_slot(
             file_id,
             **bot_scope,
         )
-        agent_api._write_agent_audit(
+        agent_dependencies._write_agent_audit(
             user,
             action="agent.file.upload",
             bot_id=bot_id,
@@ -146,18 +159,18 @@ async def upload_bot_file(
 
     try:
         parsed = await run_in_threadpool(
-            agent_api.parse_file_summary,
+            parse_file_summary,
             saved_path,
             safe_name,
         )
     except Exception as exc:
         with suppress(OSError):
             os.remove(saved_path)
-        agent_api.bot_manager.metadata_store.release_file_slot(
+        agent_dependencies.bot_manager.metadata_store.release_file_slot(
             file_id,
             **bot_scope,
         )
-        agent_api._write_agent_audit(
+        agent_dependencies._write_agent_audit(
             user,
             action="agent.file.upload",
             bot_id=bot_id,
@@ -172,11 +185,11 @@ async def upload_bot_file(
     if parsed.get("error") == "pdf_page_limit":
         with suppress(OSError):
             os.remove(saved_path)
-        agent_api.bot_manager.metadata_store.release_file_slot(
+        agent_dependencies.bot_manager.metadata_store.release_file_slot(
             file_id,
             **bot_scope,
         )
-        agent_api._write_agent_audit(
+        agent_dependencies._write_agent_audit(
             user,
             action="agent.file.upload",
             bot_id=bot_id,
@@ -189,7 +202,7 @@ async def upload_bot_file(
         )
     try:
         content_sha256 = hashlib.sha256(content).hexdigest()
-        agent_api.bot_manager.register_bot_file(
+        agent_dependencies.bot_manager.register_bot_file(
             bot_id,
             file_id=file_id,
             original_name=safe_name,
@@ -202,11 +215,11 @@ async def upload_bot_file(
     except Exception as exc:
         with suppress(OSError):
             os.remove(saved_path)
-        agent_api.bot_manager.metadata_store.release_file_slot(
+        agent_dependencies.bot_manager.metadata_store.release_file_slot(
             file_id,
             **bot_scope,
         )
-        agent_api._write_agent_audit(
+        agent_dependencies._write_agent_audit(
             user,
             action="agent.file.upload",
             bot_id=bot_id,
@@ -218,7 +231,7 @@ async def upload_bot_file(
             },
         )
         raise HTTPException(status_code=500, detail="文件元数据写入失败") from exc
-    agent_api._write_agent_audit(
+    agent_dependencies._write_agent_audit(
         user,
         action="agent.file.upload",
         bot_id=bot_id,
@@ -257,15 +270,13 @@ async def upload_bot_file(
     }
 
 
-@router.api_route(
-    "/files/{bot_id}/{filename}",
-    methods=["GET", "HEAD"],
-    dependencies=[Depends(agent_api.require_bot_access)],
-)
-@router.api_route(
+@router.get(
     "/bots/{bot_id}/files/{filename}",
-    methods=["GET", "HEAD"],
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
+)
+@router.head(
+    "/bots/{bot_id}/files/{filename}",
+    dependencies=[Depends(require_bot_access)],
 )
 def get_bot_file(
     bot_id: str,
@@ -273,7 +284,7 @@ def get_bot_file(
     download: bool = Query(default=False),
 ):
     """在线预览或下载智能体已上传的文件或生成的文件。"""
-    bot_dir = agent_api.bot_manager._runtime_dir(bot_id)
+    bot_dir = agent_dependencies.bot_manager._runtime_dir(bot_id)
     uploads_dir = os.path.join(bot_dir, "uploads")
     safe_filename = os.path.basename(filename)
     uploads_root = os.path.realpath(uploads_dir)
@@ -291,12 +302,12 @@ def get_bot_file(
         return candidate if os.path.isfile(candidate) else None
 
     file_path = None
-    bot_metadata = agent_api.bot_manager.get_bot(bot_id)
-    file_scope = agent_api.bot_manager._metadata_scope(
+    bot_metadata = agent_dependencies.bot_manager.get_bot(bot_id)
+    file_scope = agent_dependencies.bot_manager._metadata_scope(
         bot_id,
         bot=bot_metadata,
     )
-    metadata_record = agent_api.bot_manager.metadata_store.find_file(
+    metadata_record = agent_dependencies.bot_manager.metadata_store.find_file(
         bot_id,
         safe_filename,
         **file_scope,
@@ -338,8 +349,8 @@ def get_bot_file(
     if mime_type == "image/svg+xml":
         try:
             with open(file_path, "rb") as svg_file:
-                svg_content = svg_file.read(agent_api.MAX_SAFE_SVG_BYTES + 1)
-            sanitized_svg = agent_api.sanitize_svg(svg_content)
+                svg_content = svg_file.read(MAX_SAFE_SVG_BYTES + 1)
+            sanitized_svg = sanitize_svg(svg_content)
         except (OSError, ValueError):
             disposition = "attachment"
             media_type = "application/octet-stream"
@@ -392,14 +403,14 @@ def get_bot_file(
     return response
 
 
-@router.get("/bots/{bot_id}/files", dependencies=[Depends(agent_api.require_bot_access)])
+@router.get("/bots/{bot_id}/files", dependencies=[Depends(require_bot_access)])
 def list_bot_files(
     bot_id: str,
-    user: CurrentUser = Depends(agent_api.current_user),
+    user: CurrentUser = Depends(current_user),
 ):
     """产出物与文件管理中心：获取智能体所有上传与生成的文件清单"""
     return {
-        "files": agent_api.bot_manager.list_bot_files(
+        "files": agent_dependencies.bot_manager.list_bot_files(
             bot_id,
             user_id=user.subject,
         )
@@ -408,22 +419,22 @@ def list_bot_files(
 
 @router.delete(
     "/bots/{bot_id}/files/{filename}",
-    dependencies=[Depends(agent_api.require_bot_access)],
+    dependencies=[Depends(require_bot_access)],
 )
 def delete_bot_file(
     bot_id: str,
     filename: str,
-    user: CurrentUser = Depends(agent_api.current_user),
+    user: CurrentUser = Depends(current_user),
 ):
     """删除智能体文件中心里的单个文件"""
     try:
-        ok = agent_api.bot_manager.delete_bot_file(
+        ok = agent_dependencies.bot_manager.delete_bot_file(
             bot_id,
             filename,
             user_id=user.subject,
         )
     except Exception as exc:
-        agent_api._write_agent_audit(
+        agent_dependencies._write_agent_audit(
             user,
             action="agent.file.delete",
             bot_id=bot_id,
@@ -435,7 +446,7 @@ def delete_bot_file(
         )
         raise
     if not ok:
-        agent_api._write_agent_audit(
+        agent_dependencies._write_agent_audit(
             user,
             action="agent.file.delete",
             bot_id=bot_id,
@@ -446,7 +457,7 @@ def delete_bot_file(
             },
         )
         raise HTTPException(status_code=404, detail="文件不存在或删除失败")
-    agent_api._write_agent_audit(
+    agent_dependencies._write_agent_audit(
         user,
         action="agent.file.delete",
         bot_id=bot_id,
@@ -466,24 +477,24 @@ def _unique_archive_name(clean_name: str, used_names: set[str]) -> str:
     return archive_name
 
 
-@router.get("/bots/{bot_id}/files-export", dependencies=[Depends(agent_api.require_bot_access)])
+@router.get("/bots/{bot_id}/files-export", dependencies=[Depends(require_bot_access)])
 def export_all_bot_files(
     bot_id: str,
-    user: CurrentUser = Depends(agent_api.current_user),
+    user: CurrentUser = Depends(current_user),
 ):
     """一键打包下载智能体所有产出物与文件。"""
-    bot = agent_api.bot_manager.get_bot(bot_id)
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
     if not bot:
         raise HTTPException(status_code=404, detail="智能体不存在")
 
-    bot_dir = agent_api.bot_manager._runtime_dir(bot_id, user.subject)
+    bot_dir = agent_dependencies.bot_manager._runtime_dir(bot_id, user.subject)
     uploads_dir = os.path.join(bot_dir, "uploads")
-    scope = agent_api.bot_manager._metadata_scope(
+    scope = agent_dependencies.bot_manager._metadata_scope(
         bot_id,
         user_id=user.subject,
         bot=bot,
     )
-    records = agent_api.bot_manager.metadata_store.list_files(bot_id, **scope)
+    records = agent_dependencies.bot_manager.metadata_store.list_files(bot_id, **scope)
     if not records:
         raise HTTPException(status_code=404, detail="该智能体当前暂无任何产出物或文件")
 
@@ -498,7 +509,7 @@ def export_all_bot_files(
             or fn.lower().endswith((".tmp", ".bin"))
         ):
             continue
-        if len(export_files) >= agent_api.MAX_AGENT_FILES_PER_BOT:
+        if len(export_files) >= MAX_AGENT_FILES_PER_BOT:
             break
         file_path = os.path.join(uploads_dir, fn)
         try:
@@ -516,12 +527,12 @@ def export_all_bot_files(
                     continue
         except OSError as exc:
             raise HTTPException(status_code=500, detail="读取待导出文件失败") from exc
-        if total_bytes + size > agent_api.MAX_AGENT_EXPORT_BYTES:
+        if total_bytes + size > MAX_AGENT_EXPORT_BYTES:
             break
         export_files.append((str(record["original_name"] or fn), file_path, size))
         total_bytes += size
     if not export_files:
-        agent_api._write_agent_audit(
+        agent_dependencies._write_agent_audit(
             user,
             action="agent.file.export",
             bot_id=bot_id,
@@ -540,15 +551,15 @@ def export_all_bot_files(
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as archive:
             used_names = set()
             for filename, file_path, _size in export_files:
-                archive_name = agent_api._unique_archive_name(filename, used_names)
+                archive_name = _unique_archive_name(filename, used_names)
                 archive.write(file_path, arcname=archive_name)
-                if tmp.tell() > agent_api.MAX_AGENT_EXPORT_BYTES:
+                if tmp.tell() > MAX_AGENT_EXPORT_BYTES:
                     raise HTTPException(
                         status_code=413,
                         detail="导出文件压缩结果超过 100 MiB 安全上限",
                     )
         tmp.flush()
-        if os.path.getsize(tmp_path) > agent_api.MAX_AGENT_EXPORT_BYTES:
+        if os.path.getsize(tmp_path) > MAX_AGENT_EXPORT_BYTES:
             raise HTTPException(
                 status_code=413,
                 detail="导出文件压缩结果超过 100 MiB 安全上限",
@@ -558,7 +569,7 @@ def export_all_bot_files(
             tmp.close()
         with suppress(OSError):
             os.remove(tmp_path)
-        agent_api._write_agent_audit(
+        agent_dependencies._write_agent_audit(
             user,
             action="agent.file.export",
             bot_id=bot_id,
@@ -583,7 +594,7 @@ def export_all_bot_files(
                     if not chunk:
                         break
                     yield chunk
-            agent_api._write_agent_audit(
+            agent_dependencies._write_agent_audit(
                 user,
                 action="agent.file.export",
                 bot_id=bot_id,
@@ -593,7 +604,7 @@ def export_all_bot_files(
                 },
             )
         except Exception as exc:
-            agent_api._write_agent_audit(
+            agent_dependencies._write_agent_audit(
                 user,
                 action="agent.file.export",
                 bot_id=bot_id,
@@ -615,20 +626,3 @@ def export_all_bot_files(
             )
         },
     )
-
-
-_EXPORTED_ROUTE_NAMES = (
-    "cleanup_bot_files",
-    "delete_bot_file",
-    "export_all_bot_files",
-    "get_bot_file",
-    "list_bot_files",
-    "upload_bot_file",
-)
-
-for _route_name in _EXPORTED_ROUTE_NAMES:
-    setattr(agent_api, _route_name, globals()[_route_name])
-setattr(agent_api, "_unique_archive_name", _unique_archive_name)
-
-if not getattr(agent_api, "_REGISTERING_AGENT_SUBROUTERS", False):
-    agent_api.router.include_router(router)

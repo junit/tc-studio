@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from fastapi.testclient import TestClient
 
 from app import app
-from apis.agent import sanitize_svg
+from apis.agent_svg import sanitize_svg
 from core.agent.bot_manager import BotManager, bot_manager
 from core.agent.chart_rendering import render_chart
 from core.agent.file_workspace import _confined_open, _save_generated_file
@@ -899,7 +899,7 @@ def test_file_hub_and_regenerate_api(temp_bot_manager):
         sha256=None,
     )
 
-    with patch("apis.agent.bot_manager", temp_bot_manager):
+    with patch("apis.agent_dependencies.bot_manager", temp_bot_manager):
         # 查询文件列表
         res_files = client.get(f"/api/agent/bots/{bot_id}/files")
         assert res_files.status_code == 200
@@ -946,7 +946,7 @@ def test_file_hub_and_regenerate_api(temp_bot_manager):
 
 
 def test_bot_file_serving_and_preview(temp_bot_manager):
-    """测试文件获取双路由（/bots/{id}/files/与/files/{id}/）与 inline 图片预览"""
+    """测试正式文件路径的预览、HEAD 和下载。"""
     client = TestClient(app)
     bot_id = "default_assistant"
 
@@ -968,18 +968,25 @@ def test_bot_file_serving_and_preview(temp_bot_manager):
         sha256=None,
     )
 
-    with patch("apis.agent.bot_manager", temp_bot_manager):
-        # 1. 测试旧版路由直接获取全名
-        r1 = client.get(f"/api/agent/files/{bot_id}/{img_name}")
-        assert r1.status_code == 200
-        assert r1.headers["content-type"].startswith("image/png")
-        assert "inline" in r1.headers.get("content-disposition", "")
+    with patch("apis.agent_dependencies.bot_manager", temp_bot_manager):
+        file_url = f"/api/agent/bots/{bot_id}/files/{img_name}"
+        preview = client.get(file_url)
+        assert preview.status_code == 200
+        assert preview.headers["content-type"].startswith("image/png")
+        assert "inline" in preview.headers["content-disposition"]
+        assert len(preview.content) == os.path.getsize(img_path)
 
-        # 2. 测试新版路由带 /bots/ 前缀直接获取全名 (解决 405 问题)
-        r2 = client.get(f"/api/agent/bots/{bot_id}/files/{img_name}")
-        assert r2.status_code == 200
-        assert r2.headers["content-type"].startswith("image/png")
-        assert "inline" in r2.headers.get("content-disposition", "")
+        head = client.head(file_url)
+        assert head.status_code == 200
+        assert head.content == b""
+        for header in ("content-type", "content-length", "content-disposition"):
+            assert head.headers[header] == preview.headers[header]
+
+        download = client.get(file_url, params={"download": "true"})
+        assert download.status_code == 200
+        assert "attachment" in download.headers["content-disposition"]
+        assert download.content == preview.content
+        assert client.get(f"/api/agent/files/{bot_id}/{img_name}").status_code == 404
 
         # 3. 原始展示名不能替代 SQLite 登记的 stored_name
         r3 = client.get(f"/api/agent/bots/{bot_id}/files/screenshot.png")
@@ -1176,7 +1183,7 @@ def test_rag_manager_and_knowledge_api(temp_bot_manager, tmp_path):
 
     # 4. 测试 API 接口
     client = TestClient(app)
-    with patch("apis.agent.bot_manager", temp_bot_manager), patch("apis.agent.rag_manager", rag):
+    with patch("apis.agent_dependencies.bot_manager", temp_bot_manager), patch("apis.agent_dependencies.rag_manager", rag):
         # 4.1 列出文档
         res_list = client.get(f"/api/agent/bots/{bot_id}/knowledge/docs")
         assert res_list.status_code == 200
@@ -1226,7 +1233,7 @@ def test_orchestration_topology_api(temp_bot_manager):
     }
     temp_bot_manager.record_orchestration(event1)
 
-    with patch("apis.agent.bot_manager", temp_bot_manager):
+    with patch("apis.agent_dependencies.bot_manager", temp_bot_manager):
         # 获取全局拓扑
         res = client.get("/api/agent/topology")
         assert res.status_code == 200
@@ -1306,7 +1313,7 @@ def test_consent_gate_and_chat_export_api(temp_bot_manager):
         }
     )
 
-    with patch("apis.agent.bot_manager", temp_bot_manager):
+    with patch("apis.agent_dependencies.bot_manager", temp_bot_manager):
         # 导出 Markdown
         res_md = client.get(f"/api/agent/bots/{bot_id}/export?format=markdown")
         assert res_md.status_code == 200
@@ -1353,7 +1360,7 @@ def test_provider_ssot_templates_and_security_endpoints(temp_bot_manager):
     """测试大模型提供商单点真实源 (SSoT)、预设角色模板库以及高危操作安全拦截配置"""
     client = TestClient(app)
 
-    with patch("apis.agent.bot_manager", temp_bot_manager):
+    with patch("apis.agent_dependencies.bot_manager", temp_bot_manager):
         # 1. 验证大模型配置提供商包含主流国内厂商与标准预设
         res_cfg = client.get("/api/agent/config")
         assert res_cfg.status_code == 200
@@ -1458,7 +1465,7 @@ def test_fetch_available_models_api():
         ]
     }
     with patch("requests.get", return_value=mock_resp), patch(
-        "apis.agent.socket.getaddrinfo",
+        "core.agent.model_url_guard.socket.getaddrinfo",
         return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
     ):
         res2 = client.post("/api/agent/models", json={
@@ -1475,7 +1482,7 @@ def test_fetch_available_models_api():
 
     # 3. 模拟远程超时/异常时的优雅降级
     with patch("requests.get", side_effect=Exception("Connection timed out")), patch(
-        "apis.agent.socket.getaddrinfo",
+        "core.agent.model_url_guard.socket.getaddrinfo",
         return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
     ):
         res3 = client.post("/api/agent/models", json={
@@ -1773,9 +1780,9 @@ def test_api_file_download_endpoint(temp_bot_manager, monkeypatch):
     import io
     from contextlib import closing
     from openpyxl import Workbook
-    from apis import agent as agent_api
+    from apis import agent_dependencies
     from core.agent.generated_files import GeneratedFileSession
-    monkeypatch.setattr(agent_api, "bot_manager", temp_bot_manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", temp_bot_manager)
     workbook = Workbook()
     workbook.active.append(["synthetic report"])
     content = io.BytesIO()

@@ -8,7 +8,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import apis.agent as agent_api
+from apis import agent
+from apis import agent_dependencies
 import core.agent.bot_manager as bot_manager_module
 from core.agent.bot_manager import BotManager, ResourceQuotaExceeded
 from core.agent.capabilities import CAPABILITY_CATALOG, _read_tools, _skill_tools
@@ -224,10 +225,10 @@ def test_script_skill_delete_requires_current_revision(tmp_path):
 def test_guideline_and_script_skill_lifecycle_http(tmp_path, monkeypatch):
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("http-lifecycle", "HTTP lifecycle")
-    monkeypatch.setattr(agent_api, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
 
     api_app = FastAPI()
-    api_app.include_router(agent_api.router)
+    api_app.include_router(agent.router)
 
     with TestClient(api_app) as client:
         created_guideline = client.post(
@@ -305,6 +306,35 @@ def test_guideline_and_script_skill_lifecycle_http(tmp_path, monkeypatch):
         )
         assert deleted_skill.status_code == 200
         assert deleted_skill.json()["success"] is True
+
+
+def test_agent_route_modules_keep_their_public_paths():
+    api_app = FastAPI()
+    api_app.include_router(agent.router)
+
+    paths = api_app.openapi()["paths"]
+
+    assert {
+        "/api/agent/capabilities",
+        "/api/agent/config",
+        "/api/agent/models",
+        "/api/agent/bots",
+        "/api/agent/bots/generate-preview",
+        "/api/agent/bots/{bot_id}",
+        "/api/agent/bots/{bot_id}/history",
+        "/api/agent/bots/{bot_id}/ownership",
+        "/api/agent/active-runs",
+        "/api/agent/bots/{bot_id}/chat",
+        "/api/agent/bots/{bot_id}/chat/stream",
+        "/api/agent/bots/{bot_id}/approvals/{approval_id}",
+        "/api/agent/bots/{bot_id}/questions/{question_id}",
+    } <= paths.keys()
+
+    file_path = "/api/agent/bots/{bot_id}/files/{filename}"
+    assert {"get", "head", "delete"} <= paths[file_path].keys()
+    assert "/api/agent/files/{bot_id}/{filename}" not in paths
+    operation_ids = [operation["operationId"] for methods in paths.values() for operation in methods.values()]
+    assert len(operation_ids) == len(set(operation_ids))
 
 
 def test_persistent_context_renderer_has_one_shared_injection_policy():

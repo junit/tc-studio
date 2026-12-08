@@ -141,7 +141,7 @@ def test_active_run_listing_hides_private_bot_from_same_tenant_user(tmp_path, mo
     from fastapi.testclient import TestClient
 
     import app as app_module
-    import apis.agent as routes
+    from apis import agent_dependencies
     import core.agent.bot_manager as bot_module
     import core.auth as auth
     from core.agent.bot_manager import BotManager
@@ -156,8 +156,8 @@ def test_active_run_listing_hides_private_bot_from_same_tenant_user(tmp_path, mo
     runs = AgentRunManager()
     runs._bot_manager = manager
     monkeypatch.setattr(bot_module, "bot_manager", manager)
-    monkeypatch.setattr(routes, "bot_manager", manager)
-    monkeypatch.setattr(routes, "agent_run_manager", runs)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "agent_run_manager", runs)
     state = SimpleNamespace(user=owner)
     monkeypatch.setattr(auth, "authenticate_request", lambda _request: state.user)
 
@@ -390,15 +390,15 @@ def test_shared_copy_replaces_only_the_frontmatter_name(tmp_path, header_name):
 
 @pytest.mark.parametrize("script_name", ["_report__v2_", "Batch_Mute", "___", "a" * 100])
 def test_script_skill_package_draft_name_is_publishable(tmp_path, monkeypatch, script_name):
-    import apis.agent as routes
+    from apis import agent_dependencies, agent_lifecycle
     from core.agent.bot_manager import BotManager
     from core.extensions.bundles import inspect_files
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
-    monkeypatch.setattr(routes, "bot_manager", manager)
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     bot = manager.create_bot("draft_names", "draft names")
     saved = manager.save_script_skill(bot.id, script_name, "draft probe", "result = 'ok'")
-    draft = routes.script_skill_package_draft(bot.id, script_name, saved.revision)
+    draft = agent_lifecycle.script_skill_package_draft(bot.id, script_name, saved.revision)
     manifest, files = inspect_files([("SKILL.md", draft["markdown"].encode()),
                                      *((path, content.encode()) for path, content in draft["files"].items())])
     assert 1 <= len(manifest["name"]) <= 64

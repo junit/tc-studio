@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 
 def test_ollama_official_bypass_never_skips_local_port_validation():
-    from apis.agent import _is_official_model_base_url
+    from apis.agent_runtime_routes import _is_official_model_base_url
 
     assert _is_official_model_base_url("ollama", "http://localhost:6379") is False
     assert _is_official_model_base_url("ollama", "http://localhost:11434") is False
@@ -14,12 +14,13 @@ def test_ollama_official_bypass_never_skips_local_port_validation():
 def test_non_admin_can_probe_allowed_local_ollama_without_key():
     from unittest.mock import MagicMock, patch
 
-    from apis.agent import FetchModelsPayload, fetch_available_models
+    from apis.agent_schemas import FetchModelsPayload
+    from apis.agent_runtime_routes import fetch_available_models
     from core.auth import CurrentUser
 
     response = MagicMock(status_code=200)
     response.json.return_value = {"models": [{"name": "llama3"}]}
-    with patch("apis.agent.requests.get", return_value=response):
+    with patch("apis.agent_runtime_routes.requests.get", return_value=response):
         result = fetch_available_models(
             FetchModelsPayload(provider="ollama", base_url="http://localhost:11434"),
             CurrentUser("user-1"),
@@ -33,14 +34,15 @@ def test_official_model_probe_does_not_bypass_dns_ssrf_guard(monkeypatch):
     from fastapi import HTTPException
     from unittest.mock import patch
 
-    from apis.agent import FetchModelsPayload, fetch_available_models
+    from apis.agent_schemas import FetchModelsPayload
+    from apis.agent_runtime_routes import fetch_available_models
     from core.auth import CurrentUser
 
     monkeypatch.setattr(
         "core.agent.model_url_guard.socket.getaddrinfo",
         lambda host, port=None, **_: [(2, 1, 6, "", ("127.0.0.1", port or 443))],
     )
-    with patch("apis.agent.requests.get") as request:
+    with patch("apis.agent_runtime_routes.requests.get") as request:
         with pytest.raises(HTTPException) as exc_info:
             fetch_available_models(
                 FetchModelsPayload(
@@ -58,7 +60,7 @@ def test_persistence_rejects_private_model_base_url():
     import pytest
     from fastapi import HTTPException
 
-    from apis.agent import _validate_model_override_for_persistence
+    from apis.agent_runtime_routes import _validate_model_override_for_persistence
     from core.auth import CurrentUser
 
     override = {"provider": "custom", "base_url": "http://10.0.0.5:8000/v1", "api_key": "sk-user"}
@@ -76,16 +78,16 @@ def test_persistence_non_admin_custom_url_requires_own_api_key(monkeypatch):
     import pytest
     from fastapi import HTTPException
 
-    from apis.agent import _validate_model_override_for_persistence
+    from apis.agent_runtime_routes import _validate_model_override_for_persistence
     from core.auth import CurrentUser
 
     class _Cfg:
         provider = "deepseek"
 
-    import apis.agent as agent_api
+    from apis import agent_dependencies
 
     monkeypatch.setattr("core.agent.model_url_guard.socket.getaddrinfo", _fake_public_getaddrinfo)
-    monkeypatch.setattr(agent_api.bot_manager, "get_llm_config", lambda: _Cfg())
+    monkeypatch.setattr(agent_dependencies.bot_manager, "get_llm_config", lambda: _Cfg())
     override = {"provider": "custom", "base_url": "https://relay.example.com/v1"}
     with pytest.raises(HTTPException) as exc_info:
         _validate_model_override_for_persistence(override, CurrentUser("user-1", frozenset({"operator"})))
@@ -96,7 +98,7 @@ def test_persistence_non_admin_custom_url_requires_own_api_key(monkeypatch):
 
 
 def test_persistence_non_admin_official_or_local_url_without_key_allowed(monkeypatch):
-    from apis.agent import _validate_model_override_for_persistence
+    from apis.agent_runtime_routes import _validate_model_override_for_persistence
     from core.auth import CurrentUser
 
     monkeypatch.setattr("core.agent.model_url_guard.socket.getaddrinfo", _fake_public_getaddrinfo)
@@ -118,6 +120,25 @@ def test_engine_create_model_rejects_private_base_url():
     cfg = LLMConfig(provider="custom", model_name="m", base_url="http://169.254.169.254/v1", api_key="k")
     with pytest.raises(ValueError, match="安全策略拒绝"):
         agent_engine.create_model(cfg)
+
+
+def test_engine_create_model_uses_sdk_transport_timeouts(monkeypatch):
+    from core.agent.engine import agent_engine
+    from core.agent.models import LLMConfig
+
+    monkeypatch.setattr("core.agent.model_url_guard.socket.getaddrinfo", _fake_public_getaddrinfo)
+    model = agent_engine.create_model(LLMConfig(
+        provider="custom", model_name="test", base_url="https://model.example.com/v1", api_key="test-key",
+    ))
+
+    with model.client as client:
+        assert client._client.timeout.as_dict() == {
+            "connect": 5.0,
+            "read": 60.0,
+            "write": 60.0,
+            "pool": 60.0,
+        }
+        assert client.max_retries == 0
 
 
 def test_configured_private_ip_is_allowed_only_when_explicitly_allowlisted(monkeypatch):

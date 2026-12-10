@@ -1,5 +1,14 @@
 import React, { useEffect, useRef, useState, useMemo } from 'react'
-import * as echarts from 'echarts'
+import * as echarts from 'echarts/core'
+import { BarChart, LineChart as EchartsLineChart, PieChart as EchartsPieChart, RadarChart } from 'echarts/charts'
+import {
+  GeoComponent,
+  GridComponent,
+  LegendComponent,
+  TitleComponent,
+  TooltipComponent,
+} from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
 import {
   BarChart3,
   LineChart,
@@ -11,6 +20,19 @@ import {
   RefreshCw,
   AlertCircle
 } from 'lucide-react'
+
+echarts.use([
+  BarChart,
+  EchartsLineChart,
+  EchartsPieChart,
+  RadarChart,
+  GeoComponent,
+  GridComponent,
+  LegendComponent,
+  TitleComponent,
+  TooltipComponent,
+  CanvasRenderer,
+])
 
 interface EChartsViewerProps {
   code: string
@@ -120,7 +142,7 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
         }
       }
 
-      const generatedOption: echarts.EChartsOption = {
+      const generatedOption: echarts.EChartsCoreOption = {
         title: title ? { text: title, left: 'center', textStyle: { fontSize: 13, fontWeight: 'bold' } } : undefined,
         tooltip: { trigger: chartType === 'pie' ? 'item' : 'axis' },
         grid: chartType === 'pie' ? undefined : { left: '3%', right: '4%', bottom: '3%', containLabel: true },

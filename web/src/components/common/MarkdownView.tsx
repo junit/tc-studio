@@ -1,10 +1,46 @@
 import React, { useEffect, useMemo, useState, useRef } from 'react'
 import { Marked, marked } from 'marked'
-import hljs from 'highlight.js'
+import hljs from 'highlight.js/lib/core'
+import bash from 'highlight.js/lib/languages/bash'
+import css from 'highlight.js/lib/languages/css'
+import javascript from 'highlight.js/lib/languages/javascript'
+import json from 'highlight.js/lib/languages/json'
+import markdown from 'highlight.js/lib/languages/markdown'
+import python from 'highlight.js/lib/languages/python'
+import sql from 'highlight.js/lib/languages/sql'
+import typescript from 'highlight.js/lib/languages/typescript'
+import xml from 'highlight.js/lib/languages/xml'
+import yaml from 'highlight.js/lib/languages/yaml'
 import 'highlight.js/styles/atom-one-dark.css'
 import { Copy, Check } from 'lucide-react'
-import { EChartsViewer } from '@/components/agent/EChartsViewer'
 import { fetchAuthenticatedBlob } from '@/lib/auth'
+
+const lazyComponent = (loader: () => Promise<{ default: React.ComponentType<any> }>) => {
+  if (typeof React.lazy === 'function') return React.lazy(loader)
+  return (() => null) as React.ComponentType<any>
+}
+
+const LazyBoundary = ({ children }: { children: React.ReactNode }) => {
+  if (typeof React.Suspense === 'function') {
+    return React.createElement(React.Suspense, { fallback: null }, children)
+  }
+  return children
+}
+
+const EChartsViewer = lazyComponent(() =>
+  import('@/components/agent/EChartsViewer').then(({ EChartsViewer }) => ({ default: EChartsViewer }))
+)
+
+if (typeof hljs.registerLanguage === 'function') {
+  for (const [name, definition] of Object.entries({ bash, css, javascript, json, markdown, python, sql, typescript, xml, yaml })) {
+    const languageFactory = typeof definition === 'function'
+      ? definition
+      : (definition as { default?: unknown } | null)?.default
+    if (typeof languageFactory === 'function') {
+      hljs.registerLanguage(name, languageFactory as Parameters<typeof hljs.registerLanguage>[1])
+    }
+  }
+}
 
 interface MarkdownViewProps {
   content: string
@@ -450,7 +486,11 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
         <div className={`space-y-3 ${copyable && copyMode === 'floating' ? 'pr-16' : ''} ${className}`}>
           {segments.map((seg, idx) => {
             if (seg.type === 'echarts') {
-              return <EChartsViewer key={idx} code={seg.text} />
+              return (
+                <LazyBoundary key={idx}>
+                  <EChartsViewer code={seg.text} />
+                </LazyBoundary>
+              )
             }
             let html = ''
             try {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { lazy, Suspense, useState, useEffect } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   ChevronLeft,
@@ -13,12 +13,6 @@ import {
   Bot,
 } from 'lucide-react'
 import { Header } from '@/components/common/Header'
-import { ApiTreePanel } from '@/components/panels/ApiTreePanel'
-import { ApiWorkbenchPanel } from '@/components/panels/ApiWorkbenchPanel'
-import { BatchCenter } from '@/components/panels/BatchCenter'
-import { SettingsPanel } from '@/components/panels/SettingsPanel'
-import { DocsCenterPanel } from '@/components/panels/DocsCenterPanel'
-import { AgentPanel } from '@/components/panels/AgentPanel'
 import { useApiStore } from '@/stores/apiStore'
 import { readTcStorage, writeTcStorage } from '@/lib/storage'
 
@@ -26,6 +20,33 @@ export type MainNavTab = 'sandbox' | 'docs' | 'batch' | 'agent' | 'settings'
 
 const VALID_TABS: MainNavTab[] = ['sandbox', 'docs', 'batch', 'agent', 'settings']
 const NAV_STORAGE_KEY = 'active_main_nav_tab'
+
+const ApiTreePanel = lazy(() =>
+  import('@/components/panels/ApiTreePanel').then(({ ApiTreePanel }) => ({ default: ApiTreePanel }))
+)
+const ApiWorkbenchPanel = lazy(() =>
+  import('@/components/panels/ApiWorkbenchPanel').then(({ ApiWorkbenchPanel }) => ({ default: ApiWorkbenchPanel }))
+)
+const DocsCenterPanel = lazy(() =>
+  import('@/components/panels/DocsCenterPanel').then(({ DocsCenterPanel }) => ({ default: DocsCenterPanel }))
+)
+const BatchCenter = lazy(() =>
+  import('@/components/panels/BatchCenter').then(({ BatchCenter }) => ({ default: BatchCenter }))
+)
+const AgentPanel = lazy(() =>
+  import('@/components/panels/AgentPanel').then(({ AgentPanel }) => ({ default: AgentPanel }))
+)
+const SettingsPanel = lazy(() =>
+  import('@/components/panels/SettingsPanel').then(({ SettingsPanel }) => ({ default: SettingsPanel }))
+)
+
+function PanelFallback({ label = '页面加载中…' }: { label?: string }) {
+  return (
+    <div className="flex h-full min-h-32 items-center justify-center text-sm text-slate-500 dark:text-slate-400">
+      {label}
+    </div>
+  )
+}
 
 function getInitialNavTab(): MainNavTab {
   if (typeof window === 'undefined') return 'sandbox'
@@ -212,16 +233,18 @@ export function App() {
                 }}
                 className="h-full"
               >
-                <ApiTreePanel
-                  isMobile={isMobile}
-                  onNavigateToBatch={() => {
-                    setActiveTab('batch')
-                    if (isMobile && isSidebarOpen) toggleSidebar()
-                  }}
-                  onCloseSidebar={() => {
-                    if (isSidebarOpen) toggleSidebar()
-                  }}
-                />
+                <Suspense fallback={<PanelFallback label="API 导航加载中…" />}>
+                  <ApiTreePanel
+                    isMobile={isMobile}
+                    onNavigateToBatch={() => {
+                      setActiveTab('batch')
+                      if (isMobile && isSidebarOpen) toggleSidebar()
+                    }}
+                    onCloseSidebar={() => {
+                      if (isSidebarOpen) toggleSidebar()
+                    }}
+                  />
+                </Suspense>
               </div>
             </motion.aside>
 
@@ -277,20 +300,36 @@ export function App() {
 
             {/* 右侧互动调试沙箱工作台 */}
             <section className="flex-1 h-full min-w-0 overflow-hidden relative">
-              <ApiWorkbenchPanel onSwitchToBatch={() => setActiveTab('batch')} />
+              <Suspense fallback={<PanelFallback label="接口工作台加载中…" />}>
+                <ApiWorkbenchPanel onSwitchToBatch={() => setActiveTab('batch')} />
+              </Suspense>
             </section>
           </div>
         )}
 
         {activeTab === 'docs' && (
-          <DocsCenterPanel onNavigateToSandbox={() => setActiveTab('sandbox')} />
+          <Suspense fallback={<PanelFallback label="文档中心加载中…" />}>
+            <DocsCenterPanel onNavigateToSandbox={() => setActiveTab('sandbox')} />
+          </Suspense>
         )}
 
-        {activeTab === 'batch' && <BatchCenter />}
+        {activeTab === 'batch' && (
+          <Suspense fallback={<PanelFallback label="批量调用加载中…" />}>
+            <BatchCenter />
+          </Suspense>
+        )}
 
-        {activeTab === 'agent' && <AgentPanel />}
+        {activeTab === 'agent' && (
+          <Suspense fallback={<PanelFallback label="智能体加载中…" />}>
+            <AgentPanel />
+          </Suspense>
+        )}
 
-        {activeTab === 'settings' && <SettingsPanel />}
+        {activeTab === 'settings' && (
+          <Suspense fallback={<PanelFallback label="环境配置加载中…" />}>
+            <SettingsPanel />
+          </Suspense>
+        )}
       </main>
 
       {/* 移动端/平板专属：底部快捷原生 Tab 导航条 (LG 屏幕 1024px 以上自动隐藏) */}

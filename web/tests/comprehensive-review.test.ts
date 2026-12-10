@@ -3,6 +3,16 @@ import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { Marked, marked } from 'marked'
 import hljs from 'highlight.js'
+import bash from 'highlight.js/lib/languages/bash'
+import css from 'highlight.js/lib/languages/css'
+import javascript from 'highlight.js/lib/languages/javascript'
+import json from 'highlight.js/lib/languages/json'
+import markdown from 'highlight.js/lib/languages/markdown'
+import python from 'highlight.js/lib/languages/python'
+import sql from 'highlight.js/lib/languages/sql'
+import typescript from 'highlight.js/lib/languages/typescript'
+import xml from 'highlight.js/lib/languages/xml'
+import yaml from 'highlight.js/lib/languages/yaml'
 import { compileComponent } from '../scripts/test-mcp-observation.mjs'
 import { commandInvocation, type SlashCommand } from '../src/lib/slash-commands.ts'
 
@@ -36,7 +46,11 @@ test('MarkdownView blocks protocol-relative slash/backslash hrefs at render time
     react: { default: react, ...react },
     'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
     marked: { Marked, marked },
-    'highlight.js': { default: hljs },
+    'highlight.js/lib/core': { default: hljs },
+    ...Object.fromEntries(
+      Object.entries({ bash, css, javascript, json, markdown, python, sql, typescript, xml, yaml })
+        .map(([name, definition]) => [`highlight.js/lib/languages/${name}`, { default: definition }])
+    ),
     'highlight.js/styles/atom-one-dark.css': {},
     'lucide-react': new Proxy({}, { get: (_t, name) => String(name) }),
     '@/components/agent/EChartsViewer': { EChartsViewer: 'EChartsViewer' },

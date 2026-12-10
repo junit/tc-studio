@@ -48,8 +48,6 @@ import { AgentChatMessages } from './agent/AgentChatMessages'
 import { AgentAssetDrawer, type AgentAssetTab } from './agent/AgentAssetDrawer'
 import { AgentTopologyViewer } from '@/components/agent/AgentTopologyViewer'
 import { findPendingQuestion } from '@/lib/agent-questions'
-import { AgentSettingsDialog } from './agent/AgentSettingsDialog'
-import { ExtensionManagerDialog } from './agent/ExtensionManagerDialog'
 import { ScriptSkillEditor } from './agent/ScriptSkillEditor'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { ScriptSkillReview } from './agent/SkillReviewPanel'
@@ -76,6 +74,25 @@ import {
 
 
 const AVATAR_PRESETS = ['🤖', '⚡', '🛡️', '🔍', '📊', '🚀', '💬', '👑', '🛠️', '🎯', '💡', '🐧', '🐱', '🦊', '🌐']
+
+const lazyComponent = (loader: () => Promise<{ default: React.ComponentType<any> }>) => {
+  if (typeof React.lazy === 'function') return React.lazy(loader)
+  return (() => null) as React.ComponentType<any>
+}
+
+const LazyBoundary = ({ children }: { children: React.ReactNode }) => {
+  if (typeof React.Suspense === 'function') {
+    return React.createElement(React.Suspense, { fallback: null }, children)
+  }
+  return children
+}
+
+const AgentSettingsDialog = lazyComponent(() =>
+  import('./agent/AgentSettingsDialog').then(({ AgentSettingsDialog }) => ({ default: AgentSettingsDialog }))
+)
+const ExtensionManagerDialog = lazyComponent(() =>
+  import('./agent/ExtensionManagerDialog').then(({ ExtensionManagerDialog }) => ({ default: ExtensionManagerDialog }))
+)
 
 function formatChatTime(timestamp?: string): string {
   if (!timestamp) return ''
@@ -2573,7 +2590,9 @@ export const AgentPanel: React.FC = () => {
 
       {/* 服务级配置与当前认证范围的能力策略，共用一个草稿/保存入口。 */}
       {isModelModalOpen && isAdminUser && (
-        <AgentSettingsDialog onClose={() => setIsModelModalOpen(false)} onModelSaved={setLlmConfig} returnFocusTo={modelSettingsTriggerRef.current} />
+        <LazyBoundary>
+          <AgentSettingsDialog onClose={() => setIsModelModalOpen(false)} onModelSaved={setLlmConfig} returnFocusTo={modelSettingsTriggerRef.current} />
+        </LazyBoundary>
       )}
 
       {/* 6.5 编辑智能体资料弹窗 (名称、头像、描述) */}
@@ -2674,7 +2693,11 @@ export const AgentPanel: React.FC = () => {
         </div>
       )}
 
-      {extensionDialog && <ExtensionManagerDialog key={activeBotId} botId={activeBotId} initialConnection={extensionDialog.connectionId} initialPackage={extensionDialog.packageId} initialTab={extensionDialog.tab} initialDraft={extensionDialog.draft} onClose={() => { setExtensionDialog(null); setPackagesRefresh(value => value + 1) }} />}
+      {extensionDialog && (
+        <LazyBoundary>
+          <ExtensionManagerDialog key={activeBotId} botId={activeBotId} initialConnection={extensionDialog.connectionId} initialPackage={extensionDialog.packageId} initialTab={extensionDialog.tab} initialDraft={extensionDialog.draft} onClose={() => { setExtensionDialog(null); setPackagesRefresh(value => value + 1) }} />
+        </LazyBoundary>
+      )}
 
       {isSaveSkillModalOpen && <ScriptSkillEditor key={`${activeBotId}:${editingScriptSkill?.name || 'new'}`} botId={activeBotId} skill={editingScriptSkill} onClose={() => setIsSaveSkillModalOpen(false)} onSaved={async () => {
         const botId = activeBotId, at = botRequestEpochRef.current

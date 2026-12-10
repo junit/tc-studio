@@ -7,6 +7,16 @@ import vm from 'node:vm'
 import { build } from 'vite'
 import { Marked, marked } from 'marked'
 import hljs from 'highlight.js'
+import bash from 'highlight.js/lib/languages/bash'
+import css from 'highlight.js/lib/languages/css'
+import javascript from 'highlight.js/lib/languages/javascript'
+import json from 'highlight.js/lib/languages/json'
+import markdown from 'highlight.js/lib/languages/markdown'
+import python from 'highlight.js/lib/languages/python'
+import sql from 'highlight.js/lib/languages/sql'
+import typescript from 'highlight.js/lib/languages/typescript'
+import xml from 'highlight.js/lib/languages/xml'
+import yaml from 'highlight.js/lib/languages/yaml'
 import { compileComponent } from '../scripts/test-mcp-observation.mjs'
 import * as questionHelpers from '../src/lib/agent-questions.ts'
 
@@ -57,6 +67,11 @@ function mount(t, name, initialProps, { clipboard = { writeText: async () => {} 
   const jsx = (type, props, key) => ({ type, props: props || {}, key })
   const childModules = Object.fromEntries(['McpInputCard', 'McpObservationPanel', 'McpCapacityPanel', 'ExtensionMarketPanel', 'ExtensionHistoryPanel', 'McpToolList', 'McpPackageInstallPanel', 'SkillPackagePanel', 'McpAgentToolsPanel', 'McpRuntimeVersionsPanel', 'McpConfigImportPanel']
     .map(name => [`./${name}`, { [name]: name }]))
+  const highlightLanguageDefinitions = { bash, css, javascript, json, markdown, python, sql, typescript, xml, yaml }
+  const highlightLanguageModules = Object.fromEntries(
+    Object.entries(highlightLanguageDefinitions)
+      .map(([name, definition]) => [`highlight.js/lib/languages/${name}`, { default: definition }])
+  )
   const modules = {
     react, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
     'react-dom': { createPortal: value => value },
@@ -69,7 +84,10 @@ function mount(t, name, initialProps, { clipboard = { writeText: async () => {} 
     '@/components/common/ConfirmationDialog': { ConfirmationDialog: 'ConfirmationDialog' },
     '@/components/common/dialogStyles': { dialogStyles: {} },
     '@/components/agent/EChartsViewer': { EChartsViewer: 'EChartsViewer' },
-    marked: { Marked, marked }, 'highlight.js': hljs, 'highlight.js/styles/atom-one-dark.css': {},
+    marked: { Marked, marked },
+    'highlight.js/lib/core': hljs,
+    ...highlightLanguageModules,
+    'highlight.js/styles/atom-one-dark.css': {},
     ...childModules,
   }
   const exports = {}

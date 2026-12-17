@@ -243,8 +243,10 @@ async def lifespan(_app: FastAPI):
     await run_in_threadpool(check_pdf_runtime)
     from core.agent.bot_manager import bot_manager
     from core.agent.durable_approvals import SqliteDurableApprovalStore
+    from core.agent.run_state_store import AgentRunStateStore
+    from core.db_pubsub import close_all_notification_hubs
     from core.persistence import SqliteSyncJobStore, SqliteTaskStore, cleanup_retention_records
-    # Open the SQLite store during startup so storage failures stop startup.
+    # Open the SQLite/PostgreSQL store during startup so storage failures stop startup.
     await run_in_threadpool(lambda: bot_manager.metadata_store)
     await run_in_threadpool(
         lambda: (
@@ -258,11 +260,18 @@ async def lifespan(_app: FastAPI):
                 bot_manager.metadata_store.path
             ).reconcile_orphaned_on_startup(),
             bot_manager.metadata_store.reconcile_orphaned_rag_indexing(),
+            AgentRunStateStore(
+                bot_manager.metadata_store.path
+            ).reconcile_stale_runs(),
+            AgentRunStateStore(
+                bot_manager.metadata_store.path
+            ).prune_old_runs(),
             cleanup_retention_records(bot_manager.metadata_store.path),
         )
     )
 
     async with AsyncExitStack() as stack:
+        stack.callback(close_all_notification_hubs)
         stack.push_async_exit(lambda *_exc: _mounted_mcp_pool.aclose())
         await _mounted_mcp_pool.get_or_create("", "")
         docker_enabled = (os.getenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() == "true"
@@ -406,8 +415,19 @@ def get_auth_me(user: CurrentUser = Depends(current_user)):
 
 @app.get("/healthz")
 def healthz():
-    """Process liveness endpoint for systemd, Docker and local probes."""
-    return {"status": "ok"}
+    """Process liveness endpoint with storage & stateless cluster readiness metadata."""
+    from core.blob_store import is_db_blob_store_enabled
+    from core.db_backend import is_postgres_url
+    from core.persistence import database_path
+
+    db_target = database_path()
+    is_pg = is_postgres_url(db_target)
+    return {
+        "status": "ok",
+        "storage_backend": "postgresql" if is_pg else "sqlite",
+        "stateless_cluster_ready": is_pg,
+        "blob_store_mode": "db" if is_db_blob_store_enabled(db_target) else "local",
+    }
 
 
 # ---------------- 静态资源路由 ----------------

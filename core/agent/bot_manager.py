@@ -98,7 +98,7 @@ def _bound_history_metadata(metadata: dict | None) -> dict[str, Any]:
 
 
 class BotManager:
-    def __init__(self, data_dir: str | None = None):
+    def __init__(self, data_dir: str | None = None, *, database_url: str | None = None):
         base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         explicit_data_dir = data_dir is not None
         self.data_dir = (
@@ -109,11 +109,12 @@ class BotManager:
         self.bots_dir = os.path.join(self.data_dir, "bots")
         self.llm_config_path = os.path.join(self.data_dir, "llm_config.json")
         self.bot_model_keys_path = os.path.join(self.data_dir, "bot_model_keys.json")
-        database_target = (
-            os.path.join(self.data_dir, CANONICAL_DATABASE_FILENAME)
-            if explicit_data_dir
-            else resolve_database_path()
-        )
+        if database_url is not None and str(database_url).strip():
+            database_target = str(database_url).strip()
+        elif explicit_data_dir:
+            database_target = os.path.join(self.data_dir, CANONICAL_DATABASE_FILENAME)
+        else:
+            database_target = resolve_database_path()
         self.database_path = resolve_database_path(database_target)
         self.metadata_store = SqliteBotMetadataStore(self.database_path)
         self.settings_store = SqliteAppSettingsStore(self.database_path)
@@ -1138,6 +1139,16 @@ class BotManager:
             with suppress(OSError):
                 os.remove(temporary)
 
+    def _shared_blob_store(self):
+        from core.blob_store import SharedBlobStore
+
+        meta_path = getattr(getattr(self, "metadata_store", None), "path", None)
+        return SharedBlobStore(meta_path if isinstance(meta_path, str) else None)
+
+    def _script_skill_blob_uri(self, bot_id: str, digest: str) -> str:
+        py_file = os.path.join(self._script_skills_dir(bot_id), f"s_{digest}.py")
+        return "local://" + os.path.relpath(py_file, self.data_dir).replace(os.sep, "/")
+
     def _prune_script_skill_source(self, bot_id: str, digest: str) -> None:
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             return
@@ -1149,6 +1160,10 @@ class BotManager:
                 return
         with suppress(OSError):
             os.remove(os.path.join(self._script_skills_dir(bot_id), f"s_{digest}.py"))
+        blob_store = self._shared_blob_store()
+        if blob_store.enabled:
+            with suppress(Exception):
+                blob_store.delete_blob(self._script_skill_blob_uri(bot_id, digest))
 
     def list_script_skills(self, bot_id: str) -> list[ScriptSkillItem]:
         bot = self.get_bot(bot_id)
@@ -1160,10 +1175,18 @@ class BotManager:
     def _list_script_skills_unlocked(self, bot_id: str, bot: BotConfig) -> list[ScriptSkillItem]:
         scope = self._metadata_scope(bot_id, bot=bot)
         rows = self.metadata_store.list_script_skills(bot_id, **scope)
+        blob_store = self._shared_blob_store()
         result = []
         for meta in rows:
             try:
                 py_file = self._script_skill_source_path(bot_id, meta)
+                expected = str(meta.get("code_sha256") or "").strip().lower()
+                if not os.path.lexists(py_file) and blob_store.enabled and expected:
+                    blob_store.hydrate_to_path(
+                        self._script_skill_blob_uri(bot_id, expected),
+                        py_file,
+                        expected_sha256=expected,
+                    )
                 code = ""
                 if os.path.isfile(py_file) and not os.path.islink(py_file):
                     with open(py_file, "r", encoding="utf-8", newline="") as pf:
@@ -1264,6 +1287,14 @@ class BotManager:
                     **scope,
                 )
                 skill.revision = revision
+                blob_store = self._shared_blob_store()
+                if blob_store.enabled:
+                    blob_store.put_bytes(
+                        self._script_skill_blob_uri(bot_id, digest),
+                        code_bytes,
+                        content_type="text/x-python",
+                        sha256=digest,
+                    )
             except Exception:
                 with suppress(Exception):
                     self._prune_script_skill_source(bot_id, digest)
@@ -1301,6 +1332,14 @@ class BotManager:
                 raise ValueError("技能历史版本不存在")
             try:
                 path = self._script_skill_source_path(bot_id, version)
+                expected = str(version.get("code_sha256") or "").strip().lower()
+                blob_store = self._shared_blob_store()
+                if not os.path.lexists(path) and blob_store.enabled and expected:
+                    blob_store.hydrate_to_path(
+                        self._script_skill_blob_uri(bot_id, expected),
+                        path,
+                        expected_sha256=expected,
+                    )
                 if os.path.islink(path):
                     raise ValueError("技能源码不能是链接")
                 with open(path, "r", encoding="utf-8", newline="") as source:
@@ -1688,13 +1727,15 @@ class BotManager:
         if not bot:
             raise ValueError("智能体不存在")
         scope = self._metadata_scope(bot_id, user_id=user_id, bot=bot)
+        local_path = os.path.join(self._uploads_dir(bot_id, user_id), stored_name)
+        blob_uri = "local://" + os.path.relpath(
+            local_path, self.data_dir
+        ).replace(os.sep, "/")
         self.metadata_store.upsert_file(
             {
                 "file_id": file_id,
                 "bot_id": bot_id,
-                "blob_uri": "local://" + os.path.relpath(
-                    os.path.join(self._uploads_dir(bot_id, user_id), stored_name), self.data_dir
-                ).replace(os.sep, "/"),
+                "blob_uri": blob_uri,
                 "original_name": original_name,
                 "stored_name": stored_name,
                 "content_type": content_type,
@@ -1703,6 +1744,15 @@ class BotManager:
                 **scope,
             }
         )
+        blob_store = self._shared_blob_store()
+        if blob_store.enabled:
+            with suppress(Exception):
+                blob_store.put_file(
+                    blob_uri,
+                    local_path,
+                    content_type=content_type or "",
+                    sha256=sha256 or "",
+                )
 
     def list_bot_files(self, bot_id: str, user_id: str | None = None) -> list[dict[str, Any]]:
         """查询指定智能体所有的上传与产出文件，带有大小、时间与引用状态"""
@@ -1723,18 +1773,23 @@ class BotManager:
             bot = self.get_bot(bot_id)
             scope = self._metadata_scope(bot_id, user_id=user_id, bot=bot)
             metadata_rows = self.metadata_store.list_files(bot_id, **scope)
+            blob_store = self._shared_blob_store()
             candidates = [
                     (
                         str(row["stored_name"]),
                         str(row["original_name"] or row["stored_name"]),
                         int(row["size_bytes"] or 0),
                         str(row["created_at"]),
+                        str(row.get("blob_uri") or ""),
+                        str(row.get("sha256") or ""),
                     )
                     for row in metadata_rows
                 ]
 
-            for fn, original_name, recorded_size, recorded_created in candidates:
+            for fn, original_name, recorded_size, recorded_created, blob_uri, expected_sha in candidates:
                 fp = os.path.join(uploads_dir, fn)
+                if not os.path.lexists(fp) and blob_store.enabled and blob_uri:
+                    blob_store.hydrate_to_path(blob_uri, fp, expected_sha256=expected_sha)
                 if os.path.islink(fp) or not os.path.isfile(fp):
                     continue
                 try:
@@ -1787,6 +1842,10 @@ class BotManager:
                     return False
                 # Missing disk content is already deleted; finish the scoped
                 # metadata deletion so it no longer consumes file quota.
+                blob_store = self._shared_blob_store()
+                if blob_store.enabled and stored_record.get("blob_uri"):
+                    with suppress(Exception):
+                        blob_store.delete_blob(str(stored_record["blob_uri"]))
                 return self.metadata_store.delete_file(bot_id, target_name, **scope)
             return False
 

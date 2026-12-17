@@ -3447,19 +3447,41 @@ class SqliteBotMetadataStore:
         finally:
             connection.close()
 
-    def reconcile_orphaned_rag_indexing(self) -> int:
+    def reconcile_orphaned_rag_indexing(
+        self,
+        *,
+        min_age_seconds: float | None = None,
+    ) -> int:
         """Mark interrupted in-flight INDEXING documents as FAILED on process startup."""
+        age_threshold = (
+            float(min_age_seconds)
+            if min_age_seconds is not None
+            else (300.0 if is_postgres_url(self.path) else 0.0)
+        )
         connection = self._open()
         try:
             connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
-                "SELECT document_key, metadata_json FROM rag_documents WHERE status = 'INDEXING'"
+                "SELECT document_key, metadata_json, updated_at FROM rag_documents WHERE status = 'INDEXING'"
             ).fetchall()
             if not rows:
                 connection.rollback()
                 return 0
-            now = datetime.now(timezone.utc).isoformat()
+            now_dt = datetime.now(timezone.utc)
+            now = now_dt.isoformat()
+            reconciled = 0
             for row in rows:
+                if age_threshold > 0:
+                    raw_updated = str(row["updated_at"] or "").strip()
+                    if raw_updated:
+                        try:
+                            updated_dt = datetime.fromisoformat(raw_updated.replace("Z", "+00:00"))
+                            if updated_dt.tzinfo is None:
+                                updated_dt = updated_dt.replace(tzinfo=timezone.utc)
+                            if (now_dt - updated_dt).total_seconds() < age_threshold:
+                                continue
+                        except ValueError:
+                            pass
                 metadata = _json_load_object(row["metadata_json"])
                 metadata["status"] = "FAILED"
                 metadata["index_status"] = "failed"
@@ -3473,8 +3495,9 @@ class SqliteBotMetadataStore:
                     """,
                     (self._encode(metadata), now, str(row["document_key"])),
                 )
+                reconciled += 1
             connection.commit()
-            return len(rows)
+            return reconciled
         except Exception:
             with _safe_rollback(connection):
                 pass

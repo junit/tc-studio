@@ -11,6 +11,7 @@ from typing import Any, Callable
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.cloud_policy import CloudAccessPolicy, evaluate_api_access, resolve_cloud_api
+from core.db_backend import is_postgres_url
 from core.namespace import get_env
 from core.runtime_context import openapi_env_pins
 from core.persistence import (
@@ -637,9 +638,19 @@ class SqliteDurableApprovalStore:
         finally:
             connection.close()
 
-    def reconcile_orphaned_pending_on_startup(self) -> int:
+    def reconcile_orphaned_pending_on_startup(
+        self,
+        *,
+        stale_seconds: float | None = None,
+    ) -> int:
         """Promote abandoned PENDING approvals and mark crashed in-flight APPROVED rows."""
         now = time.time()
+        age_threshold = (
+            float(stale_seconds)
+            if stale_seconds is not None
+            else (600.0 if is_postgres_url(self.path) else 0.0)
+        )
+        stale_cutoff = now - max(0.0, age_threshold)
         interrupted_json = json.dumps(
             {
                 "ok": False,
@@ -659,22 +670,40 @@ class SqliteDurableApprovalStore:
                 """,
                 (now, now),
             )
-            susp_cur = connection.execute(
-                """
-                UPDATE durable_approvals
-                SET status = 'SUSPENDED', decision = 'suspended', updated_at = ?
-                WHERE status = 'PENDING'
-                """,
-                (now,),
-            )
-            orphan_approved_cur = connection.execute(
-                """
-                UPDATE durable_approvals
-                SET status = 'FAILED', execution_result_json = ?, updated_at = ?
-                WHERE status = 'APPROVED' AND execution_result_json IS NULL
-                """,
-                (interrupted_json, now),
-            )
+            if age_threshold > 0:
+                susp_cur = connection.execute(
+                    """
+                    UPDATE durable_approvals
+                    SET status = 'SUSPENDED', decision = 'suspended', updated_at = ?
+                    WHERE status = 'PENDING' AND updated_at <= ?
+                    """,
+                    (now, stale_cutoff),
+                )
+                orphan_approved_cur = connection.execute(
+                    """
+                    UPDATE durable_approvals
+                    SET status = 'FAILED', execution_result_json = ?, updated_at = ?
+                    WHERE status = 'APPROVED' AND execution_result_json IS NULL AND updated_at <= ?
+                    """,
+                    (interrupted_json, now, stale_cutoff),
+                )
+            else:
+                susp_cur = connection.execute(
+                    """
+                    UPDATE durable_approvals
+                    SET status = 'SUSPENDED', decision = 'suspended', updated_at = ?
+                    WHERE status = 'PENDING'
+                    """,
+                    (now,),
+                )
+                orphan_approved_cur = connection.execute(
+                    """
+                    UPDATE durable_approvals
+                    SET status = 'FAILED', execution_result_json = ?, updated_at = ?
+                    WHERE status = 'APPROVED' AND execution_result_json IS NULL
+                    """,
+                    (interrupted_json, now),
+                )
             connection.commit()
             return (
                 int(exp_cur.rowcount or 0)

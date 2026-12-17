@@ -314,7 +314,23 @@ def get_bot_file(
         **file_scope,
     )
     if metadata_record:
-        file_path = confined_file_path(str(metadata_record["stored_name"]))
+        stored_member = os.path.basename(str(metadata_record["stored_name"]))
+        file_path = confined_file_path(stored_member)
+        if file_path is None:
+            raw_candidate = os.path.join(uploads_root, stored_member)
+            blob_store = agent_dependencies.bot_manager._shared_blob_store()
+            if (
+                not os.path.lexists(raw_candidate)
+                and os.path.commonpath([uploads_root, os.path.abspath(raw_candidate)]) == uploads_root
+                and blob_store.enabled
+                and metadata_record.get("blob_uri")
+            ):
+                blob_store.hydrate_to_path(
+                    str(metadata_record["blob_uri"]),
+                    raw_candidate,
+                    expected_sha256=str(metadata_record.get("sha256") or ""),
+                )
+                file_path = confined_file_path(stored_member)
         if file_path is None:
             raise HTTPException(status_code=404, detail="文件不存在或完整性校验失败")
         try:
@@ -541,6 +557,7 @@ def export_all_bot_files(
 
     export_files: list[tuple[str, str, int]] = []
     total_bytes = 0
+    blob_store = agent_dependencies.bot_manager._shared_blob_store()
     for record in sorted(records, key=lambda item: str(item["stored_name"])):
         fn = str(record["stored_name"])
         if (
@@ -553,6 +570,12 @@ def export_all_bot_files(
         if len(export_files) >= MAX_AGENT_FILES_PER_BOT:
             break
         file_path = os.path.join(uploads_dir, fn)
+        if not os.path.lexists(file_path) and blob_store.enabled and record.get("blob_uri"):
+            blob_store.hydrate_to_path(
+                str(record["blob_uri"]),
+                file_path,
+                expected_sha256=str(record.get("sha256") or ""),
+            )
         try:
             if os.path.islink(file_path) or not os.path.isfile(file_path):
                 continue

@@ -77,7 +77,7 @@ def tokenize(text: str) -> List[str]:
 class RagManager:
     """轻量级知识库与文档检索引擎 (Pure Python BM25 + Section Chunking)"""
 
-    def __init__(self, data_root: Optional[str] = None):
+    def __init__(self, data_root: Optional[str] = None, *, database_url: str | None = None):
         explicit_data_root = data_root is not None
         if not data_root:
             base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -87,14 +87,15 @@ class RagManager:
                 "bots",
             )
         self.data_root = data_root
-        database_target = (
-            os.path.join(
+        if database_url is not None and str(database_url).strip():
+            database_target = str(database_url).strip()
+        elif explicit_data_root:
+            database_target = os.path.join(
                 os.path.dirname(os.path.abspath(self.data_root)),
                 CANONICAL_DATABASE_FILENAME,
             )
-            if explicit_data_root
-            else resolve_database_path()
-        )
+        else:
+            database_target = resolve_database_path()
         self.database_path = resolve_database_path(database_target)
         self.metadata_store = SqliteBotMetadataStore(self.database_path)
         self._lock = threading.RLock()
@@ -503,11 +504,15 @@ class RagManager:
                     os.fsync(output.fileno())
                 os.chmod(temp_path, 0o600)
                 os.replace(temp_path, stored_path)
+                blob_uri = self._document_blob_uri(bot_id, stored_name)
+                blob_store = self._shared_blob_store()
+                if blob_store.enabled:
+                    blob_store.put_bytes(blob_uri, content)
                 self.metadata_store.replace_rag_document(
                     bot_id=bot_id,
                     document=doc_meta,
                     chunks=chunks_data,
-                    blob_uri=self._document_blob_uri(bot_id, stored_name),
+                    blob_uri=blob_uri,
                     **self._metadata_scope(bot_id),
                 )
             except Exception:
@@ -542,6 +547,12 @@ class RagManager:
 
         fut.add_done_callback(_cleanup)
         return fut
+
+    def _shared_blob_store(self):
+        from core.blob_store import SharedBlobStore
+
+        meta_path = getattr(getattr(self, "metadata_store", None), "path", None)
+        return SharedBlobStore(meta_path if isinstance(meta_path, str) else None)
 
     def enqueue_document(
         self,
@@ -599,11 +610,15 @@ class RagManager:
                     os.fsync(output.fileno())
                 os.chmod(temp_path, 0o600)
                 os.replace(temp_path, stored_path)
+                blob_uri = self._document_blob_uri(bot_id, stored_name)
+                blob_store = self._shared_blob_store()
+                if blob_store.enabled:
+                    blob_store.put_bytes(blob_uri, content)
                 self.metadata_store.replace_rag_document(
                     bot_id=bot_id,
                     document=doc_meta,
                     chunks=[],
-                    blob_uri=self._document_blob_uri(bot_id, stored_name),
+                    blob_uri=blob_uri,
                     **scope,
                 )
             except Exception:
@@ -625,6 +640,10 @@ class RagManager:
         safe_filename = str(doc.get("name") or doc_id)
         stored_name = str(doc.get("stored_name") or "")
         stored_path = self._safe_document_file_path(bot_id, stored_name)
+        blob_store = self._shared_blob_store()
+        if stored_path and not os.path.lexists(stored_path) and blob_store.enabled:
+            blob_uri = str(doc.get("blob_uri") or self._document_blob_uri(bot_id, stored_name))
+            blob_store.hydrate_to_path(blob_uri, stored_path)
 
         try:
             if not stored_path or not os.path.isfile(stored_path):
@@ -715,6 +734,10 @@ class RagManager:
                 return doc
             stored_name = str(doc.get("stored_name") or "")
             stored_path = self._safe_document_file_path(bot_id, stored_name)
+            blob_store = self._shared_blob_store()
+            if stored_path and not os.path.lexists(stored_path) and blob_store.enabled:
+                blob_uri = str(doc.get("blob_uri") or self._document_blob_uri(bot_id, stored_name))
+                blob_store.hydrate_to_path(blob_uri, stored_path)
             if not stored_path or not os.path.isfile(stored_path):
                 raise ValueError("原始文档文件已缺失，请重新上传")
             retrying_meta = {
@@ -780,6 +803,12 @@ class RagManager:
             if fpath and os.path.isfile(fpath):
                 with suppress(OSError):
                     os.remove(fpath)
+            blob_store = self._shared_blob_store()
+            if blob_store.enabled:
+                blob_uri = str(target.get("blob_uri") or (self._document_blob_uri(bot_id, stored_name) if stored_name else ""))
+                if blob_uri:
+                    with suppress(Exception):
+                        blob_store.delete_blob(blob_uri)
 
             return True
 
@@ -800,12 +829,18 @@ class RagManager:
             not_found = [item for item in requested if item not in deleted_set]
 
             self._get_kb_dir(bot_id)
+            blob_store = self._shared_blob_store()
             for item in deleted_docs:
                 stored_name = item.get("stored_name")
                 fpath = self._safe_document_file_path(bot_id, stored_name)
                 if fpath and os.path.isfile(fpath):
                     with suppress(OSError):
                         os.remove(fpath)
+                if blob_store.enabled:
+                    blob_uri = str(item.get("blob_uri") or (self._document_blob_uri(bot_id, stored_name) if stored_name else ""))
+                    if blob_uri:
+                        with suppress(Exception):
+                            blob_store.delete_blob(blob_uri)
 
             return {
                 "deleted_ids": deleted_ids,

@@ -3,7 +3,7 @@ import type { BotSummary } from './drawer/types.ts'
 import type { ActiveRunSummary } from './types.ts'
 
 export type BotCategoryKind = 'general' | 'lightweight' | 'service'
-export type BotFilterKind = 'all' | 'running' | BotCategoryKind
+export type BotFilterKind = 'all' | BotCategoryKind
 
 export interface BotCategoryInfo {
   key: string
@@ -84,9 +84,21 @@ export function classifyBotCategory(
   }
 }
 
-export function buildBotFilterOptions(
+export function countRunningBots(
   bots: BotSummary[],
   activeRunsMap: Record<string, ActiveRunSummary>,
+): number {
+  let count = 0
+  for (const bot of bots) {
+    if (activeRunsMap[bot.id]?.status === 'running') {
+      count += 1
+    }
+  }
+  return count
+}
+
+export function buildBotFilterOptions(
+  bots: BotSummary[],
   availableServices: ServiceAppearanceMeta[],
 ): BotFilterOption[] {
   const options: BotFilterOption[] = [
@@ -98,15 +110,11 @@ export function buildBotFilterOptions(
     },
   ]
 
-  let runningCount = 0
   let generalCount = 0
   let lightweightCount = 0
   const serviceBuckets = new Map<string, { label: string; count: number; badgeColor?: string }>()
 
   for (const bot of bots) {
-    if (activeRunsMap[bot.id]?.status === 'running') {
-      runningCount += 1
-    }
     const category = classifyBotCategory(bot, availableServices)
     if (category.kind === 'general') {
       generalCount += 1
@@ -126,14 +134,6 @@ export function buildBotFilterOptions(
     }
   }
 
-  if (runningCount > 0) {
-    options.push({
-      key: 'running',
-      kind: 'running',
-      label: '运行中',
-      count: runningCount,
-    })
-  }
   if (generalCount > 0) {
     options.push({
       key: 'general',
@@ -171,17 +171,18 @@ export function filterAndSortBots(
   bots: BotSummary[],
   activeRunsMap: Record<string, ActiveRunSummary>,
   availableServices: ServiceAppearanceMeta[],
-  options: { filterKey: string; searchQuery: string },
+  options: { filterKey: string; searchQuery: string; onlyRunning?: boolean },
 ): BotSummary[] {
-  const { filterKey, searchQuery } = options
+  const { filterKey, searchQuery, onlyRunning } = options
   const terms = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
 
   const filtered = bots.filter((bot) => {
+    if (onlyRunning && activeRunsMap[bot.id]?.status !== 'running') {
+      return false
+    }
     const category = classifyBotCategory(bot, availableServices)
-    if (filterKey === 'running') {
-      if (activeRunsMap[bot.id]?.status !== 'running') return false
-    } else if (filterKey !== 'all') {
-      if (category.key !== filterKey) return false
+    if (filterKey !== 'all' && category.key !== filterKey) {
+      return false
     }
 
     if (terms.length === 0) return true

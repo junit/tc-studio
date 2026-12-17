@@ -44,7 +44,6 @@ import {
   DEFAULT_BASE_URL,
   DEFAULT_MODEL_NAME,
   DEFAULT_PROVIDER_ID,
-  getServiceActiveCardClasses,
   getServiceBadgeClasses,
   getServiceMeta,
 } from '@/lib/defaults'
@@ -81,6 +80,7 @@ import { useAgentComposer } from './agent/useAgentComposer'
 import {
   buildBotFilterOptions,
   classifyBotCategory,
+  countRunningBots,
   filterAndSortBots,
   partitionBotSections,
 } from './agent/botListUtils'
@@ -184,8 +184,9 @@ export const AgentPanel: React.FC = () => {
   const [activeBotId, setActiveBotId] = useState<string>('')
   const [activeBot, setActiveBot] = useState<any>(null)
 
-  // 智能体动态筛选与搜索（全部 / 运行中 / 通用 / 轻量 / 已配置服务域）
+  // 智能体动态分类筛选、运行态过滤与搜索
   const [botFilter, setBotFilter] = useState<string>('all')
+  const [onlyRunningBots, setOnlyRunningBots] = useState<boolean>(false)
   const [botSearchQuery, setBotSearchQuery] = useState<string>('')
 
   // 会话状态
@@ -298,9 +299,20 @@ export const AgentPanel: React.FC = () => {
   }
   const isBotBusy = isGenerating || isStopping || activeRunsMap[activeBotId]?.status === 'running'
 
+  const runningBotsCount = useMemo(
+    () => countRunningBots(bots, activeRunsMap),
+    [bots, activeRunsMap],
+  )
+
+  useEffect(() => {
+    if (runningBotsCount === 0 && onlyRunningBots) {
+      setOnlyRunningBots(false)
+    }
+  }, [runningBotsCount, onlyRunningBots])
+
   const botFilterOptions = useMemo(
-    () => buildBotFilterOptions(bots, activeRunsMap, availableServices),
-    [bots, activeRunsMap, availableServices],
+    () => buildBotFilterOptions(bots, availableServices),
+    [bots, availableServices],
   )
 
   useEffect(() => {
@@ -313,15 +325,16 @@ export const AgentPanel: React.FC = () => {
     () => filterAndSortBots(bots, activeRunsMap, availableServices, {
       filterKey: botFilter,
       searchQuery: botSearchQuery,
+      onlyRunning: onlyRunningBots,
     }),
-    [bots, activeRunsMap, availableServices, botFilter, botSearchQuery],
+    [bots, activeRunsMap, availableServices, botFilter, botSearchQuery, onlyRunningBots],
   )
 
   const botSections = useMemo(
     () => partitionBotSections(filteredBots, activeRunsMap, {
-      groupWhenLarge: botFilter === 'all' && !botSearchQuery.trim(),
+      groupWhenLarge: botFilter === 'all' && !onlyRunningBots && !botSearchQuery.trim(),
     }),
-    [filteredBots, activeRunsMap, botFilter, botSearchQuery],
+    [filteredBots, activeRunsMap, botFilter, onlyRunningBots, botSearchQuery],
   )
 
   useLayoutEffect(() => {
@@ -1538,16 +1551,33 @@ export const AgentPanel: React.FC = () => {
             : 'w-64 lg:w-72 h-full'
         }`}
       >
-        <div className="h-14 shrink-0 px-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="h-7 w-7 rounded-lg bg-blue-600/10 text-blue-600 dark:text-blue-400 flex items-center justify-center">
+        <div className="h-14 shrink-0 px-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="h-7 w-7 rounded-lg bg-blue-600/10 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
               <Bot className="h-4 w-4" />
             </div>
-            <span className="text-xs font-bold text-slate-800 dark:text-slate-100">智能体工作台</span>
+            <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">智能体工作台</span>
+            {runningBotsCount > 0 && (
+              <button
+                type="button"
+                aria-label="仅看运行中的智能体"
+                aria-pressed={onlyRunningBots}
+                onClick={() => setOnlyRunningBots((prev) => !prev)}
+                title={onlyRunningBots ? '显示全部状态的智能体' : `有 ${runningBotsCount} 个智能体正在运行，点击仅查看运行中`}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold border transition-colors cursor-pointer shrink-0 ${
+                  onlyRunningBots
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 border-blue-200/80 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/60'
+                }`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full animate-pulse ${onlyRunningBots ? 'bg-white' : 'bg-blue-500'}`} />
+                <span>{runningBotsCount}</span>
+              </button>
+            )}
           </div>
           <button
             onClick={() => setIsCreateBotModalOpen(true)}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 text-white hover:bg-blue-500 text-[11px] font-medium transition-all shadow-xs cursor-pointer"
+            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 text-white hover:bg-blue-500 text-[11px] font-medium transition-all shadow-xs cursor-pointer shrink-0"
             title="创建专属智能体"
           >
             <Plus className="h-3 w-3" />
@@ -1555,16 +1585,16 @@ export const AgentPanel: React.FC = () => {
           </button>
         </div>
 
-        {/* 智能体搜索与动态分类筛选 */}
-        <div className="px-2.5 py-2 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-1.5 shrink-0">
-          <div className="relative flex items-center">
+        {/* 单行紧凑工具栏：搜索 + 动态分类下拉 */}
+        <div className="px-2.5 py-2 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex items-center gap-1.5 shrink-0">
+          <div className="relative flex-1 min-w-0 flex items-center">
             <Search className="absolute left-2.5 h-3.5 w-3.5 text-slate-400 pointer-events-none" />
             <input
               type="text"
               aria-label="搜索智能体"
               value={botSearchQuery}
               onChange={(e) => setBotSearchQuery(e.target.value)}
-              placeholder="搜索智能体名称、职责或业务..."
+              placeholder="搜索智能体..."
               className="w-full h-7 pl-8 pr-6 text-[11px] rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 placeholder-slate-400 focus:outline-hidden focus:ring-1 focus:ring-blue-500"
             />
             {botSearchQuery && (
@@ -1579,41 +1609,24 @@ export const AgentPanel: React.FC = () => {
             )}
           </div>
 
-          <div className="flex items-center gap-1 overflow-x-auto pb-0.5 scrollbar-thin">
-            {(isLoadingBots && bots.length === 0
-              ? [{ key: 'all', kind: 'all' as const, label: '全部', count: 0 }]
-              : botFilterOptions
-            ).map((opt) => {
-              const isSelected = botFilter === opt.key
-              const activeClass = opt.kind === 'running'
-                ? 'bg-blue-600 text-white border-blue-600 font-bold shadow-2xs'
-                : opt.kind === 'service'
-                ? `${getServiceActiveCardClasses(opt.badgeColor)} font-bold border`
-                : opt.kind === 'lightweight'
-                ? 'bg-emerald-50/90 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-800/80 font-bold shadow-2xs'
-                : 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-bold shadow-2xs border-slate-200/80 dark:border-slate-700'
-              return (
-                <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() => setBotFilter(opt.key)}
-                  className={`shrink-0 px-2 py-1 rounded-lg text-[10px] font-semibold transition-all cursor-pointer border inline-flex items-center gap-1 ${
-                    isSelected
-                      ? activeClass
-                      : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200/50 dark:hover:bg-slate-800/60'
-                  }`}
-                >
-                  {opt.kind === 'running' && (
-                    <span className={`h-1.5 w-1.5 rounded-full ${isSelected ? 'bg-white' : 'bg-blue-500'} animate-pulse`} />
-                  )}
-                  <span>{opt.label}</span>
-                  {!(isLoadingBots && bots.length === 0) && (
-                    <span className="font-mono text-[9px] opacity-75">{opt.count}</span>
-                  )}
-                </button>
-              )
-            })}
-          </div>
+          <select
+            aria-label="按分类筛选智能体"
+            value={botFilter}
+            disabled={isLoadingBots && bots.length === 0}
+            onChange={(e) => setBotFilter(e.target.value)}
+            title="按能力模式与业务域筛选智能体"
+            className="h-7 max-w-[108px] shrink-0 rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-white dark:bg-slate-900 px-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 focus:outline-hidden focus:ring-1 focus:ring-blue-500 cursor-pointer disabled:opacity-60"
+          >
+            {isLoadingBots && bots.length === 0 ? (
+              <option value="all">全部</option>
+            ) : (
+              botFilterOptions.map((opt) => (
+                <option key={opt.key} value={opt.key}>
+                  {opt.label} ({opt.count})
+                </option>
+              ))
+            )}
+          </select>
         </div>
 
         {/* 智能体微信/WhatsApp风格列表 */}
@@ -1638,11 +1651,12 @@ export const AgentPanel: React.FC = () => {
               <p className="text-xs text-slate-400 dark:text-slate-500">
                 {bots.length === 0 ? '暂无智能体，点击右上角「新建」创建' : '未找到匹配的智能体'}
               </p>
-              {bots.length > 0 && (botFilter !== 'all' || botSearchQuery.trim()) && (
+              {bots.length > 0 && (botFilter !== 'all' || onlyRunningBots || botSearchQuery.trim()) && (
                 <button
                   type="button"
                   onClick={() => {
                     setBotFilter('all')
+                    setOnlyRunningBots(false)
                     setBotSearchQuery('')
                   }}
                   className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"

@@ -1462,14 +1462,20 @@ test('initial /api/auth/me hydration does not abort or duplicate /commands fetch
   await panel.flush()
 })
 
-test('AgentPanel sidebar renders dynamic filter pills without hardcoded IM tab and filters via search', async t => {
+test('AgentPanel sidebar renders compact search and category dropdown without hardcoded IM or running option', async t => {
   const customBots = [
     { id: 'default_assistant', name: 'Synthetic Alpha', service_scope: 'all', is_default: true },
     { id: 'orders_helper', name: '订单追踪专家', service_scope: 'orders' },
     { id: 'chat_helper', name: '日常助手', service_scope: 'none' },
   ]
   const panel = await mount(t, [original], {
-    response: (url, body) => (url === '/api/agent/bots' ? { bots: customBots } : body),
+    response: (url, body) => {
+      if (url === '/api/agent/bots') return { bots: customBots }
+      if (url === '/api/agent/active-runs') {
+        return { active_runs: { orders_helper: { run_id: 'r1', bot_id: 'orders_helper', status: 'running' } } }
+      }
+      return body
+    },
   })
 
   const buttonTexts = () => panel.elements()
@@ -1480,13 +1486,23 @@ test('AgentPanel sidebar renders dynamic filter pills without hardcoded IM tab a
       .map(String)
       .join(''))
 
-  // Should dynamically show 全部 / 通用 / 轻量 / ORDERS, without an unrelated hardcoded IM filter pill.
-  const texts = buttonTexts()
-  assert.ok(texts.some(txt => txt.includes('全部3')))
-  assert.ok(texts.some(txt => txt.includes('通用1')))
-  assert.ok(texts.some(txt => txt.includes('轻量1')))
-  assert.ok(texts.some(txt => txt.includes('ORDERS1')))
-  assert.equal(texts.some(txt => txt === 'IM' || txt.startsWith('IM1') || txt.startsWith('TIM')), false)
+  // Category select has 全部 / 通用 / 轻量 / ORDERS, never IM and never a dynamic 运行中 option.
+  const categorySelect = panel.elements().find(el => el.type === 'select' && el.props['aria-label'] === '按分类筛选智能体')
+  assert.ok(categorySelect)
+  const optionTexts = panel.elements(categorySelect)
+    .filter(el => el.type === 'option')
+    .map(el => [el.props?.children].flat(Infinity).map(String).join(''))
+  assert.deepEqual(optionTexts, ['全部 (3)', '通用 (1)', '轻量 (1)', 'ORDERS (1)'])
+
+  // Header shows running-count toggle without shifting the filter row; clicking filters to running bots.
+  const runningToggle = panel.elements().find(el => el.type === 'button' && el.props['aria-label'] === '仅看运行中的智能体')
+  assert.ok(runningToggle)
+  runningToggle.props.onClick()
+  panel.render()
+  assert.ok(buttonTexts().some(txt => txt.includes('订单追踪专家')))
+  assert.equal(buttonTexts().some(txt => txt.includes('日常助手')), false)
+  runningToggle.props.onClick()
+  panel.render()
 
   // Search filters list down and exposes reset button when empty.
   const searchInput = panel.elements().find(el => el.type === 'input' && el.props['aria-label'] === '搜索智能体')

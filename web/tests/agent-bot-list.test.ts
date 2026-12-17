@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   buildBotFilterOptions,
   classifyBotCategory,
+  countRunningBots,
   filterAndSortBots,
   partitionBotSections,
 } from '../src/components/panels/agent/botListUtils.ts'
@@ -77,7 +78,7 @@ test('classifyBotCategory reads declared service_scope strictly without keyword 
   assert.equal(openapiCat.tag, 'ORD')
 })
 
-test('buildBotFilterOptions dynamically reflects active runs, modes and imported OpenAPI services without hardcoding IM', () => {
+test('buildBotFilterOptions keeps static categories separate from running state and avoids hardcoding IM', () => {
   const bots: BotSummary[] = [
     makeBot({ id: 'default_assistant', name: '核心助手', is_default: true, service_scope: 'all' }),
     makeBot({ id: 'order_bot', name: '订单助手', service_scope: 'orders' }),
@@ -92,12 +93,12 @@ test('buildBotFilterOptions dynamically reflects active runs, modes and imported
     },
   }
 
-  const options = buildBotFilterOptions(bots, activeRuns, services)
+  assert.equal(countRunningBots(bots, activeRuns), 1)
+  const options = buildBotFilterOptions(bots, services)
   assert.deepEqual(
     options.map((o) => [o.key, o.label, o.count]),
     [
       ['all', '全部', 3],
-      ['running', '运行中', 1],
       ['general', '通用', 1],
       ['lightweight', '轻量', 1],
       ['service:orders', '订单', 1],
@@ -118,7 +119,7 @@ test('filterAndSortBots prioritizes running bots and default bot and supports mu
   const sortedAll = filterAndSortBots(bots, activeRuns, services, { filterKey: 'all', searchQuery: '' })
   assert.deepEqual(sortedAll.map((b) => b.id), ['b2', 'default_assistant', 'b1'])
 
-  const onlyRunning = filterAndSortBots(bots, activeRuns, services, { filterKey: 'running', searchQuery: '' })
+  const onlyRunning = filterAndSortBots(bots, activeRuns, services, { filterKey: 'all', onlyRunning: true, searchQuery: '' })
   assert.deepEqual(onlyRunning.map((b) => b.id), ['b2'])
 
   const searched = filterAndSortBots(bots, activeRuns, services, { filterKey: 'all', searchQuery: '订单 退款' })

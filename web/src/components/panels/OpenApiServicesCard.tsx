@@ -362,7 +362,7 @@ export const OpenApiServicesCard: React.FC = () => {
   const [services, setServices] = useState<ImportedService[]>([])
   const [listSearch, setListSearch] = useState('')
   const [groupFilter, setGroupFilter] = useState<string>('__all__')
-  const [isLoadingList, setIsLoadingList] = useState(false)
+  const [isLoadingList, setIsLoadingList] = useState(true)
   const [busyServiceId, setBusyServiceId] = useState<string | null>(null)
   const [expandedServiceId, setExpandedServiceId] = useState<string | null>(null)
   const [expandedDetail, setExpandedDetail] = useState<ImportedService | null>(null)
@@ -1216,7 +1216,12 @@ export const OpenApiServicesCard: React.FC = () => {
             </div>
           )}
 
-          {services.length === 0 ? (
+          {isLoadingList && services.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 py-8 flex flex-col items-center justify-center gap-2 text-xs text-slate-400">
+              <RefreshCw className="h-4 w-4 animate-spin text-purple-500" />
+              <span>正在加载已导入的内部 OpenAPI 服务...</span>
+            </div>
+          ) : services.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 py-8 text-center text-xs text-slate-400">
               暂未导入任何内部 OpenAPI 服务。可在上方粘贴 OpenAPI 3.0 URL 或上传规范文件快速接入。
             </div>

@@ -79,6 +79,12 @@ import { useAgentHistoryScroll } from './agent/useAgentHistoryScroll'
 import { useAgentCommandCatalog } from './agent/useAgentCommandCatalog'
 import { useAgentComposer } from './agent/useAgentComposer'
 import {
+  buildBotFilterOptions,
+  classifyBotCategory,
+  filterAndSortBots,
+  partitionBotSections,
+} from './agent/botListUtils'
+import {
   BotSummary,
   LLMConfigData,
 } from './agent/drawer/types'
@@ -169,53 +175,18 @@ export const AgentPanel: React.FC = () => {
   const activeServiceId = useApiStore((state) => state.activeServiceId)
   const cloudServices = useApiStore((state) => state.cloudServices)
   const availableServices = cloudServices.length > 0 ? cloudServices : CLOUD_SERVICES
-  const activeServiceMeta = getServiceMeta(availableServices, activeServiceId)
   const totalApisCount =
     availableServices.reduce((sum, s) => sum + (s.api_count || 0), 0) || apis.length
 
   // 智能体列表与当前选中
   const [bots, setBots] = useState<BotSummary[]>([])
+  const [isLoadingBots, setIsLoadingBots] = useState<boolean>(true)
   const [activeBotId, setActiveBotId] = useState<string>('')
   const [activeBot, setActiveBot] = useState<any>(null)
 
-  // 智能体业务域筛选（全部 / 当前业务专属 / 通用）
-  const [botDomainFilter, setBotDomainFilter] = useState<'all' | 'current' | 'general'>('all')
-
-  const getBotDomain = (bot: BotSummary): string => {
-    const scope = (bot.service_scope || (bot as any).service_type || '').toLowerCase()
-    if (bot.is_default || scope === 'none' || scope === 'all' || scope === 'general') {
-      return 'general'
-    }
-    if (scope === 'live' || scope === 'css') return 'live'
-    if (scope === 'im' || scope === 'tim') return 'im'
-    if (scope && availableServices.some((s) => s.id.toLowerCase() === scope)) {
-      return scope
-    }
-    if (scope) return scope
-
-    const target = (bot.id + ' ' + bot.name + ' ' + (bot.description || '')).toLowerCase()
-    const hasLive = target.includes('live') || target.includes('css') || target.includes('直播')
-    const hasIm = target.includes('im') || target.includes('tim') || target.includes('单聊') || target.includes('群聊')
-
-    if (hasLive && !hasIm) return 'live'
-    if (hasIm && !hasLive) return 'im'
-    return 'general'
-  }
-
-  const filteredBots = useMemo(() => {
-    return bots.filter((b) => {
-      if (botDomainFilter === 'all') return true
-      const domain = getBotDomain(b)
-      if (botDomainFilter === 'current') {
-        const curSvc = activeServiceId || 'im'
-        return domain === curSvc || Boolean(b.is_default)
-      }
-      if (botDomainFilter === 'general') {
-        return domain === 'general'
-      }
-      return true
-    })
-  }, [bots, botDomainFilter, activeServiceId])
+  // 智能体动态筛选与搜索（全部 / 运行中 / 通用 / 轻量 / 已配置服务域）
+  const [botFilter, setBotFilter] = useState<string>('all')
+  const [botSearchQuery, setBotSearchQuery] = useState<string>('')
 
   // 会话状态
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -227,6 +198,7 @@ export const AgentPanel: React.FC = () => {
   const [hasMoreHistory, setHasMoreHistory] = useState<boolean>(false)
   const [totalHistoryCount, setTotalHistoryCount] = useState<number>(0)
   const [isLoadingHistory, setIsLoadingHistory] = useState<boolean>(false)
+  const isChatHydrating = isLoadingBots || isLoadingHistory
   const [historyLoadError, setHistoryLoadError] = useState<string | null>(null)
   const [inputMessage, setInputMessage] = useState<string>('')
   const [isGenerating, setIsGenerating] = useState<boolean>(false)
@@ -326,6 +298,32 @@ export const AgentPanel: React.FC = () => {
   }
   const isBotBusy = isGenerating || isStopping || activeRunsMap[activeBotId]?.status === 'running'
 
+  const botFilterOptions = useMemo(
+    () => buildBotFilterOptions(bots, activeRunsMap, availableServices),
+    [bots, activeRunsMap, availableServices],
+  )
+
+  useEffect(() => {
+    if (botFilter !== 'all' && !botFilterOptions.some((opt) => opt.key === botFilter)) {
+      setBotFilter('all')
+    }
+  }, [botFilter, botFilterOptions])
+
+  const filteredBots = useMemo(
+    () => filterAndSortBots(bots, activeRunsMap, availableServices, {
+      filterKey: botFilter,
+      searchQuery: botSearchQuery,
+    }),
+    [bots, activeRunsMap, availableServices, botFilter, botSearchQuery],
+  )
+
+  const botSections = useMemo(
+    () => partitionBotSections(filteredBots, activeRunsMap, {
+      groupWhenLarge: botFilter === 'all' && !botSearchQuery.trim(),
+    }),
+    [filteredBots, activeRunsMap, botFilter, botSearchQuery],
+  )
+
   useLayoutEffect(() => {
     panelLifetimeRef.current.mounted = true
     return () => {
@@ -386,15 +384,19 @@ export const AgentPanel: React.FC = () => {
     }
   }, [])
 
-  // 定时与自适应轮询后台运行任务（有活跃任务时以 1.8s 高频刷新，无活跃任务时以 3.5s 低频轮询）
+  const hasActiveRuns = Object.keys(activeRunsMap).length > 0 || isGenerating
+
   useEffect(() => {
     fetchActiveRuns()
-    const hasActive = Object.keys(activeRunsMap).length > 0 || isGenerating
+  }, [fetchActiveRuns])
+
+  // 定时与自适应轮询后台运行任务（有活跃任务时以 1.8s 高频刷新，无活跃任务时以 3.5s 低频轮询）
+  useEffect(() => {
     const timer = setInterval(() => {
       fetchActiveRuns()
-    }, hasActive ? 1800 : 3500)
+    }, hasActiveRuns ? 1800 : 3500)
     return () => clearInterval(timer)
-  }, [fetchActiveRuns, isGenerating, Object.keys(activeRunsMap).length])
+  }, [fetchActiveRuns, hasActiveRuns])
 
   // Another tab can start a run, and a disconnected reader can miss its end.
   // Re-read the authoritative turn before attaching; the summary alone cannot
@@ -675,7 +677,7 @@ export const AgentPanel: React.FC = () => {
 
   // 初始化拉取智能体列表、LLM 配置与角色模板
   useEffect(() => {
-    fetchBots()
+    fetchBots({ refreshActiveRuns: false })
     fetchLlmConfig()
     fetchBotTemplates()
   }, [])
@@ -777,7 +779,7 @@ export const AgentPanel: React.FC = () => {
     mentionFilter,
   })
 
-  const fetchBots = async () => {
+  const fetchBots = async (options?: { refreshActiveRuns?: boolean }) => {
     if (!isCurrentPanel()) return
     try {
       const res = await fetch('/api/agent/bots')
@@ -788,12 +790,19 @@ export const AgentPanel: React.FC = () => {
         setBots(data.bots)
         if (!data.bots.some((b: BotSummary) => b.id === activeBotIdRef.current) && data.bots.length > 0) {
           const fallbackBot = data.bots.find((b: BotSummary) => b.is_default) || data.bots[0]
+          setIsLoadingHistory(true)
           setActiveBotId(fallbackBot.id)
         }
       }
-      fetchActiveRuns()
+      if (options?.refreshActiveRuns !== false) {
+        fetchActiveRuns()
+      }
     } catch (e) {
       console.error('Failed to fetch bots:', e)
+    } finally {
+      if (isCurrentPanel()) {
+        setIsLoadingBots(false)
+      }
     }
   }
 
@@ -1546,202 +1555,263 @@ export const AgentPanel: React.FC = () => {
           </button>
         </div>
 
-        {/* 智能体业务域分类微 Tab */}
-        <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={() => setBotDomainFilter('all')}
-            className={`flex-1 py-1 rounded-lg text-[10px] font-semibold transition-all cursor-pointer text-center ${
-              botDomainFilter === 'all'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-bold shadow-2xs border border-slate-200/80 dark:border-slate-700'
-                : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-            }`}
-          >
-            全部 ({bots.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setBotDomainFilter('current')}
-            className={`flex-1 py-1 rounded-lg text-[10px] font-semibold transition-all cursor-pointer text-center ${
-              botDomainFilter === 'current'
-                ? `${getServiceActiveCardClasses(activeServiceMeta.badgeColor)} font-bold border`
-                : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-            }`}
-          >
-            {activeServiceMeta.shortName || activeServiceMeta.tag}
-          </button>
-          <button
-            type="button"
-            onClick={() => setBotDomainFilter('general')}
-            className={`flex-1 py-1 rounded-lg text-[10px] font-semibold transition-all cursor-pointer text-center ${
-              botDomainFilter === 'general'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-bold shadow-2xs border border-slate-200/80 dark:border-slate-700'
-                : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-            }`}
-          >
-            通用
-          </button>
+        {/* 智能体搜索与动态分类筛选 */}
+        <div className="px-2.5 py-2 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-1.5 shrink-0">
+          <div className="relative flex items-center">
+            <Search className="absolute left-2.5 h-3.5 w-3.5 text-slate-400 pointer-events-none" />
+            <input
+              type="text"
+              aria-label="搜索智能体"
+              value={botSearchQuery}
+              onChange={(e) => setBotSearchQuery(e.target.value)}
+              placeholder="搜索智能体名称、职责或业务..."
+              className="w-full h-7 pl-8 pr-6 text-[11px] rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 placeholder-slate-400 focus:outline-hidden focus:ring-1 focus:ring-blue-500"
+            />
+            {botSearchQuery && (
+              <button
+                type="button"
+                aria-label="清空智能体搜索"
+                onClick={() => setBotSearchQuery('')}
+                className="absolute right-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-0.5 cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 overflow-x-auto pb-0.5 scrollbar-thin">
+            {(isLoadingBots && bots.length === 0
+              ? [{ key: 'all', kind: 'all' as const, label: '全部', count: 0 }]
+              : botFilterOptions
+            ).map((opt) => {
+              const isSelected = botFilter === opt.key
+              const activeClass = opt.kind === 'running'
+                ? 'bg-blue-600 text-white border-blue-600 font-bold shadow-2xs'
+                : opt.kind === 'service'
+                ? `${getServiceActiveCardClasses(opt.badgeColor)} font-bold border`
+                : opt.kind === 'lightweight'
+                ? 'bg-emerald-50/90 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-800/80 font-bold shadow-2xs'
+                : 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-bold shadow-2xs border-slate-200/80 dark:border-slate-700'
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setBotFilter(opt.key)}
+                  className={`shrink-0 px-2 py-1 rounded-lg text-[10px] font-semibold transition-all cursor-pointer border inline-flex items-center gap-1 ${
+                    isSelected
+                      ? activeClass
+                      : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200/50 dark:hover:bg-slate-800/60'
+                  }`}
+                >
+                  {opt.kind === 'running' && (
+                    <span className={`h-1.5 w-1.5 rounded-full ${isSelected ? 'bg-white' : 'bg-blue-500'} animate-pulse`} />
+                  )}
+                  <span>{opt.label}</span>
+                  {!(isLoadingBots && bots.length === 0) && (
+                    <span className="font-mono text-[9px] opacity-75">{opt.count}</span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
         </div>
 
         {/* 智能体微信/WhatsApp风格列表 */}
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {filteredBots.length === 0 ? (
-            <div className="py-8 text-center text-xs text-slate-400 dark:text-slate-500">
-              当前业务下暂无专属智能体
+          {isLoadingBots && bots.length === 0 ? (
+            <div className="space-y-2 py-1" aria-label="正在加载智能体列表">
+              {[0, 1, 2].map((item) => (
+                <div
+                  key={item}
+                  className="flex items-center gap-3 p-2.5 rounded-xl bg-slate-100/70 dark:bg-slate-800/40 animate-pulse"
+                >
+                  <div className="w-11 h-11 rounded-2xl bg-slate-200/80 dark:bg-slate-700/60 shrink-0" />
+                  <div className="flex-1 space-y-2 min-w-0">
+                    <div className="h-3 w-24 rounded bg-slate-200/80 dark:bg-slate-700/60" />
+                    <div className="h-2.5 w-32 rounded bg-slate-200/60 dark:bg-slate-800" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : filteredBots.length === 0 ? (
+            <div className="py-8 px-3 text-center space-y-2">
+              <p className="text-xs text-slate-400 dark:text-slate-500">
+                {bots.length === 0 ? '暂无智能体，点击右上角「新建」创建' : '未找到匹配的智能体'}
+              </p>
+              {bots.length > 0 && (botFilter !== 'all' || botSearchQuery.trim()) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBotFilter('all')
+                    setBotSearchQuery('')
+                  }}
+                  className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  重置筛选条件
+                </button>
+              )}
             </div>
           ) : (
-            filteredBots.map((bot) => {
-              const isActive = bot.id === activeBotId
-              const timeStr = formatChatTime(bot.last_message?.timestamp || bot.updated_at || bot.created_at)
-              const isDefault = Boolean(bot.is_default)
-              const activeRun = activeRunsMap[bot.id]
-              const isRunning = Boolean(activeRun && activeRun.status === 'running')
-              const streamStatus = activeRun?.stream_status || 'thinking'
-              const currentStep = activeRun?.current_step || 1
-              const runningLabel = streamStatus === 'waiting_approval'
-                ? '待确认'
-                : streamStatus === 'waiting_input'
-                ? '待选择'
-                : streamStatus === 'executing'
-                ? `执行中${currentStep > 1 ? ` #${currentStep}` : ''}`
-                : streamStatus === 'coding'
-                ? '编写中'
-                : streamStatus === 'answering'
-                ? '回复中'
-                : '思考中'
-              const runningDescription = streamStatus === 'waiting_approval'
-                ? '等待确认操作……'
-                : streamStatus === 'waiting_input'
-                ? '等待你的选择……'
-                : streamStatus === 'executing'
-                ? '正在执行 Python / 工具代码……'
-                : streamStatus === 'coding'
-                ? '正在编写执行代码……'
-                : streamStatus === 'answering'
-                ? '正在组织并输出回答……'
-                : '正在分析问题……'
-              const domain = getBotDomain(bot)
+            botSections.map((section) => (
+              <div key={section.key} className="space-y-1">
+                {section.title && (
+                  <div className="px-2 pt-2 pb-0.5 flex items-center justify-between text-[10px] font-semibold text-slate-400 dark:text-slate-500 select-none">
+                    <span>{section.title}</span>
+                    <span className="font-mono">{section.bots.length}</span>
+                  </div>
+                )}
+                {section.bots.map((bot) => {
+                  const isActive = bot.id === activeBotId
+                  const timeStr = formatChatTime(bot.last_message?.timestamp || bot.updated_at || bot.created_at)
+                  const isDefault = Boolean(bot.is_default)
+                  const activeRun = activeRunsMap[bot.id]
+                  const isRunning = Boolean(activeRun && activeRun.status === 'running')
+                  const streamStatus = activeRun?.stream_status || 'thinking'
+                  const currentStep = activeRun?.current_step || 1
+                  const runningLabel = streamStatus === 'waiting_approval'
+                    ? '待确认'
+                    : streamStatus === 'waiting_input'
+                    ? '待选择'
+                    : streamStatus === 'executing'
+                    ? `执行中${currentStep > 1 ? ` #${currentStep}` : ''}`
+                    : streamStatus === 'coding'
+                    ? '编写中'
+                    : streamStatus === 'answering'
+                    ? '回复中'
+                    : '思考中'
+                  const runningDescription = streamStatus === 'waiting_approval'
+                    ? '等待确认操作……'
+                    : streamStatus === 'waiting_input'
+                    ? '等待你的选择……'
+                    : streamStatus === 'executing'
+                    ? '正在执行 Python / 工具代码……'
+                    : streamStatus === 'coding'
+                    ? '正在编写执行代码……'
+                    : streamStatus === 'answering'
+                    ? '正在组织并输出回答……'
+                    : '正在分析问题……'
+                  const category = classifyBotCategory(bot, availableServices)
 
-              return (
-                <button
-                  key={bot.id}
-                  onClick={() => {
-                    setActiveBotId(bot.id)
-                    if (isMobile) setIsMobileListOpen(false)
-                  }}
-                  className={`w-full text-left p-2.5 rounded-xl transition-all cursor-pointer flex items-center gap-3 border ${
-                    isActive
-                      ? 'bg-blue-50/90 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800/80 shadow-xs'
-                      : isRunning
-                      ? 'bg-blue-50/40 dark:bg-blue-950/30 border-blue-200/60 dark:border-blue-800/50 text-slate-700 dark:text-slate-300 shadow-2xs hover:bg-blue-50/60 dark:hover:bg-blue-950/50'
-                      : 'bg-transparent hover:bg-slate-100/80 dark:hover:bg-slate-800/50 border-transparent text-slate-700 dark:text-slate-300'
-                  }`}
-                >
-                  {/* 头像 */}
-                  <div className="relative shrink-0">
-                    <div
-                      className={`w-11 h-11 rounded-2xl flex items-center justify-center text-xl shadow-2xs border transition-all ${
+                  return (
+                    <button
+                      key={bot.id}
+                      onClick={() => {
+                        setActiveBotId(bot.id)
+                        if (isMobile) setIsMobileListOpen(false)
+                      }}
+                      className={`w-full text-left p-2.5 rounded-xl transition-all cursor-pointer flex items-center gap-3 border ${
                         isActive
-                          ? 'bg-blue-100 dark:bg-blue-900/60 border-blue-200 dark:border-blue-700 scale-102'
-                          : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700/80'
-                      } ${
-                        isRunning
-                          ? 'ring-2 ring-blue-500/80 dark:ring-blue-400/90 shadow-sm shadow-blue-500/25'
-                          : ''
+                          ? 'bg-blue-50/90 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800/80 shadow-xs'
+                          : isRunning
+                          ? 'bg-blue-50/40 dark:bg-blue-950/30 border-blue-200/60 dark:border-blue-800/50 text-slate-700 dark:text-slate-300 shadow-2xs hover:bg-blue-50/60 dark:hover:bg-blue-950/50'
+                          : 'bg-transparent hover:bg-slate-100/80 dark:hover:bg-slate-800/50 border-transparent text-slate-700 dark:text-slate-300'
                       }`}
                     >
-                      {bot.avatar || '🤖'}
-                    </div>
-                    {/* 运行中呼吸光效水波纹指示灯 */}
-                    {isRunning && (
-                      <span className="absolute -top-1 -right-1 flex h-3 w-3 z-10" title="正在执行任务中">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
-                        <span className="relative inline-flex rounded-full h-3 w-3 bg-blue-500 border border-white dark:border-slate-900"></span>
-                      </span>
-                    )}
-                    {isDefault && (
-                      <span className="absolute -bottom-1 -right-1 px-1 py-0.2 rounded-full text-[8px] bg-amber-500 text-white font-bold shadow-2xs leading-none z-10">
-                        内置
-                      </span>
-                    )}
-                  </div>
-
-                  {/* 会话信息与最新消息 */}
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center justify-between gap-1 mb-1">
-                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                        <span
-                          className={`text-xs font-bold truncate ${
-                            isActive ? 'text-blue-600 dark:text-blue-400' : 'text-slate-900 dark:text-slate-100'
+                      {/* 头像 */}
+                      <div className="relative shrink-0">
+                        <div
+                          className={`w-11 h-11 rounded-2xl flex items-center justify-center text-xl shadow-2xs border transition-all ${
+                            isActive
+                              ? 'bg-blue-100 dark:bg-blue-900/60 border-blue-200 dark:border-blue-700 scale-102'
+                              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700/80'
+                          } ${
+                            isRunning
+                              ? 'ring-2 ring-blue-500/80 dark:ring-blue-400/90 shadow-sm shadow-blue-500/25'
+                              : ''
                           }`}
                         >
-                          {bot.name}
-                        </span>
-                        {(bot.service_scope || '').toLowerCase() === 'none' ? (
-                          <span className="px-1 py-0.2 rounded text-[8px] font-mono font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 shrink-0">
-                            轻量
+                          {bot.avatar || '🤖'}
+                        </div>
+                        {/* 运行中呼吸光效水波纹指示灯 */}
+                        {isRunning && (
+                          <span className="absolute -top-1 -right-1 flex h-3 w-3 z-10" title="正在执行任务中">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
+                            <span className="relative inline-flex rounded-full h-3 w-3 bg-blue-500 border border-white dark:border-slate-900"></span>
                           </span>
-                        ) : domain !== 'general' ? (() => {
-                          const botSvcMeta = getServiceMeta(availableServices, domain)
-                          return (
-                            <span className={`px-1 py-0.2 rounded text-[8px] font-mono font-bold border shrink-0 ${getServiceBadgeClasses(botSvcMeta.badgeColor)}`}>
-                              {botSvcMeta.tag}
-                            </span>
-                          )
-                        })() : (
-                          <span className="px-1 py-0.2 rounded text-[8px] font-mono font-semibold bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 shrink-0">
-                            通用
+                        )}
+                        {isDefault && (
+                          <span className="absolute -bottom-1 -right-1 px-1 py-0.2 rounded-full text-[8px] bg-amber-500 text-white font-bold shadow-2xs leading-none z-10">
+                            内置
                           </span>
                         )}
                       </div>
-                    {timeStr && (
-                        <span className="text-[10px] text-slate-400 shrink-0 font-mono">
-                          {timeStr}
-                        </span>
-                    )}
-                  </div>
 
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-tight flex items-center gap-1 min-w-0">
-                    {isRunning && (
-                      <span className="inline-flex items-center gap-1 shrink-0 text-blue-600 dark:text-blue-400" role="status">
-                        {streamStatus === 'waiting_approval'
-                          ? <Shield className="w-2.5 h-2.5" />
-                          : streamStatus === 'waiting_input'
-                          ? <MessageCircleQuestion className="w-2.5 h-2.5" />
-                          : <Loader2 className="w-2.5 h-2.5 animate-spin" />}
-                        <span>[{runningLabel}]</span>
-                      </span>
-                    )}
-                    <span className="truncate">
-                      {isRunning ? (
-                        <span className="text-blue-600 dark:text-blue-400">我：{runningDescription}</span>
-                      ) : bot.last_message ? (
-                        <>
-                          <span className="text-slate-400 dark:text-slate-500">
-                            {bot.last_message.role === 'user' ? '我: ' : ''}
+                      {/* 会话信息与最新消息 */}
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-1 mb-1">
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                            <span
+                              className={`text-xs font-bold truncate ${
+                                isActive ? 'text-blue-600 dark:text-blue-400' : 'text-slate-900 dark:text-slate-100'
+                              }`}
+                            >
+                              {bot.name}
+                            </span>
+                            {category.kind === 'lightweight' ? (
+                              <span className="px-1 py-0.2 rounded text-[8px] font-mono font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 shrink-0">
+                                轻量
+                              </span>
+                            ) : category.kind === 'service' ? (
+                              <span className={`px-1 py-0.2 rounded text-[8px] font-mono font-bold border shrink-0 ${getServiceBadgeClasses(category.badgeColor)}`}>
+                                {category.tag || category.label}
+                              </span>
+                            ) : (
+                              <span className="px-1 py-0.2 rounded text-[8px] font-mono font-semibold bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 shrink-0">
+                                通用
+                              </span>
+                            )}
+                          </div>
+                        {timeStr && (
+                            <span className="text-[10px] text-slate-400 shrink-0 font-mono">
+                              {timeStr}
+                            </span>
+                        )}
+                      </div>
+
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-tight flex items-center gap-1 min-w-0">
+                        {isRunning && (
+                          <span className="inline-flex items-center gap-1 shrink-0 text-blue-600 dark:text-blue-400" role="status">
+                            {streamStatus === 'waiting_approval'
+                              ? <Shield className="w-2.5 h-2.5" />
+                              : streamStatus === 'waiting_input'
+                              ? <MessageCircleQuestion className="w-2.5 h-2.5" />
+                              : <Loader2 className="w-2.5 h-2.5 animate-spin" />}
+                            <span>[{runningLabel}]</span>
                           </span>
-                          <span>{bot.last_message.content || '...'}</span>
-                        </>
-                      ) : (
-                        <span className="text-slate-400 dark:text-slate-500 italic">
-                          {bot.description || '点击开始对话...'}
+                        )}
+                        <span className="truncate">
+                          {isRunning ? (
+                            <span className="text-blue-600 dark:text-blue-400">我：{runningDescription}</span>
+                          ) : bot.last_message ? (
+                            <>
+                              <span className="text-slate-400 dark:text-slate-500">
+                                {bot.last_message.role === 'user' ? '我: ' : ''}
+                              </span>
+                              <span>{bot.last_message.content || '...'}</span>
+                            </>
+                          ) : (
+                            <span className="text-slate-400 dark:text-slate-500 italic">
+                              {bot.description || '点击开始对话...'}
+                            </span>
+                          )}
                         </span>
-                      )}
-                    </span>
-                  </p>
+                      </p>
 
-                  {/* 资产统计微徽章 */}
-                  {(bot.script_skills_count || bot.guidelines_count || bot.memories_count) ? (
-                    <div className="flex items-center gap-2 mt-1 text-[9px] text-slate-400">
-                      {bot.script_skills_count ? <span>⚡{bot.script_skills_count}</span> : null}
-                      {bot.guidelines_count ? <span>🛡️{bot.guidelines_count}</span> : null}
-                      {bot.memories_count ? <span>🧠{bot.memories_count}</span> : null}
+                      {/* 资产统计微徽章 */}
+                      {(bot.script_skills_count || bot.guidelines_count || bot.memories_count) ? (
+                        <div className="flex items-center gap-2 mt-1 text-[9px] text-slate-400">
+                          {bot.script_skills_count ? <span>⚡{bot.script_skills_count}</span> : null}
+                          {bot.guidelines_count ? <span>🛡️{bot.guidelines_count}</span> : null}
+                          {bot.memories_count ? <span>🧠{bot.memories_count}</span> : null}
+                        </div>
+                      ) : null}
                     </div>
-                  ) : null}
-                </div>
-              </button>
-            )
-          }))}
+                  </button>
+                  )
+                })}
+              </div>
+            ))
+          )}
         </div>
 
         {/* 底部模型接入状态 */}
@@ -1788,70 +1858,82 @@ export const AgentPanel: React.FC = () => {
               className="flex items-center gap-2 min-w-0 cursor-pointer group hover:opacity-85 transition-opacity"
               title="点击打开设置与智能体详情"
             >
-              <span className="text-xl group-hover:scale-105 transition-transform shrink-0">{activeBot?.avatar || '🤖'}</span>
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-                  <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors truncate">
-                    <span>{activeBot?.name || '加载中...'}</span>
-                  </h2>
-                  {activeBot?.readonly_definition ? (
-                    activeBot?.can_create_bots || activeBot?.is_default ? (
-                      <Badge variant="secondary" className="font-mono text-[9px] px-1.5 py-0 bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold shrink-0">
-                        孵化核心 · 全量业务
-                      </Badge>
-                    ) : (
-                      <Badge variant="secondary" className="font-mono text-[9px] px-1.5 py-0 bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800 shrink-0">
-                        专属域 · {getServiceMeta(availableServices, (activeBot?.service_scope || 'all').toLowerCase()).shortName}
-                      </Badge>
-                    )
-                  ) : activeBot ? (
-                    <select
-                      aria-label="即时切换能力模式"
-                      value={(activeBot.service_scope || 'all').toLowerCase()}
-                      disabled={isSwitchingScope || activeBot?.permissions?.can_edit_definition === false}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) => {
-                        e.stopPropagation()
-                        void handleQuickSwitchServiceScope(e.target.value)
-                      }}
-                      title="实时切换当前智能体运行模式（下一轮对话即刻生效，保留人设与历史）"
-                      className={`h-5 text-[10px] font-medium rounded-md px-1.5 border cursor-pointer shrink-0 transition-colors focus:outline-hidden ${
-                        (activeBot.service_scope || 'all').toLowerCase() === 'none'
-                          ? 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                          : 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
-                      } disabled:opacity-50`}
-                    >
-                      <option value="none">💬 轻量对话</option>
-                      <option value="all">☁️ 全量业务</option>
-                      {availableServices.map((svc) => (
-                        <option key={svc.id} value={svc.id.toLowerCase()}>
-                          {svc.protocol === 'openapi' ? '🔌' : '☁️'} 仅 {svc.shortName || svc.name} ({svc.id})
-                        </option>
-                      ))}
-                      {activeBot.service_scope &&
-                        !['none', 'all'].includes(activeBot.service_scope.toLowerCase()) &&
-                        !availableServices.some((s) => s.id.toLowerCase() === activeBot.service_scope.toLowerCase()) && (
-                          <option value={activeBot.service_scope.toLowerCase()}>
-                            🔌 仅 {activeBot.service_scope}
-                          </option>
-                        )}
-                    </select>
-                  ) : null}
-                  {(activeBot?.service_scope || 'all').toLowerCase() !== 'none' &&
-                    activeBot?.runtime_profile?.delegation_enabled !== false && (
-                      <Badge variant="outline" className="text-[9px] px-1.5 py-0 text-slate-500 border-slate-200 dark:border-slate-800 hidden xl:inline-flex items-center gap-1 font-normal" title="无需输入 @ 符号，直接在对话中使用自然语言（如'让风控官查违规'）即可自动调度协同">
-                        <AtSign className="h-2.5 w-2.5 text-blue-500" />
-                        <span>支持自然语言协同</span>
-                      </Badge>
-                    )}
+              {isLoadingBots && !activeBot ? (
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-6 h-6 rounded-lg bg-slate-200/80 dark:bg-slate-800 animate-pulse shrink-0" />
+                  <div className="space-y-1.5">
+                    <div className="h-3.5 w-28 rounded bg-slate-200/80 dark:bg-slate-800 animate-pulse" />
+                    <div className="h-2.5 w-44 rounded bg-slate-200/60 dark:bg-slate-800/70 animate-pulse" />
+                  </div>
                 </div>
-                <p className="text-[10px] text-slate-400 truncate max-w-xs sm:max-w-md">
-                  {activeBot?.description ||
-                    ((activeBot?.service_scope || 'all').toLowerCase() === 'none'
-                      ? '轻量对话模式 · 聚焦自然沟通、长期记忆与文档知识库'
-                      : '统一业务接口网关与自动化运维代码编排')}
-                </p>
-              </div>
+              ) : (
+                <>
+                  <span className="text-xl group-hover:scale-105 transition-transform shrink-0">{activeBot?.avatar || '🤖'}</span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                      <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors truncate">
+                        <span>{activeBot?.name || '智能体助手'}</span>
+                      </h2>
+                      {activeBot?.readonly_definition ? (
+                        activeBot?.can_create_bots || activeBot?.is_default ? (
+                          <Badge variant="secondary" className="font-mono text-[9px] px-1.5 py-0 bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold shrink-0">
+                            孵化核心 · 全量业务
+                          </Badge>
+                        ) : (
+                          <Badge variant="secondary" className="font-mono text-[9px] px-1.5 py-0 bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800 shrink-0">
+                            专属域 · {getServiceMeta(availableServices, (activeBot?.service_scope || 'all').toLowerCase()).shortName}
+                          </Badge>
+                        )
+                      ) : activeBot ? (
+                        <select
+                          aria-label="即时切换能力模式"
+                          value={(activeBot.service_scope || 'all').toLowerCase()}
+                          disabled={isSwitchingScope || activeBot?.permissions?.can_edit_definition === false}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => {
+                            e.stopPropagation()
+                            void handleQuickSwitchServiceScope(e.target.value)
+                          }}
+                          title="实时切换当前智能体运行模式（下一轮对话即刻生效，保留人设与历史）"
+                          className={`h-5 text-[10px] font-medium rounded-md px-1.5 border cursor-pointer shrink-0 transition-colors focus:outline-hidden ${
+                            (activeBot.service_scope || 'all').toLowerCase() === 'none'
+                              ? 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                              : 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
+                          } disabled:opacity-50`}
+                        >
+                          <option value="none">💬 轻量对话</option>
+                          <option value="all">☁️ 全量业务</option>
+                          {availableServices.map((svc) => (
+                            <option key={svc.id} value={svc.id.toLowerCase()}>
+                              {svc.protocol === 'openapi' ? '🔌' : '☁️'} 仅 {svc.shortName || svc.name} ({svc.id})
+                            </option>
+                          ))}
+                          {activeBot.service_scope &&
+                            !['none', 'all'].includes(activeBot.service_scope.toLowerCase()) &&
+                            !availableServices.some((s) => s.id.toLowerCase() === activeBot.service_scope.toLowerCase()) && (
+                              <option value={activeBot.service_scope.toLowerCase()}>
+                                🔌 仅 {activeBot.service_scope}
+                              </option>
+                            )}
+                        </select>
+                      ) : null}
+                      {(activeBot?.service_scope || 'all').toLowerCase() !== 'none' &&
+                        activeBot?.runtime_profile?.delegation_enabled !== false && (
+                          <Badge variant="outline" className="text-[9px] px-1.5 py-0 text-slate-500 border-slate-200 dark:border-slate-800 hidden xl:inline-flex items-center gap-1 font-normal" title="无需输入 @ 符号，直接在对话中使用自然语言（如'让风控官查违规'）即可自动调度协同">
+                            <AtSign className="h-2.5 w-2.5 text-blue-500" />
+                            <span>支持自然语言协同</span>
+                          </Badge>
+                        )}
+                    </div>
+                    <p className="text-[10px] text-slate-400 truncate max-w-xs sm:max-w-md">
+                      {activeBot?.description ||
+                        ((activeBot?.service_scope || 'all').toLowerCase() === 'none'
+                          ? '轻量对话模式 · 聚焦自然沟通、长期记忆与文档知识库'
+                          : '统一业务接口网关与自动化运维代码编排')}
+                    </p>
+                  </div>
+                </>
+              )}
             </div>
           </div>
 
@@ -2006,7 +2088,7 @@ export const AgentPanel: React.FC = () => {
           style={{ overflowAnchor: 'auto' }}
         >
           {messages.length === 0 ? (
-            isLoadingHistory ? (
+            isChatHydrating ? (
               <div className="h-full flex flex-col items-center justify-center text-center p-6 max-w-md mx-auto">
                 <Loader2 className="h-7 w-7 text-blue-500 animate-spin mb-3" />
                 <p className="text-xs font-medium text-slate-500 dark:text-slate-400">正在加载当前智能体会话...</p>
@@ -2147,7 +2229,7 @@ export const AgentPanel: React.FC = () => {
                 />
               </div>
             ))}
-          {activeBotId && (
+          {activeBotId && !isChatHydrating && (
             <div className="max-w-4xl mx-auto px-2 sm:px-4 pt-1">
               <button
                 type="button"

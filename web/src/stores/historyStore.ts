@@ -27,9 +27,11 @@ interface HistoryState {
   historyList: HistoryItem[]
   selectedTask: HistoryItem | null
   isLoading: boolean
+  hasLoaded: boolean
+  lastFetchedAt: number
   isDetailLoading: boolean
 
-  fetchHistory: () => Promise<void>
+  fetchHistory: (options?: { force?: boolean; ifStaleMs?: number }) => Promise<void>
   fetchDetail: (taskId: string, loadAll?: boolean) => Promise<void>
   clearSelected: () => void
   deleteHistory: (taskId: string) => Promise<boolean>
@@ -39,27 +41,55 @@ interface HistoryState {
 
 export const useHistoryStore = create<HistoryState>((set, get) => {
   let detailAbortController: AbortController | null = null
+  let inFlightHistoryRequest: Promise<void> | null = null
 
   return {
     historyList: [],
     selectedTask: null,
     isLoading: false,
+    hasLoaded: false,
+    lastFetchedAt: 0,
     isDetailLoading: false,
 
-  fetchHistory: async () => {
-    set({ isLoading: true })
-    try {
-      const res = await fetch('/api/history')
-      const json = await res.json()
-      if (json.status === 'success') {
-        set({ historyList: json.data || [], isLoading: false })
-      } else {
-        set({ isLoading: false })
-      }
-    } catch (e) {
-      console.error('Fetch history failed', e)
-      set({ isLoading: false })
+  fetchHistory: async (options) => {
+    const state = get()
+    if (
+      !options?.force
+      && options?.ifStaleMs
+      && state.hasLoaded
+      && Date.now() - state.lastFetchedAt < options.ifStaleMs
+    ) {
+      return
     }
+    if (!options?.force && inFlightHistoryRequest) {
+      return inFlightHistoryRequest
+    }
+    const reqPromise = (async () => {
+      set({ isLoading: true })
+      try {
+        const res = await fetch('/api/history')
+        const json = await res.json()
+        if (json.status === 'success') {
+          set({
+            historyList: json.data || [],
+            isLoading: false,
+            hasLoaded: true,
+            lastFetchedAt: Date.now(),
+          })
+        } else {
+          set({ isLoading: false, hasLoaded: true })
+        }
+      } catch (e) {
+        console.error('Fetch history failed', e)
+        set({ isLoading: false, hasLoaded: true })
+      } finally {
+        if (inFlightHistoryRequest === reqPromise) {
+          inFlightHistoryRequest = null
+        }
+      }
+    })()
+    inFlightHistoryRequest = reqPromise
+    return reqPromise
   },
 
     fetchDetail: async (taskId: string, loadAll = false) => {
@@ -166,7 +196,7 @@ export const useHistoryStore = create<HistoryState>((set, get) => {
       const json = await res.json()
       if (json.status === 'success') {
         set({ historyList: [], selectedTask: null })
-        await get().fetchHistory()
+        await get().fetchHistory({ force: true })
         return true
       }
     } catch (e) {

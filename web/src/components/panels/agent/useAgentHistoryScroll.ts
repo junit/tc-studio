@@ -1,5 +1,4 @@
 import {
-  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -187,17 +186,14 @@ export function useAgentHistoryScroll({
   }
 
   useLayoutEffect(() => {
+    const container = messagesContainerRef.current
     const anchor = historyAnchorRef.current
     historyAnchorRef.current = null
-    const container = messagesContainerRef.current
-    if (!anchor?.isCurrent() || !userScrolledUpRef.current || !container?.contains(anchor.message)) return
-
-    const offset = anchor.message.getBoundingClientRect().top - container.getBoundingClientRect().top
-    if (offset !== anchor.offset) setScrollTop(container, container.scrollTop + offset - anchor.offset)
-  }, [messages])
-
-  useEffect(() => {
-    const container = messagesContainerRef.current
+    if (anchor?.isCurrent() && userScrolledUpRef.current && container?.contains(anchor.message)) {
+      const offset = anchor.message.getBoundingClientRect().top - container.getBoundingClientRect().top
+      if (offset !== anchor.offset) setScrollTop(container, container.scrollTop + offset - anchor.offset)
+      return
+    }
     if (container && !userScrolledUpRef.current) setScrollTop(container, container.scrollHeight)
   }, [messages, isGenerating])
 

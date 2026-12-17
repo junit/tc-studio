@@ -32,6 +32,7 @@ import {
   Plus,
   Search,
   History,
+  Loader2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -1624,6 +1625,9 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     activeApi,
     tabs,
     activeTabId,
+    activeServiceId,
+    loadingServiceApis,
+    attemptedServices,
     openTab,
     closeTab,
     closeOtherTabs,
@@ -2408,6 +2412,18 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
   }, [isApi3, activeApi, config])
 
   if (tabs.length === 0 || !activeApi || !currentTab) {
+    const currentServiceApisCount = apis.filter((a) => (a.service_type || 'im') === activeServiceId).length
+    const isInitialServiceLoading = Boolean(
+      loadingServiceApis[activeServiceId] || (!attemptedServices[activeServiceId] && currentServiceApisCount === 0)
+    )
+    if (isInitialServiceLoading) {
+      return (
+        <div className="flex h-full w-full flex-col items-center justify-center bg-slate-50/70 dark:bg-slate-950/70 p-8 text-center text-slate-500 dark:text-slate-400 select-none">
+          <Loader2 className="h-7 w-7 text-blue-500 animate-spin mb-3" />
+          <p className="text-xs font-medium">正在加载接口工作台...</p>
+        </div>
+      )
+    }
     const recentApis = getRecentApis().slice(0, 6)
     const frequentApis = getFrequentApis().slice(0, 6)
 

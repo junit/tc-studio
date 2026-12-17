@@ -25,6 +25,7 @@ export async function compileComponent(filename) {
     'useAgentHistoryScroll',
     'useAgentCommandCatalog',
     'useAgentComposer',
+    'botListUtils',
     'AgentChatMessages',
     'AgentAssetDrawer',
     'runUtils',

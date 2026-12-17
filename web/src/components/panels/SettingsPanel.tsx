@@ -220,6 +220,7 @@ export const SettingsPanel: React.FC = () => {
     activeEnv,
     vaultEncrypted,
     isLoading,
+    hasLoaded,
     isSaving,
     isTesting,
     testResult,
@@ -233,6 +234,7 @@ export const SettingsPanel: React.FC = () => {
   const { showToast, activeServiceId, setActiveServiceId, cloudServices } = useApiStore()
   const availableServices = (cloudServices && cloudServices.length > 0) ? cloudServices : CLOUD_SERVICES
   const cloudCredentialServices = availableServices.filter((s) => s.protocol !== 'openapi')
+  const isInitialEnvLoading = (isLoading || !hasLoaded) && environments.length === 0
 
   const [selectedEnvId, setSelectedEnvId] = useState<string>('')
   const [formData, setFormData] = useState<Environment | null>(null)
@@ -697,7 +699,19 @@ export const SettingsPanel: React.FC = () => {
           </div>
 
           <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
-            {sortedAndFilteredEnvs.length === 0 ? (
+            {isInitialEnvLoading ? (
+              <div className="space-y-2 py-1" aria-label="正在加载环境清单">
+                {[0, 1, 2].map((item) => (
+                  <div
+                    key={item}
+                    className="rounded-xl p-3 border border-slate-200/70 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-800/40 animate-pulse space-y-2"
+                  >
+                    <div className="h-3.5 w-28 rounded bg-slate-200/80 dark:bg-slate-700/60" />
+                    <div className="h-2.5 w-36 rounded bg-slate-200/60 dark:bg-slate-800" />
+                  </div>
+                ))}
+              </div>
+            ) : sortedAndFilteredEnvs.length === 0 ? (
               <div className="py-8 text-center text-xs text-slate-400 dark:text-slate-500">
                 未找到匹配的环境配置
               </div>
@@ -806,9 +820,13 @@ export const SettingsPanel: React.FC = () => {
           {/* Form Header Toolbar (紧凑表单工具条，与左侧环境清单栏顶对齐) */}
           <div className="shrink-0 px-3 sm:px-6 py-2.5 border-b border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 backdrop-blur-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-h-[48px]">
             <div className="flex items-center gap-2 min-w-0 flex-wrap">
-              <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
-                {isCreatingNew ? '新建运行环境草稿' : `配置环境: ${formData?.name || '未命名'}`}
-              </span>
+              {isInitialEnvLoading && !formData && !isCreatingNew ? (
+                <div className="h-4 w-36 rounded bg-slate-200/80 dark:bg-slate-800 animate-pulse" />
+              ) : (
+                <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
+                  {isCreatingNew ? '新建运行环境草稿' : `配置环境: ${formData?.name || '未命名'}`}
+                </span>
+              )}
               {formData?.tag && (
                 <span className={`px-1.5 py-0.2 rounded text-[9px] font-mono font-bold border shrink-0 ${getTagBadgeStyle(formData.tag)}`}>
                   {formData.tag}

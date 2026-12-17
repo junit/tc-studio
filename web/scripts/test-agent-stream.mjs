@@ -1329,10 +1329,13 @@ test('switching away from a streaming bot aborts its SSE/switch requests, flushe
 })
 
 test('fetchActiveRuns polling does not stack concurrent in-flight /api/agent/active-runs requests', async t => {
+  let deferred = false
   const panel = await mount(t, [original], {
-    defer: (url, list) => url === '/api/agent/active-runs' && list.filter(c => c.url === '/api/agent/active-runs').length >= 3,
+    defer: url => deferred && url === '/api/agent/active-runs',
   })
   const baseline = panel.calls.filter(c => c.url === '/api/agent/active-runs').length
+  assert.equal(baseline, 1, 'Initial mount should fire only one /api/agent/active-runs request')
+  deferred = true
   panel.tick()
   assert.equal(panel.calls.filter(c => c.url === '/api/agent/active-runs').length, baseline + 1)
   const pendingPoll = panel.calls.findLast(c => c.url === '/api/agent/active-runs')
@@ -1400,4 +1403,104 @@ test('top bar quick mode switcher updates service_scope immediately without open
   assert.ok(!panel.content().some(text => String(text).includes('支持自然语言协同')),
     'Lightweight mode should hide the multi-agent delegation badge in header')
   assert.ok(panel.toasts.some(item => String(item.message).includes('轻量对话模式')))
+})
+
+test('initial hydration keeps loading state without flashing empty or welcome screens', async t => {
+  const hasText = (panel, needle) => panel.elements().some(el =>
+    [el.props?.children].flat(Infinity).some(child => typeof child === 'string' && child.includes(needle))
+  )
+  const panel = await mount(t, [original], {
+    defer: url => url === '/api/agent/bots' || url.endsWith('/history?limit=30'),
+  })
+
+  assert.ok(hasText(panel, '正在加载当前智能体会话...'))
+  assert.ok(panel.elements().some(el => el.props?.['aria-label'] === '正在加载智能体列表'))
+  assert.equal(hasText(panel, '暂无智能体'), false)
+  assert.equal(hasText(panel, '未找到匹配的智能体'), false)
+  assert.equal(hasText(panel, '欢迎使用'), false)
+  assert.equal(hasText(panel, '加载中...'), false)
+
+  panel.calls.findLast(call => call.url === '/api/agent/bots').respond({ bots })
+  await panel.flush()
+  assert.ok(hasText(panel, '正在加载当前智能体会话...'))
+  assert.equal(hasText(panel, '欢迎使用'), false)
+  assert.equal(hasText(panel, '查看历史审批记录'), false)
+
+  panel.calls.findLast(call => call.url.endsWith('/history?limit=30')).respond({ history: [original], total: 1, has_more: false })
+  await panel.flush()
+  assert.equal(hasText(panel, '正在加载当前智能体会话...'), false)
+  assert.deepEqual(panel.content(), [original.content])
+})
+
+test('initial /api/auth/me hydration does not abort or duplicate /commands fetch', async t => {
+  const panel = await mount(t, [original], {
+    defer: url => url === '/api/auth/me' || url === '/api/agent/bots' || url.endsWith('/commands'),
+  })
+  panel.calls.findLast(call => call.url === '/api/agent/bots').respond({ bots })
+  await panel.flush()
+
+  const commandCalls = panel.calls.filter(call => call.url === '/api/agent/bots/default_assistant/commands')
+  assert.equal(commandCalls.length, 1)
+  assert.equal(commandCalls[0].options.signal.aborted, false)
+
+  panel.calls.findLast(call => call.url === '/api/auth/me').respond({
+    subject: 'alice',
+    auth_mode: 'oidc',
+    is_admin: false,
+  })
+  await panel.flush()
+
+  assert.equal(commandCalls[0].options.signal.aborted, false,
+    'Initial auth hydration must not abort the in-flight /commands request')
+  assert.equal(
+    panel.calls.filter(call => call.url === '/api/agent/bots/default_assistant/commands').length,
+    1,
+    'Initial auth hydration must not trigger a duplicate /commands fetch',
+  )
+
+  commandCalls[0].respond({ commands: [] })
+  await panel.flush()
+})
+
+test('AgentPanel sidebar renders dynamic filter pills without hardcoded IM tab and filters via search', async t => {
+  const customBots = [
+    { id: 'default_assistant', name: 'Synthetic Alpha', service_scope: 'all', is_default: true },
+    { id: 'orders_helper', name: '订单追踪专家', service_scope: 'orders' },
+    { id: 'chat_helper', name: '日常助手', service_scope: 'none' },
+  ]
+  const panel = await mount(t, [original], {
+    response: (url, body) => (url === '/api/agent/bots' ? { bots: customBots } : body),
+  })
+
+  const buttonTexts = () => panel.elements()
+    .filter(el => el.type === 'button')
+    .map(el => panel.elements(el)
+      .flatMap(c => [c.props?.children].flat(Infinity))
+      .filter(v => typeof v === 'string' || typeof v === 'number')
+      .map(String)
+      .join(''))
+
+  // Should dynamically show 全部 / 通用 / 轻量 / ORDERS, without an unrelated hardcoded IM filter pill.
+  const texts = buttonTexts()
+  assert.ok(texts.some(txt => txt.includes('全部3')))
+  assert.ok(texts.some(txt => txt.includes('通用1')))
+  assert.ok(texts.some(txt => txt.includes('轻量1')))
+  assert.ok(texts.some(txt => txt.includes('ORDERS1')))
+  assert.equal(texts.some(txt => txt === 'IM' || txt.startsWith('IM1') || txt.startsWith('TIM')), false)
+
+  // Search filters list down and exposes reset button when empty.
+  const searchInput = panel.elements().find(el => el.type === 'input' && el.props['aria-label'] === '搜索智能体')
+  assert.ok(searchInput)
+  searchInput.props.onChange({ target: { value: '订单' } })
+  panel.render()
+  assert.ok(buttonTexts().some(txt => txt.includes('订单追踪专家')))
+  assert.equal(buttonTexts().some(txt => txt.includes('日常助手')), false)
+
+  searchInput.props.onChange({ target: { value: '不存在的名称' } })
+  panel.render()
+  const resetBtn = panel.elements().find(el => el.type === 'button' && el.props.children === '重置筛选条件')
+  assert.ok(resetBtn)
+  resetBtn.props.onClick()
+  panel.render()
+  assert.ok(buttonTexts().some(txt => txt.includes('日常助手')))
 })

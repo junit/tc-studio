@@ -25,6 +25,7 @@ import {
   FolderOpen,
   Globe,
   Settings,
+  Loader2,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -66,7 +67,7 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
   onNavigateToSandbox,
   onNavigateToSettings,
 }) => {
-  const { apis, openTab, showToast, fetchApis, fetchServices, activeServiceId, cloudServices } = useApiStore()
+  const { apis, openTab, showToast, fetchApis, fetchServices, activeServiceId, cloudServices, loadingServiceApis, attemptedServices } = useApiStore()
   const availableServices = (cloudServices && cloudServices.length > 0) ? cloudServices : CLOUD_SERVICES
 
   // 严格按当前选中的服务筛选 (由后端 SSoT 动态服务集自适应)
@@ -78,6 +79,9 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
   const currentServiceApis = useMemo(() => {
     return apis.filter((a) => (a.service_type || 'im') === activeServiceId)
   }, [apis, activeServiceId])
+  const isServiceApisLoading = Boolean(
+    loadingServiceApis[activeServiceId] || (!attemptedServices[activeServiceId] && currentServiceApis.length === 0)
+  )
 
   const [summary, setSummary] = useState<DocSummary | null>(null)
   const [syncStatus, setSyncStatus] = useState<DocSyncStatus | null>(null)
@@ -140,7 +144,7 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
   const mountedRef = useRef(true)
 
   // 轮询同步状态
-  const pollStatus = async () => {
+  const pollStatus = async (options?: { refreshSummaryOnIdle?: boolean }) => {
     try {
       const res = await fetch('/api/docs/sync/status')
       const json = await res.json()
@@ -150,8 +154,8 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
         setSyncStatus(s)
         if (s.is_running) {
           if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
-          pollTimerRef.current = setTimeout(pollStatus, 800)
-        } else {
+          pollTimerRef.current = setTimeout(() => void pollStatus({ refreshSummaryOnIdle: true }), 800)
+        } else if (options?.refreshSummaryOnIdle) {
           fetchSummary()
         }
       }
@@ -238,7 +242,7 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
 
   useEffect(() => {
     mountedRef.current = true
-    pollStatus()
+    void pollStatus({ refreshSummaryOnIdle: false })
     return () => {
       mountedRef.current = false
       summaryControllerRef.current?.abort()
@@ -278,7 +282,7 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
             ? `已启动 ${serviceLabel} 全量覆盖批量同步任务 [${modeLabel}]`
             : `已启动 ${serviceLabel} 增量批量同步任务 [${modeLabel}]`,
         })
-        pollStatus()
+        pollStatus({ refreshSummaryOnIdle: true })
       }
     } catch (e: any) {
       showToast({ type: 'warning', message: `启动同步失败: ${e.message}` })
@@ -290,7 +294,7 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
     try {
       await fetch('/api/docs/sync/cancel', { method: 'POST' })
       showToast({ type: 'info', message: '已请求取消同步' })
-      pollStatus()
+      pollStatus({ refreshSummaryOnIdle: true })
     } catch (e: any) {
       console.error('Failed to cancel sync', e)
     }
@@ -1183,7 +1187,14 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
               {filteredApis.length === 0 ? (
                 <tr>
                   <td colSpan={isOpenApiService ? 6 : 7} className="py-12 text-center text-slate-400 dark:text-slate-500">
-                    {isOpenApiService ? '未找到匹配的 OpenAPI 接口' : '未找到匹配的 REST API'}
+                    {isServiceApisLoading ? (
+                      <div className="inline-flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
+                        <Loader2 className="h-4 w-4 animate-spin text-blue-500" />
+                        <span>正在加载 {currentService.name} 接口列表...</span>
+                      </div>
+                    ) : (
+                      isOpenApiService ? '未找到匹配的 OpenAPI 接口' : '未找到匹配的 REST API'
+                    )}
                   </td>
                 </tr>
               ) : (

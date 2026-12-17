@@ -55,6 +55,7 @@ function getBaseUrlHost(rawUrl?: string): string {
 interface HeaderProps {
   activeTab: 'sandbox' | 'docs' | 'batch' | 'agent' | 'settings'
   setActiveTab: (tab: 'sandbox' | 'docs' | 'batch' | 'agent' | 'settings') => void
+  onPrefetchTab?: (tab: 'sandbox' | 'docs' | 'batch' | 'agent' | 'settings') => void
 }
 
 export const getTagBadgeStyle = (tag: string) => {
@@ -74,7 +75,7 @@ export const getTagBadgeStyle = (tag: string) => {
   return 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
 }
 
-export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
+export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefetchTab }) => {
   const {
     environments,
     activeEnvId,
@@ -666,6 +667,8 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
       <nav className="hidden lg:flex items-center gap-1 rounded-xl bg-slate-100/90 dark:bg-slate-950/70 p-1 border border-slate-200/60 dark:border-slate-800 shadow-inner shrink-0">
         <button
           onClick={() => setActiveTab('sandbox')}
+          onMouseEnter={() => onPrefetchTab?.('sandbox')}
+          onFocus={() => onPrefetchTab?.('sandbox')}
           className={`flex items-center gap-1.5 rounded-lg px-2.5 xl:px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 cursor-pointer border ${
             activeTab === 'sandbox'
               ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs dark:shadow-sm border-slate-200/60 dark:border-slate-700'
@@ -678,6 +681,8 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
 
         <button
           onClick={() => setActiveTab('docs')}
+          onMouseEnter={() => onPrefetchTab?.('docs')}
+          onFocus={() => onPrefetchTab?.('docs')}
           className={`flex items-center gap-1.5 rounded-lg px-2.5 xl:px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 cursor-pointer border ${
             activeTab === 'docs'
               ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs dark:shadow-sm border-slate-200/60 dark:border-slate-700'
@@ -690,6 +695,8 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
 
         <button
           onClick={() => setActiveTab('batch')}
+          onMouseEnter={() => onPrefetchTab?.('batch')}
+          onFocus={() => onPrefetchTab?.('batch')}
           className={`flex items-center gap-1.5 rounded-lg px-2.5 xl:px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 cursor-pointer border ${
             activeTab === 'batch'
               ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs dark:shadow-sm border-slate-200/60 dark:border-slate-700'
@@ -702,6 +709,8 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
 
         <button
           onClick={() => setActiveTab('agent')}
+          onMouseEnter={() => onPrefetchTab?.('agent')}
+          onFocus={() => onPrefetchTab?.('agent')}
           className={`flex items-center gap-1.5 rounded-lg px-2.5 xl:px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 cursor-pointer border ${
             activeTab === 'agent'
               ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs dark:shadow-sm border-slate-200/60 dark:border-slate-700'
@@ -715,6 +724,8 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
 
         <button
           onClick={() => setActiveTab('settings')}
+          onMouseEnter={() => onPrefetchTab?.('settings')}
+          onFocus={() => onPrefetchTab?.('settings')}
           className={`flex items-center gap-1.5 rounded-lg px-2.5 xl:px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 cursor-pointer border ${
             activeTab === 'settings'
               ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs dark:shadow-sm border-slate-200/60 dark:border-slate-700'

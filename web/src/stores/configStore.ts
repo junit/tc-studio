@@ -49,6 +49,7 @@ interface ConfigState {
   storageBackend: 'vault' | 'file'
   vaultEncrypted: boolean
   isLoading: boolean
+  hasLoaded: boolean
   isSaving: boolean
   isTesting: boolean
   testResult: {
@@ -57,13 +58,15 @@ interface ConfigState {
     message?: string
   } | null
 
-  fetchEnvironments: () => Promise<void>
+  fetchEnvironments: (options?: { force?: boolean }) => Promise<void>
   fetchConfig: () => Promise<void>
   switchEnvironment: (envId: string) => Promise<boolean>
   saveEnvironment: (env: Partial<Environment>) => Promise<{ success: boolean; data?: Environment; message?: string }>
   deleteEnvironment: (envId: string) => Promise<{ success: boolean; message?: string }>
   testConnection: (envId?: string, service?: string) => Promise<void>
 }
+
+let inFlightEnvironmentsRequest: Promise<void> | null = null
 
 export const useConfigStore = create<ConfigState>((set, get) => ({
   environments: [],
@@ -79,52 +82,64 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     delay_sec: 0.05,
   },
   isLoading: false,
+  hasLoaded: false,
   isSaving: false,
   isTesting: false,
   testResult: null,
 
-  fetchEnvironments: async () => {
-    set({ isLoading: true })
-    try {
-      const res = await fetch('/api/environments')
-      const json = await res.json()
-      if (json.status === 'success' && json.data) {
-        const { active_env_id, active_env, environments, storage_backend, vault_encrypted } = json.data
-        set({
-          environments: environments || [],
-          activeEnvId: active_env_id || '',
-          activeEnv: active_env || null,
-          storageBackend: storage_backend || 'vault',
-          vaultEncrypted: vault_encrypted !== undefined ? Boolean(vault_encrypted) : true,
-          config: active_env ? {
-            sdkappid: active_env.sdkappid,
-            secret_key: active_env.secret_key,
-            admin_user: active_env.admin_user,
-            domain: active_env.domain,
-            delay_sec: active_env.delay_sec,
-            tc_secret_id: active_env.tc_secret_id,
-            tc_secret_key: active_env.tc_secret_key,
-            tc_region: active_env.tc_region,
-            tc_endpoint: active_env.tc_endpoint,
-            live_push_domain: active_env.live_push_domain,
-            live_play_domain: active_env.live_play_domain,
-            live_push_key: active_env.live_push_key,
-            live_play_key: active_env.live_play_key,
-          } : get().config,
-          isLoading: false,
-        })
-      } else {
-        set({ isLoading: false })
+  fetchEnvironments: async (options) => {
+    if (!options?.force && get().hasLoaded) return
+    if (!options?.force && inFlightEnvironmentsRequest) return inFlightEnvironmentsRequest
+    const reqPromise = (async () => {
+      set({ isLoading: true })
+      try {
+        const res = await fetch('/api/environments')
+        const json = await res.json()
+        if (json.status === 'success' && json.data) {
+          const { active_env_id, active_env, environments, storage_backend, vault_encrypted } = json.data
+          set({
+            environments: environments || [],
+            activeEnvId: active_env_id || '',
+            activeEnv: active_env || null,
+            storageBackend: storage_backend || 'vault',
+            vaultEncrypted: vault_encrypted !== undefined ? Boolean(vault_encrypted) : true,
+            config: active_env ? {
+              sdkappid: active_env.sdkappid,
+              secret_key: active_env.secret_key,
+              admin_user: active_env.admin_user,
+              domain: active_env.domain,
+              delay_sec: active_env.delay_sec,
+              tc_secret_id: active_env.tc_secret_id,
+              tc_secret_key: active_env.tc_secret_key,
+              tc_region: active_env.tc_region,
+              tc_endpoint: active_env.tc_endpoint,
+              live_push_domain: active_env.live_push_domain,
+              live_play_domain: active_env.live_play_domain,
+              live_push_key: active_env.live_push_key,
+              live_play_key: active_env.live_play_key,
+            } : get().config,
+            isLoading: false,
+            hasLoaded: true,
+          })
+        } else {
+          set({ isLoading: false, hasLoaded: true })
+        }
+      } catch (e) {
+        console.error('Fetch environments failed', e)
+        set({ isLoading: false, hasLoaded: true })
+      } finally {
+        if (inFlightEnvironmentsRequest === reqPromise) {
+          inFlightEnvironmentsRequest = null
+        }
       }
-    } catch (e) {
-      console.error('Fetch environments failed', e)
-      set({ isLoading: false })
-    }
+    })()
+    inFlightEnvironmentsRequest = reqPromise
+    return reqPromise
   },
 
   fetchConfig: async () => {
     // Calling fetchEnvironments keeps both environments and config synchronized
-    await get().fetchEnvironments()
+    await get().fetchEnvironments({ force: true })
   },
 
   switchEnvironment: async (envId: string) => {
@@ -136,7 +151,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       })
       const json = await res.json()
       if (json.status === 'success') {
-        await get().fetchEnvironments()
+        await get().fetchEnvironments({ force: true })
         return true
       }
     } catch (e) {
@@ -160,7 +175,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       }
       const json = await res.json()
       if (json.status === 'success') {
-        await get().fetchEnvironments()
+        await get().fetchEnvironments({ force: true })
         set({ isSaving: false })
         return { success: true, data: json.data }
       } else {
@@ -184,7 +199,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       }
       const json = await res.json()
       if (json.status === 'success') {
-        await get().fetchEnvironments()
+        await get().fetchEnvironments({ force: true })
         return { success: true }
       } else {
         return { success: false, message: json.detail || json.message || '删除失败' }

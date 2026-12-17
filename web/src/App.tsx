@@ -11,6 +11,7 @@ import {
   Layers,
   Settings,
   Bot,
+  Loader2,
 } from 'lucide-react'
 import { Header } from '@/components/common/Header'
 import { useApiStore } from '@/stores/apiStore'
@@ -21,29 +22,109 @@ export type MainNavTab = 'sandbox' | 'docs' | 'batch' | 'agent' | 'settings'
 const VALID_TABS: MainNavTab[] = ['sandbox', 'docs', 'batch', 'agent', 'settings']
 const NAV_STORAGE_KEY = 'active_main_nav_tab'
 
-const ApiTreePanel = lazy(() =>
+function createLazyLoader<P = {}>(
+  factory: () => Promise<{ default: React.ComponentType<P> }>
+) {
+  let pending: Promise<{ default: React.ComponentType<P> }> | null = null
+  const load = () => {
+    if (!pending) {
+      pending = factory().catch((error) => {
+        pending = null
+        throw error
+      })
+    }
+    return pending
+  }
+  return {
+    Component: lazy(load),
+    preload: () => {
+      void load()
+    },
+  }
+}
+
+const apiTreeLoader = createLazyLoader(() =>
   import('@/components/panels/ApiTreePanel').then(({ ApiTreePanel }) => ({ default: ApiTreePanel }))
 )
-const ApiWorkbenchPanel = lazy(() =>
+const apiWorkbenchLoader = createLazyLoader(() =>
   import('@/components/panels/ApiWorkbenchPanel').then(({ ApiWorkbenchPanel }) => ({ default: ApiWorkbenchPanel }))
 )
-const DocsCenterPanel = lazy(() =>
+const docsCenterLoader = createLazyLoader(() =>
   import('@/components/panels/DocsCenterPanel').then(({ DocsCenterPanel }) => ({ default: DocsCenterPanel }))
 )
-const BatchCenter = lazy(() =>
+const batchCenterLoader = createLazyLoader(() =>
   import('@/components/panels/BatchCenter').then(({ BatchCenter }) => ({ default: BatchCenter }))
 )
-const AgentPanel = lazy(() =>
+const agentPanelLoader = createLazyLoader(() =>
   import('@/components/panels/AgentPanel').then(({ AgentPanel }) => ({ default: AgentPanel }))
 )
-const SettingsPanel = lazy(() =>
+const settingsPanelLoader = createLazyLoader(() =>
   import('@/components/panels/SettingsPanel').then(({ SettingsPanel }) => ({ default: SettingsPanel }))
 )
 
+const ApiTreePanel = apiTreeLoader.Component
+const ApiWorkbenchPanel = apiWorkbenchLoader.Component
+const DocsCenterPanel = docsCenterLoader.Component
+const BatchCenter = batchCenterLoader.Component
+const AgentPanel = agentPanelLoader.Component
+const SettingsPanel = settingsPanelLoader.Component
+
+const preloadTab = (tab: MainNavTab) => {
+  if (tab === 'sandbox') {
+    apiTreeLoader.preload()
+    apiWorkbenchLoader.preload()
+  } else if (tab === 'docs') {
+    docsCenterLoader.preload()
+  } else if (tab === 'batch') {
+    batchCenterLoader.preload()
+  } else if (tab === 'agent') {
+    agentPanelLoader.preload()
+  } else if (tab === 'settings') {
+    settingsPanelLoader.preload()
+  }
+}
+
 function PanelFallback({ label = '页面加载中…' }: { label?: string }) {
   return (
-    <div className="flex h-full min-h-32 items-center justify-center text-sm text-slate-500 dark:text-slate-400">
-      {label}
+    <div className="flex h-full min-h-32 flex-col items-center justify-center gap-2.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+      <Loader2 className="h-5 w-5 text-blue-500 animate-spin" />
+      <span>{label}</span>
+    </div>
+  )
+}
+
+function AgentPanelFallback() {
+  return (
+    <div className="flex h-full w-full overflow-hidden bg-slate-50 dark:bg-slate-950 relative">
+      <aside className="hidden lg:flex w-64 lg:w-72 h-full border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex-col shrink-0">
+        <div className="h-14 shrink-0 px-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div className="h-4 w-24 rounded-md bg-slate-200/70 dark:bg-slate-800 animate-pulse" />
+          <div className="h-6 w-12 rounded-lg bg-slate-200/70 dark:bg-slate-800 animate-pulse" />
+        </div>
+        <div className="p-2 space-y-2 flex-1">
+          {[0, 1, 2].map((item) => (
+            <div
+              key={item}
+              className="flex items-center gap-3 p-2.5 rounded-xl bg-slate-100/70 dark:bg-slate-800/40 animate-pulse"
+            >
+              <div className="w-11 h-11 rounded-2xl bg-slate-200/80 dark:bg-slate-700/60 shrink-0" />
+              <div className="flex-1 space-y-2">
+                <div className="h-3 w-24 rounded bg-slate-200/80 dark:bg-slate-700/60" />
+                <div className="h-2.5 w-32 rounded bg-slate-200/60 dark:bg-slate-800" />
+              </div>
+            </div>
+          ))}
+        </div>
+      </aside>
+      <section className="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-slate-50 dark:bg-slate-950">
+        <div className="h-14 border-b border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 px-3 sm:px-4 flex items-center shrink-0">
+          <div className="h-4 w-36 rounded-md bg-slate-200/70 dark:bg-slate-800 animate-pulse" />
+        </div>
+        <div className="flex-1 flex flex-col items-center justify-center text-center p-6">
+          <Loader2 className="h-7 w-7 text-blue-500 animate-spin mb-3" />
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">正在加载智能体工作台...</p>
+        </div>
+      </section>
     </div>
   )
 }
@@ -137,6 +218,26 @@ export function App() {
     fetchApis()
   }, [fetchApis])
 
+  // 空闲时预加载其余主面板代码分块，减少首次切换页签时的加载闪屏
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const runPrefetch = () => {
+      for (const tab of VALID_TABS) {
+        if (tab !== activeTab) preloadTab(tab)
+      }
+    }
+    const idleWindow = window as Window & {
+      requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number
+      cancelIdleCallback?: (handle: number) => void
+    }
+    if (typeof idleWindow.requestIdleCallback === 'function') {
+      const handle = idleWindow.requestIdleCallback(runPrefetch, { timeout: 1500 })
+      return () => idleWindow.cancelIdleCallback?.(handle)
+    }
+    const timer = window.setTimeout(runPrefetch, 1000)
+    return () => window.clearTimeout(timer)
+  }, [activeTab])
+
   // 处理 MCP OAuth 浏览器回调重定向状态
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -195,7 +296,7 @@ export function App() {
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 font-sans text-slate-900 dark:text-slate-100">
       {/* 顶部 Header（纯净无多余收缩按钮） */}
-      <Header activeTab={activeTab} setActiveTab={setActiveTab} />
+      <Header activeTab={activeTab} setActiveTab={setActiveTab} onPrefetchTab={preloadTab} />
 
       {/* 主界面容器 */}
       <main className="flex-1 overflow-hidden relative pb-14 lg:pb-0">
@@ -323,7 +424,7 @@ export function App() {
         )}
 
         {activeTab === 'agent' && (
-          <Suspense fallback={<PanelFallback label="智能体加载中…" />}>
+          <Suspense fallback={<AgentPanelFallback />}>
             <AgentPanel />
           </Suspense>
         )}
@@ -340,6 +441,8 @@ export function App() {
         <button
           type="button"
           onClick={() => setActiveTab('sandbox')}
+          onMouseEnter={() => preloadTab('sandbox')}
+          onFocus={() => preloadTab('sandbox')}
           className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
             activeTab === 'sandbox'
               ? 'text-blue-600 dark:text-blue-400 font-bold'
@@ -352,6 +455,8 @@ export function App() {
         <button
           type="button"
           onClick={() => setActiveTab('docs')}
+          onMouseEnter={() => preloadTab('docs')}
+          onFocus={() => preloadTab('docs')}
           className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
             activeTab === 'docs'
               ? 'text-blue-600 dark:text-blue-400 font-bold'
@@ -364,6 +469,8 @@ export function App() {
         <button
           type="button"
           onClick={() => setActiveTab('batch')}
+          onMouseEnter={() => preloadTab('batch')}
+          onFocus={() => preloadTab('batch')}
           className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
             activeTab === 'batch'
               ? 'text-blue-600 dark:text-blue-400 font-bold'
@@ -376,6 +483,8 @@ export function App() {
         <button
           type="button"
           onClick={() => setActiveTab('agent')}
+          onMouseEnter={() => preloadTab('agent')}
+          onFocus={() => preloadTab('agent')}
           className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
             activeTab === 'agent'
               ? 'text-blue-600 dark:text-blue-400 font-bold'
@@ -388,6 +497,8 @@ export function App() {
         <button
           type="button"
           onClick={() => setActiveTab('settings')}
+          onMouseEnter={() => preloadTab('settings')}
+          onFocus={() => preloadTab('settings')}
           className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
             activeTab === 'settings'
               ? 'text-blue-600 dark:text-blue-400 font-bold'

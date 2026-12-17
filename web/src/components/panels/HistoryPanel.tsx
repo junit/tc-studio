@@ -17,6 +17,7 @@ import {
   RotateCcw,
   Sparkles,
   ChevronDown,
+  Loader2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -112,6 +113,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     historyList,
     selectedTask,
     isLoading,
+    hasLoaded,
     isDetailLoading,
     fetchHistory,
     fetchDetail,
@@ -149,7 +151,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   const DETAIL_PAGE_SIZE = 100
 
   useEffect(() => {
-    fetchHistory()
+    void fetchHistory({ ifStaleMs: 5000 })
   }, [fetchHistory])
 
   // 导出 CSV（全量或仅失败）
@@ -406,7 +408,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
           <Button
             variant="outline"
             size="sm"
-            onClick={() => fetchHistory()}
+            onClick={() => void fetchHistory({ force: true })}
             disabled={isLoading}
             className="gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer"
           >
@@ -419,6 +421,12 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       {/* Main List */}
       <div className="flex-1 overflow-y-auto p-3.5 sm:p-6 space-y-3.5">
         {historyList.length === 0 ? (
+          (isLoading || !hasLoaded) ? (
+            <div className="flex flex-col items-center justify-center p-12 text-center text-slate-400 dark:text-slate-500 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800">
+              <Loader2 className="h-7 w-7 text-blue-500 animate-spin mb-2" />
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">正在加载历史执行台账...</p>
+            </div>
+          ) : (
           <div className="flex flex-col items-center justify-center p-12 text-center text-slate-400 dark:text-slate-500 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800">
             <History className="h-10 w-10 text-slate-300 dark:text-slate-600 stroke-1 mb-2" />
             <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">暂无历史执行台账</p>
@@ -437,6 +445,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
               </Button>
             )}
           </div>
+          )
         ) : (
           <div className="grid grid-cols-1 gap-3">
             {historyList.map((item) => {

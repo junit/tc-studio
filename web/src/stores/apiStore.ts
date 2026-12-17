@@ -171,6 +171,7 @@ interface ApiState {
   cloudServices: CloudService[]
   loadedServices: Record<string, boolean>
   loadingServiceApis: Record<string, boolean>
+  attemptedServices: Record<string, boolean>
   allApisLoaded: boolean
 
   fetchServices: () => Promise<void>
@@ -490,6 +491,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
   cloudServices: DEFAULT_CLOUD_SERVICES,
   loadedServices: {},
   loadingServiceApis: {},
+  attemptedServices: {},
   allApisLoaded: false,
   recentApiIds: getRecentApiIds(),
 
@@ -633,6 +635,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
           invokeResponse: nextInvokeResponse,
           loadedServices: { ...state.loadedServices, [targetSid]: true },
           loadingServiceApis: { ...state.loadingServiceApis, [targetSid]: false },
+          attemptedServices: { ...state.attemptedServices, [targetSid]: true },
           recentApiIds: getRecentApiIds(),
         }))
         return cleanedSlice
@@ -640,6 +643,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
         console.error(`Failed to fetch APIs for service ${targetSid}`, e)
         set((state) => ({
           loadingServiceApis: { ...state.loadingServiceApis, [targetSid]: false },
+          attemptedServices: { ...state.attemptedServices, [targetSid]: true },
         }))
         return get().apis.filter((a) => (a.service_type || 'im') === targetSid)
       } finally {
@@ -681,6 +685,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
         set({
           apis: cleanedAll,
           loadedServices: nextLoaded,
+          attemptedServices: { ...get().attemptedServices, ...nextLoaded },
           allApisLoaded: true,
         })
         return cleanedAll

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { getAccessToken } from '@/lib/auth'
 import { commandQuery, filterCommands, selectedCommand, type SlashCommand } from '@/lib/slash-commands'
 import type { BotSummary } from './drawer/types'
@@ -28,6 +28,18 @@ export function useAgentCommandCatalog({
   const [slashCommandsLoading, setSlashCommandsLoading] = useState(false)
   const [slashCommandsError, setSlashCommandsError] = useState('')
 
+  // Ignore initial empty -> resolved identity hydration to avoid aborting the first /commands fetch.
+  const identityRef = useRef({ subject: identitySubject, authMode, version: 0 })
+  if (identitySubject !== identityRef.current.subject || authMode !== identityRef.current.authMode) {
+    const wasUninitialized = !identityRef.current.subject && !identityRef.current.authMode
+    identityRef.current = {
+      subject: identitySubject,
+      authMode,
+      version: wasUninitialized ? identityRef.current.version : identityRef.current.version + 1,
+    }
+  }
+  const identityVersion = identityRef.current.version
+
   useEffect(() => {
     setSlashCommands([])
     setSlashCommandsError('')
@@ -54,7 +66,7 @@ export function useAgentCommandCatalog({
 
     void loadCommands()
     return () => controller.abort()
-  }, [activeBotId, packagesRefresh, identitySubject, authMode])
+  }, [activeBotId, packagesRefresh, identityVersion])
 
   const slashQuery = commandQuery(inputMessage)
   const filteredSlashCommands = useMemo(

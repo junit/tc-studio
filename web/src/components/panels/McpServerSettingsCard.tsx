@@ -157,6 +157,7 @@ export const McpServerSettingsCard: React.FC = () => {
   const [previewSamples, setPreviewSamples] = useState<Record<string, SampleApiEntry>>({})
 
   const dirty = JSON.stringify(policy) !== savedPolicyJson
+  const lastSyncedPolicyJsonRef = useRef<string>('')
   const previewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const previewAbortRef = useRef<AbortController | null>(null)
   const loadAbortRef = useRef<AbortController | null>(null)
@@ -174,8 +175,10 @@ export const McpServerSettingsCard: React.FC = () => {
       const data = await res.json()
       if (controller.signal.aborted) return
       const normalized = normalizePolicy(data.policy)
+      const normalizedJson = JSON.stringify(normalized)
+      lastSyncedPolicyJsonRef.current = normalizedJson
       setPolicy(normalized)
-      setSavedPolicyJson(JSON.stringify(normalized))
+      setSavedPolicyJson(normalizedJson)
       setCoverage(data.coverage)
       setClientConfigs(data.client_configs)
     } catch (e: any) {
@@ -202,6 +205,7 @@ export const McpServerSettingsCard: React.FC = () => {
 
   useEffect(() => {
     if (loading) return
+    if (JSON.stringify(policy) === lastSyncedPolicyJsonRef.current) return
     if (previewTimerRef.current) clearTimeout(previewTimerRef.current)
     previewAbortRef.current?.abort()
     previewTimerRef.current = setTimeout(async () => {
@@ -255,8 +259,10 @@ export const McpServerSettingsCard: React.FC = () => {
       }
       const data = await res.json()
       const normalized = normalizePolicy(data.policy)
+      const normalizedJson = JSON.stringify(normalized)
+      lastSyncedPolicyJsonRef.current = normalizedJson
       setPolicy(normalized)
-      setSavedPolicyJson(JSON.stringify(normalized))
+      setSavedPolicyJson(normalizedJson)
       setCoverage(data.coverage)
       setClientConfigs(data.client_configs)
       showToast({

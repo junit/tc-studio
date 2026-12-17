@@ -75,7 +75,7 @@ interface BatchState {
   setItems: (items: any[], fileName: string) => void
   clearItems: () => void
   loadTodayPreset: () => Promise<void>
-  loadPresets: () => Promise<void>
+  loadPresets: (options?: { force?: boolean }) => Promise<void>
   applyPreset: (preset: BatchPreset, loadSampleData?: boolean) => Promise<void>
   fetchGuidance: (apiId: string) => Promise<void>
   retryFailed: () => void
@@ -92,6 +92,7 @@ let eventSource: { close: () => void } | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 let guidanceController: AbortController | null = null
 let guidanceEpoch = 0
+let inFlightPresetsRequest: Promise<void> | null = null
 // 每个 taskId 已处理过的事件键：后端重连时会重放全部历史事件，
 // 以此避免失败项与日志被重复追加
 const processedEventKeys = new Map<string, Set<string>>()
@@ -186,16 +187,26 @@ export const useBatchStore = create<BatchState>((set, get) => ({
       progress: { current: 0, total: 0, percent: 0, success: 0, failed: 0 },
     }),
 
-  loadPresets: async () => {
-    try {
-      const res = await fetch('/api/batch/presets')
-      const json = await res.json()
-      if (json.status === 'success') {
-        set({ presets: json.data })
+  loadPresets: async (options) => {
+    if (!options?.force && get().presets.length > 0) return
+    if (!options?.force && inFlightPresetsRequest) return inFlightPresetsRequest
+    const reqPromise = (async () => {
+      try {
+        const res = await fetch('/api/batch/presets')
+        const json = await res.json()
+        if (json.status === 'success') {
+          set({ presets: json.data })
+        }
+      } catch (e: any) {
+        console.warn('Failed to load batch presets:', e)
+      } finally {
+        if (inFlightPresetsRequest === reqPromise) {
+          inFlightPresetsRequest = null
+        }
       }
-    } catch (e: any) {
-      console.warn('Failed to load batch presets:', e)
-    }
+    })()
+    inFlightPresetsRequest = reqPromise
+    return reqPromise
   },
 
   applyPreset: async (preset: BatchPreset, loadSampleData = true) => {

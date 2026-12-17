@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Any, Literal
 
+from .db_backend import is_postgres_url
 from .env_vault import VaultKeyring
 from .persistence import database_path, open_database
 from .runtime_context import AuthScope, runtime_auth_scope
@@ -47,14 +48,17 @@ _schema_lock = threading.RLock()
 _initialized_files: set[tuple[str, int, int]] = set()
 
 
-def _ensure_openapi_schema(db_path: str) -> sqlite3.Connection:
+def _ensure_openapi_schema(db_path: str) -> Any:
     import os
 
     connection = open_database(db_path)
     try:
-        resolved = os.path.abspath(db_path)
-        stat = os.stat(resolved)
-        stamp = (resolved, stat.st_dev, stat.st_ino)
+        if is_postgres_url(db_path):
+            stamp: tuple[str, int, int] = (f"pg::{db_path}", 0, 0)
+        else:
+            resolved = os.path.abspath(db_path)
+            stat = os.stat(resolved)
+            stamp = (resolved, stat.st_dev, stat.st_ino)
         with _schema_lock:
             if stamp not in _initialized_files:
                 connection.executescript(OPENAPI_STORE_SCHEMA_SQL)

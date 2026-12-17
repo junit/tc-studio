@@ -19,8 +19,9 @@ import uuid
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .db_backend import is_postgres_url
 from .namespace import get_env
-from .persistence import database_path, open_database
+from .persistence import DEFAULT_STORAGE_DIR, database_path, open_database
 from .runtime_context import AuthScope, runtime_auth_scope
 
 _LOCAL_DEV_ENVIRONMENTS = frozenset({"development", "dev", "local"})
@@ -100,7 +101,9 @@ def _decode_master_key(raw: str) -> bytes:
 
 
 def _read_or_create_local_key(db_path: str) -> bytes:
-    key_path = Path(database_path(db_path)).resolve().parent / _LOCAL_KEY_FILENAME
+    target = database_path(db_path)
+    key_dir = DEFAULT_STORAGE_DIR if is_postgres_url(target) else Path(target).resolve().parent
+    key_path = key_dir / _LOCAL_KEY_FILENAME
     with _local_key_lock:
         if key_path.exists():
             try:
@@ -261,12 +264,15 @@ class VaultKeyring:
         return parsed
 
 
-def _ensure_vault_schema(db_path: str) -> sqlite3.Connection:
+def _ensure_vault_schema(db_path: str) -> Any:
     connection = open_database(db_path)
     try:
-        resolved = os.path.abspath(db_path)
-        stat = os.stat(resolved)
-        stamp = (resolved, stat.st_dev, stat.st_ino)
+        if is_postgres_url(db_path):
+            stamp: tuple[str, int, int] = (f"pg::{db_path}", 0, 0)
+        else:
+            resolved = os.path.abspath(db_path)
+            stat = os.stat(resolved)
+            stamp = (resolved, stat.st_dev, stat.st_ino)
         with _schema_lock:
             if stamp not in _initialized_files:
                 connection.executescript(ENV_VAULT_SCHEMA_SQL)

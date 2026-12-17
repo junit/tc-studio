@@ -33,6 +33,7 @@ interface HistoryState {
   fetchDetail: (taskId: string, loadAll?: boolean) => Promise<void>
   clearSelected: () => void
   deleteHistory: (taskId: string) => Promise<boolean>
+  batchDeleteHistory: (taskIds: string[]) => Promise<{ deletedIds: string[]; skippedActiveIds: string[] } | null>
   clearAllHistory: () => Promise<boolean>
 }
 
@@ -125,6 +126,34 @@ export const useHistoryStore = create<HistoryState>((set, get) => {
       console.error('Delete history failed', e)
     }
     return false
+  },
+
+  batchDeleteHistory: async (taskIds: string[]) => {
+    const uniqueIds = Array.from(new Set(taskIds.filter(Boolean)))
+    if (uniqueIds.length === 0) return { deletedIds: [], skippedActiveIds: [] }
+    try {
+      const res = await fetch('/api/history/batch-delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ task_ids: uniqueIds }),
+      })
+      if (!res.ok) {
+        console.error('Batch delete history failed:', await extractApiError(res, `HTTP ${res.status}`))
+        return null
+      }
+      const json = await res.json()
+      const deletedIds: string[] = Array.isArray(json.deleted_ids) ? json.deleted_ids : []
+      const skippedActiveIds: string[] = Array.isArray(json.skipped_active_ids) ? json.skipped_active_ids : []
+      const deletedSet = new Set(deletedIds)
+      set((state) => ({
+        historyList: state.historyList.filter((h) => !deletedSet.has(h.task_id)),
+        selectedTask: state.selectedTask && deletedSet.has(state.selectedTask.task_id) ? null : state.selectedTask,
+      }))
+      return { deletedIds, skippedActiveIds }
+    } catch (e) {
+      console.error('Batch delete history failed', e)
+    }
+    return null
   },
 
   clearAllHistory: async () => {

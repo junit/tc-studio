@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import os
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import agent_dependencies
 from .agent_dependencies import require_bot_access
 from .agent_schemas import (
+    BatchDeleteKnowledgePayload,
     SearchKnowledgePayload,
     ToggleKnowledgePayload,
 )
@@ -39,6 +40,7 @@ def list_bot_knowledge_docs(bot_id: str):
 async def upload_bot_knowledge_doc(
     bot_id: str,
     file: UploadFile = File(...),
+    async_index: bool | None = Query(default=None, description="是否启用后台异步切片建索引"),
 ):
     """上传并挂载业务规范文档或排障手册。"""
     bot = agent_dependencies.bot_manager.get_bot(bot_id)
@@ -62,6 +64,26 @@ async def upload_bot_knowledge_doc(
     if not content:
         raise HTTPException(status_code=400, detail="上传文件内容为空")
 
+    use_async = agent_dependencies.rag_manager.should_async_index(
+        filename, len(content), async_index
+    )
+    if use_async:
+        try:
+            doc_meta = await run_in_threadpool(
+                agent_dependencies.rag_manager.enqueue_document,
+                bot_id,
+                filename,
+                content,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "success": True,
+            "async_indexing": True,
+            "message": f"文档《{filename}》已上传，正在后台切片建索引",
+            "doc": doc_meta,
+        }
+
     try:
         doc_meta = await run_in_threadpool(
             agent_dependencies.rag_manager.add_document,
@@ -81,6 +103,7 @@ async def upload_bot_knowledge_doc(
         ) from exc
     return {
         "success": True,
+        "async_indexing": False,
         "message": (
             f"文档《{filename}》已成功挂载并构建 RAG 索引"
             f"（生成 {doc_meta.get('chunks_count')} 个检索切片）"
@@ -99,14 +122,45 @@ def update_bot_knowledge_doc(
     payload: ToggleKnowledgePayload,
 ):
     """启用或禁用某篇文档参与 RAG 语义检索"""
-    updated = agent_dependencies.rag_manager.toggle_document(
-        bot_id,
-        doc_id,
-        payload.enabled,
-    )
+    try:
+        updated = agent_dependencies.rag_manager.toggle_document(
+            bot_id,
+            doc_id,
+            payload.enabled,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not updated:
         raise HTTPException(status_code=404, detail="文档不存在")
     return {"success": True}
+
+
+@router.post(
+    "/bots/{bot_id}/knowledge/docs/{doc_id}/retry",
+    dependencies=[Depends(require_bot_access)],
+)
+def retry_bot_knowledge_doc(bot_id: str, doc_id: str):
+    """重试失败或中断的知识库文档后台索引任务"""
+    try:
+        doc_meta = agent_dependencies.rag_manager.retry_document(bot_id, doc_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if doc_meta is None:
+        raise HTTPException(status_code=404, detail="文档不存在")
+    return {"success": True, "doc": doc_meta}
+
+
+@router.post(
+    "/bots/{bot_id}/knowledge/docs/batch-delete",
+    dependencies=[Depends(require_bot_access)],
+)
+def batch_delete_bot_knowledge_docs(
+    bot_id: str,
+    payload: BatchDeleteKnowledgePayload,
+):
+    """批量删除挂载的知识文档及其索引切片"""
+    result = agent_dependencies.rag_manager.delete_documents_batch(bot_id, payload.doc_ids)
+    return {"success": True, **result}
 
 
 @router.delete(

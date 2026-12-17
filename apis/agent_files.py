@@ -25,6 +25,7 @@ from core.auth import CurrentUser, current_user
 
 from . import agent_dependencies
 from .agent_dependencies import require_bot_access
+from .agent_schemas import BatchDeleteFilesPayload
 from .agent_svg import (
     MAX_SAFE_SVG_BYTES,
     sanitize_svg,
@@ -464,6 +465,46 @@ def delete_bot_file(
         metadata={"filename": os.path.basename(filename)},
     )
     return {"success": True}
+
+
+@router.post(
+    "/bots/{bot_id}/files/batch-delete",
+    dependencies=[Depends(require_bot_access)],
+)
+def batch_delete_bot_files(
+    bot_id: str,
+    payload: BatchDeleteFilesPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """批量删除智能体文件中心里的多个文件"""
+    requested = list(dict.fromkeys(str(item).strip() for item in payload.filenames if str(item).strip()))
+    deleted_names: list[str] = []
+    not_found_names: list[str] = []
+    for name in requested:
+        ok = agent_dependencies.bot_manager.delete_bot_file(
+            bot_id,
+            name,
+            user_id=user.subject,
+        )
+        if ok:
+            deleted_names.append(name)
+        else:
+            not_found_names.append(name)
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.file.batch_delete",
+        bot_id=bot_id,
+        metadata={
+            "requested_count": len(requested),
+            "deleted_count": len(deleted_names),
+        },
+    )
+    return {
+        "success": True,
+        "deleted_names": deleted_names,
+        "deleted_count": len(deleted_names),
+        "not_found_names": not_found_names,
+    }
 
 
 def _unique_archive_name(clean_name: str, used_names: set[str]) -> str:

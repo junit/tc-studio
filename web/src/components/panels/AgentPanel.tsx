@@ -829,6 +829,7 @@ export const AgentPanel: React.FC = () => {
     isCleaningFiles,
     fetchBotFiles,
     handleDeleteBotFile,
+    handleBatchDeleteBotFiles,
     handleCleanupOrphanFiles,
     handleExportAllFiles,
   } = useAgentFiles({
@@ -859,6 +860,8 @@ export const AgentPanel: React.FC = () => {
     handleUploadKnowledge,
     handleToggleKnowledgeDoc,
     handleDeleteKnowledgeDoc,
+    handleRetryKnowledgeDoc,
+    handleBatchDeleteKnowledgeDocs,
     handleTestSearchKnowledge,
   } = useAgentKnowledge({
     activeBotId,
@@ -1221,6 +1224,52 @@ export const AgentPanel: React.FC = () => {
     } finally {
       setDeletingMetaBusy(false)
     }
+  }
+
+  const handleBatchDeleteGuidelines = async (guidelineIds: string[]): Promise<boolean> => {
+    const uniqueIds = Array.from(new Set(guidelineIds.filter(Boolean)))
+    if (!activeBotId || uniqueIds.length === 0) return false
+    if (!window.confirm(`确定要批量删除选中的 ${uniqueIds.length} 条行为准则吗？`)) return false
+    try {
+      const res = await fetch(`/api/agent/bots/${activeBotId}/guidelines/batch-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ guideline_ids: uniqueIds }),
+      })
+      if (res.ok) {
+        const data = await res.json()
+        showToast({ type: 'success', message: `已批量删除 ${data.deleted_count ?? uniqueIds.length} 条准则` })
+        loadBotDetails(activeBotId)
+        return true
+      }
+      showToast({ type: 'error', message: await extractApiError(res, '批量删除准则失败') })
+    } catch {
+      showToast({ type: 'error', message: '批量删除准则失败' })
+    }
+    return false
+  }
+
+  const handleBatchDeleteMemories = async (keys: string[]): Promise<boolean> => {
+    const uniqueKeys = Array.from(new Set(keys.filter(Boolean)))
+    if (!activeBotId || uniqueKeys.length === 0) return false
+    if (!window.confirm(`确定要批量删除选中的 ${uniqueKeys.length} 条记忆吗？`)) return false
+    try {
+      const res = await fetch(`/api/agent/bots/${activeBotId}/memories/batch-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keys: uniqueKeys }),
+      })
+      if (res.ok) {
+        const data = await res.json()
+        showToast({ type: 'success', message: `已批量删除 ${data.deleted_count ?? uniqueKeys.length} 条记忆` })
+        loadBotDetails(activeBotId)
+        return true
+      }
+      showToast({ type: 'error', message: await extractApiError(res, '批量删除记忆失败') })
+    } catch {
+      showToast({ type: 'error', message: '批量删除记忆失败' })
+    }
+    return false
   }
 
   const handleSaveBasePrompt = async (newPrompt: string) => {
@@ -2253,6 +2302,7 @@ export const AgentPanel: React.FC = () => {
           onCleanupOrphanFiles: handleCleanupOrphanFiles,
           onExportAllFiles: handleExportAllFiles,
           onDeleteBotFile: handleDeleteBotFile,
+          onBatchDeleteBotFiles: handleBatchDeleteBotFiles,
           onPreviewImage: setPreviewImage,
           getAttachmentIcon,
         }}
@@ -2271,8 +2321,12 @@ export const AgentPanel: React.FC = () => {
           onUploadKnowledge: handleUploadKnowledge,
           onToggleKnowledgeDoc: handleToggleKnowledgeDoc,
           onDeleteKnowledgeDoc: handleDeleteKnowledgeDoc,
+          onRetryKnowledgeDoc: handleRetryKnowledgeDoc,
+          onBatchDeleteKnowledgeDocs: handleBatchDeleteKnowledgeDocs,
           onTestSearchKnowledge: handleTestSearchKnowledge,
         }}
+        onBatchDeleteGuidelines={handleBatchDeleteGuidelines}
+        onBatchDeleteMemories={handleBatchDeleteMemories}
       />
 
       {/* 二次确认删除智能体安全弹窗 */}

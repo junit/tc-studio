@@ -24,6 +24,13 @@ from .namespace import (
     CANONICAL_DATABASE_FILENAME,
     get_env,
 )
+from .db_backend import (
+    DbIntegrityError,
+    PostgresConnection,
+    is_postgres_url,
+    normalize_postgres_url,
+    open_postgres_connection,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -58,12 +65,7 @@ def _normalize_guideline_instruction(value: Any) -> str:
 
 
 def database_path(database_url: str | None = None) -> str:
-    """Resolve the current database URL to a local SQLite path.
-
-    SQLite is the only adapter enabled in the current phase. ``sqlite:///`` URLs
-    are accepted so the eventual PostgreSQL switch can keep the same setting
-    name. Relative paths are resolved against the repository root.
-    """
+    """Resolve the current database target (SQLite local path or normalized PostgreSQL DSN)."""
     raw = (
         database_url
         if database_url is not None
@@ -73,17 +75,24 @@ def database_path(database_url: str | None = None) -> str:
         return str(DEFAULT_DATABASE_PATH.resolve())
 
     value = str(raw).strip()
+    if is_postgres_url(value):
+        return normalize_postgres_url(value)
     if value.startswith("sqlite:///"):
         value = value[len("sqlite:///") :]
     elif "://" in value:
         raise PersistenceConfigurationError(
-            "当前阶段只支持 SQLite；多主机部署请切换 PostgreSQL 适配器"
+            "不支持的数据库协议；请使用 SQLite (sqlite:/// 或文件路径) 或 PostgreSQL (postgresql://)"
         )
 
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = PROJECT_ROOT / path
     return str(path.resolve())
+
+
+def database_target(database_url: str | None = None) -> str:
+    """Alias for database_path emphasizing multi-backend (SQLite / PostgreSQL) targets."""
+    return database_path(database_url)
 
 
 def _secure_directory(path: Path) -> None:
@@ -105,7 +114,9 @@ def _secure_file(path: Path) -> None:
         pass
 
 
-def _connection(path: str, *, configure_wal: bool = False) -> sqlite3.Connection:
+def _connection(path: str, *, configure_wal: bool = False) -> Any:
+    if is_postgres_url(path):
+        return open_postgres_connection(path)
     target = Path(path)
     if configure_wal:
         _secure_directory(target.parent)
@@ -1277,9 +1288,18 @@ class SqliteBotMetadataStore:
     ) -> dict[str, Any]:
         metadata = _json_load_object(row["metadata_json"])
         document = dict(metadata)
+        status_str = str(row["status"] or "").upper()
+        if status_str == "INDEXING":
+            index_status = "indexing"
+        elif status_str == "FAILED":
+            index_status = "failed"
+        else:
+            index_status = "ready"
         document["id"] = str(row["document_id"])
         document["name"] = str(row["name"])
-        document["enabled"] = str(row["status"]) == "ENABLED"
+        document["enabled"] = status_str == "ENABLED"
+        document["index_status"] = index_status
+        document["error_message"] = str(metadata.get("error_message") or "")
         document["version"] = int(row["version"] or 1)
         document["created_at"] = str(row["created_at"])
         document["updated_at"] = str(row["updated_at"])
@@ -1669,26 +1689,42 @@ class SqliteBotMetadataStore:
         """Atomically update counters without rewriting a stale BOT definition."""
         connection = self._open()
         try:
-            connection.execute(
-                """
-                UPDATE bots SET definition_json = json_set(
-                    definition_json, '$.stats', json_object(
-                        'total_runs', COALESCE(json_extract(definition_json, '$.stats.total_runs'), 0) + 1,
-                        'total_tokens', COALESCE(json_extract(definition_json, '$.stats.total_tokens'), 0) + ?,
-                        'total_code_executions', COALESCE(json_extract(definition_json, '$.stats.total_code_executions'), 0) + ?,
-                        'total_duration_seconds', ROUND(COALESCE(json_extract(definition_json, '$.stats.total_duration_seconds'), 0) + ?, 2)
-                    )
-                ), updated_at = ? WHERE bot_id = ?
-                """,
-                (
-                    max(0, int(metrics.get('total_tokens', 0))),
-                    max(0, int(metrics.get('code_executions', 0))),
-                    max(0.0, float(metrics.get('elapsed_seconds', 0.0))),
-                    datetime.now(timezone.utc).isoformat(),
-                    str(bot_id),
-                ),
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT definition_json FROM bots WHERE bot_id = ?",
+                (str(bot_id),),
+            ).fetchone()
+            if row is not None:
+                definition = _json_load_object(row["definition_json"])
+                stats = definition.get("stats")
+                if not isinstance(stats, dict):
+                    stats = {}
+                stats["total_runs"] = int(stats.get("total_runs") or 0) + 1
+                stats["total_tokens"] = int(stats.get("total_tokens") or 0) + max(
+                    0, int(metrics.get("total_tokens", 0))
+                )
+                stats["total_code_executions"] = int(
+                    stats.get("total_code_executions") or 0
+                ) + max(0, int(metrics.get("code_executions", 0)))
+                stats["total_duration_seconds"] = round(
+                    float(stats.get("total_duration_seconds") or 0.0)
+                    + max(0.0, float(metrics.get("elapsed_seconds", 0.0))),
+                    2,
+                )
+                definition["stats"] = stats
+                connection.execute(
+                    "UPDATE bots SET definition_json = ?, updated_at = ? WHERE bot_id = ?",
+                    (
+                        self._encode(definition),
+                        datetime.now(timezone.utc).isoformat(),
+                        str(bot_id),
+                    ),
+                )
             connection.commit()
+        except Exception:
+            with _safe_rollback(connection):
+                pass
+            raise
         finally:
             connection.close()
 
@@ -3190,7 +3226,12 @@ class SqliteBotMetadataStore:
                     owner_subject,
                     str(document.get("name") or document_id),
                     blob_uri,
-                    "ENABLED" if document.get("enabled", True) else "DISABLED",
+                    (
+                        str(document.get("status")).upper()
+                        if str(document.get("status") or "").upper()
+                        in {"INDEXING", "FAILED", "ENABLED", "DISABLED"}
+                        else ("ENABLED" if document.get("enabled", True) else "DISABLED")
+                    ),
                     int(document.get("version") or 1),
                     self._encode(dict(document)),
                     created,
@@ -3275,7 +3316,11 @@ class SqliteBotMetadataStore:
             if row is None:
                 connection.rollback()
                 return False
-            current = str(row["status"]) == "ENABLED"
+            current_status = str(row["status"] or "").upper()
+            if current_status in {"INDEXING", "FAILED"}:
+                connection.rollback()
+                raise ValueError("文档尚未完成索引，无法切换启用状态")
+            current = current_status == "ENABLED"
             next_enabled = (not current) if enabled is None else bool(enabled)
             metadata = _json_load_object(row["metadata_json"])
             metadata["enabled"] = next_enabled
@@ -3348,6 +3393,88 @@ class SqliteBotMetadataStore:
             )
             connection.commit()
             return document
+        except Exception:
+            with _safe_rollback(connection):
+                pass
+            raise
+        finally:
+            connection.close()
+
+    def batch_delete_rag_documents(
+        self,
+        bot_id: str,
+        document_ids: list[str],
+        *,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "",
+    ) -> list[dict[str, Any]]:
+        clean_ids = list(dict.fromkeys(str(item).strip() for item in document_ids if str(item).strip()))
+        if not clean_ids:
+            return []
+        connection = self._open()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            placeholders = ",".join("?" for _ in clean_ids)
+            rows = connection.execute(
+                f"""
+                SELECT d.*, COUNT(c.chunk_index) AS chunks_count
+                FROM rag_documents d
+                LEFT JOIN rag_chunks c ON c.document_key = d.document_key
+                WHERE d.bot_id = ? AND d.issuer = ? AND d.tenant_id = ?
+                  AND d.owner_subject = ? AND d.document_id IN ({placeholders})
+                GROUP BY d.document_key
+                """,
+                (str(bot_id), issuer, tenant_id, owner_subject, *clean_ids),
+            ).fetchall()
+            deleted_docs = [
+                self._decode_document(row, chunks_count=int(row["chunks_count"]))
+                for row in rows
+            ]
+            if deleted_docs:
+                keys = [str(row["document_key"]) for row in rows]
+                key_placeholders = ",".join("?" for _ in keys)
+                connection.execute(
+                    f"DELETE FROM rag_documents WHERE document_key IN ({key_placeholders})",
+                    tuple(keys),
+                )
+            connection.commit()
+            return deleted_docs
+        except Exception:
+            with _safe_rollback(connection):
+                pass
+            raise
+        finally:
+            connection.close()
+
+    def reconcile_orphaned_rag_indexing(self) -> int:
+        """Mark interrupted in-flight INDEXING documents as FAILED on process startup."""
+        connection = self._open()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                "SELECT document_key, metadata_json FROM rag_documents WHERE status = 'INDEXING'"
+            ).fetchall()
+            if not rows:
+                connection.rollback()
+                return 0
+            now = datetime.now(timezone.utc).isoformat()
+            for row in rows:
+                metadata = _json_load_object(row["metadata_json"])
+                metadata["status"] = "FAILED"
+                metadata["index_status"] = "failed"
+                metadata["enabled"] = False
+                metadata["error_message"] = "服务重启导致索引任务中断，请点击重试"
+                connection.execute(
+                    """
+                    UPDATE rag_documents
+                    SET status = 'FAILED', metadata_json = ?, updated_at = ?
+                    WHERE document_key = ?
+                    """,
+                    (self._encode(metadata), now, str(row["document_key"])),
+                )
+            connection.commit()
+            return len(rows)
         except Exception:
             with _safe_rollback(connection):
                 pass
@@ -4187,8 +4314,9 @@ class SqliteTaskStore:
             if cursor.rowcount:
                 connection.execute(
                     """
-                    INSERT OR REPLACE INTO batch_task_tombstones(task_id, deleted_at)
+                    INSERT INTO batch_task_tombstones(task_id, deleted_at)
                     VALUES (?, ?)
+                    ON CONFLICT(task_id) DO UPDATE SET deleted_at = excluded.deleted_at
                     """,
                     (str(task_id), time.time()),
                 )
@@ -4231,7 +4359,10 @@ class SqliteTaskStore:
             now = time.time()
             placeholders = ",".join("?" for _ in deleted_ids)
             connection.executemany(
-                "INSERT OR REPLACE INTO batch_task_tombstones(task_id, deleted_at) VALUES (?, ?)",
+                """
+                INSERT INTO batch_task_tombstones(task_id, deleted_at) VALUES (?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET deleted_at = excluded.deleted_at
+                """,
                 [(task_id, now) for task_id in deleted_ids],
             )
             connection.execute(
@@ -5148,8 +5279,32 @@ def _database_file_identity(path: str) -> tuple[int, int, int] | None:
 
 
 def initialize_database(path: str | None = None) -> str:
-    """Create the unified SQLite schema once."""
+    """Create the unified database schema once (SQLite or PostgreSQL)."""
     target_path = database_path(path)
+    if is_postgres_url(target_path):
+        pg_key = f"pg::{target_path}"
+        with _initialization_lock:
+            if _initialized_paths.get(pg_key) == (1, 1, 1):
+                return target_path
+            connection = _connection(target_path, configure_wal=False)
+            try:
+                connection.executescript(SCHEMA_SQL)
+                batch_cols = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(batch_tasks)").fetchall()
+                }
+                if "delay_sec" not in batch_cols:
+                    connection.execute("ALTER TABLE batch_tasks ADD COLUMN delay_sec REAL")
+                connection.commit()
+            except Exception:
+                with _safe_rollback(connection):
+                    pass
+                raise
+            finally:
+                connection.close()
+            _initialized_paths[pg_key] = (1, 1, 1)
+        return target_path
+
     with _initialization_lock:
         identity = _database_file_identity(target_path)
         if identity is not None and _initialized_paths.get(target_path) == identity:
@@ -5178,17 +5333,17 @@ def initialize_database(path: str | None = None) -> str:
 
 
 @contextmanager
-def _safe_rollback(connection: sqlite3.Connection) -> Iterator[None]:
+def _safe_rollback(connection: Any) -> Iterator[None]:
     try:
         yield
     finally:
         try:
             connection.rollback()
-        except sqlite3.Error:
+        except Exception:
             pass
 
 
-def open_database(path: str | None = None) -> sqlite3.Connection:
-    """Return a configured connection to the unified SQLite database."""
+def open_database(path: str | None = None) -> Any:
+    """Return a configured connection to the unified database (SQLite or PostgreSQL)."""
     target_path = initialize_database(path)
     return _connection(target_path, configure_wal=False)

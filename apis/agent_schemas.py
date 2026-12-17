@@ -347,3 +347,19 @@ class HighRiskKeywordsPayload(BaseModel):
 class RollbackSkillPayload(BaseModel):
     revision: int = Field(ge=1)
     expected_revision: int = Field(ge=1)
+
+
+class BatchDeleteKnowledgePayload(BaseModel):
+    doc_ids: List[str] = Field(..., min_length=1, max_length=100)
+
+
+class BatchDeleteFilesPayload(BaseModel):
+    filenames: List[str] = Field(..., min_length=1, max_length=100)
+
+
+class BatchDeleteGuidelinesPayload(BaseModel):
+    guideline_ids: List[str] = Field(..., min_length=1, max_length=100)
+
+
+class BatchDeleteMemoriesPayload(BaseModel):
+    keys: List[str] = Field(..., min_length=1, max_length=100)

@@ -13,6 +13,7 @@ import time
 from typing import Any, Iterator
 import uuid
 
+from core.db_backend import DbIntegrityError, is_integrity_error, is_postgres_url
 from core.persistence import database_path, open_database
 from core.runtime_context import AuthScope
 from .quotas import QuotaPolicy, enforce_quotas, initialize_accounting, offending_usage
@@ -199,8 +200,11 @@ class ExtensionStore:
         self.quota_policy = QuotaPolicy.from_environment()
         self._quota_ready = False
         with _schema_lock, self.connection() as connection:
-            stat = os.stat(self.path)
-            file_key = (self.path, stat.st_dev, stat.st_ino)
+            if is_postgres_url(self.path):
+                file_key: tuple[str, int, int] = (f"pg::{self.path}", 0, 0)
+            else:
+                stat = os.stat(self.path)
+                file_key = (self.path, stat.st_dev, stat.st_ino)
             if file_key not in _initialized_files:
                 connection.executescript(SCHEMA)
                 from .build_schema import SCHEMA as BUILD_SCHEMA
@@ -358,7 +362,7 @@ class ExtensionStore:
                     )
                 self._audit(connection, scope, asset_id, "save")
                 return self._get(connection, scope, asset_id)
-        except sqlite3.IntegrityError as exc:
+        except (sqlite3.IntegrityError, DbIntegrityError) as exc:
             raise ExtensionConflict("当前作用域已有同名扩展") from exc
 
     def check_mcp_references(self, connection, scope, config, visibility):

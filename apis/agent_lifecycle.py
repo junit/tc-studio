@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from core.agent.bot_manager import ResourceQuotaExceeded
 from core.agent.risk import matching_confirmation_paths, resolve_api
 from core.agent.tools import RunScriptSkillTool, _validate_skill_ast
-from core.auth import require_operator
+from core.auth import CurrentUser, current_user, require_operator
 from core.tim_client import TimClient
 
 from . import agent_dependencies
@@ -18,6 +18,8 @@ from .agent_dependencies import (
     require_bot_definition_editor,
 )
 from .agent_schemas import (
+    BatchDeleteGuidelinesPayload,
+    BatchDeleteMemoriesPayload,
     GuidelineCreatePayload,
     GuidelineReplacePayload,
     MemoryPayload,
@@ -71,6 +73,38 @@ def delete_memory(bot_id: str, key: str):
     """删除长期记忆"""
     removed = agent_dependencies.bot_manager.delete_memory(bot_id, key)
     return {"success": removed}
+
+
+@router.post(
+    "/bots/{bot_id}/memories/batch-delete",
+    dependencies=[Depends(require_bot_access)],
+)
+def batch_delete_memories(
+    bot_id: str,
+    payload: BatchDeleteMemoriesPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """批量删除长期事实记忆"""
+    requested = list(dict.fromkeys(str(k).strip() for k in payload.keys if str(k).strip()))
+    deleted_keys: list[str] = []
+    not_found_keys: list[str] = []
+    for k in requested:
+        if agent_dependencies.bot_manager.delete_memory(bot_id, k):
+            deleted_keys.append(k)
+        else:
+            not_found_keys.append(k)
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.memory.batch_delete",
+        bot_id=bot_id,
+        metadata={"requested_count": len(requested), "deleted_count": len(deleted_keys)},
+    )
+    return {
+        "success": True,
+        "deleted_keys": deleted_keys,
+        "deleted_count": len(deleted_keys),
+        "not_found_keys": not_found_keys,
+    }
 
 
 @router.get(
@@ -147,6 +181,38 @@ def delete_guideline(bot_id: str, guideline_id: str):
         guideline_id,
     )
     return {"success": removed}
+
+
+@router.post(
+    "/bots/{bot_id}/guidelines/batch-delete",
+    dependencies=[Depends(require_bot_definition_editor)],
+)
+def batch_delete_guidelines(
+    bot_id: str,
+    payload: BatchDeleteGuidelinesPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """批量删除行为准则"""
+    requested = list(dict.fromkeys(str(g).strip() for g in payload.guideline_ids if str(g).strip()))
+    deleted_ids: list[str] = []
+    not_found_ids: list[str] = []
+    for gid in requested:
+        if agent_dependencies.bot_manager.remove_learned_guideline(bot_id, gid):
+            deleted_ids.append(gid)
+        else:
+            not_found_ids.append(gid)
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.guideline.batch_delete",
+        bot_id=bot_id,
+        metadata={"requested_count": len(requested), "deleted_count": len(deleted_ids)},
+    )
+    return {
+        "success": True,
+        "deleted_ids": deleted_ids,
+        "deleted_count": len(deleted_ids),
+        "not_found_ids": not_found_ids,
+    }
 
 
 @router.get(

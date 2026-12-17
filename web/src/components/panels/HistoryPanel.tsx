@@ -116,6 +116,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     fetchHistory,
     fetchDetail,
     deleteHistory,
+    batchDeleteHistory,
     clearAllHistory,
     clearSelected,
   } = useHistoryStore()
@@ -123,6 +124,23 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   const showToast = useApiStore((state) => state.showToast)
   const cloudServices = useApiStore((state) => state.cloudServices)
   const availableServices = cloudServices.length > 0 ? cloudServices : CLOUD_SERVICES
+  const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([])
+  const [isBatchDeleting, setIsBatchDeleting] = useState(false)
+
+  useEffect(() => {
+    const valid = new Set(historyList.map((h) => h.task_id))
+    setSelectedTaskIds((prev) => prev.filter((id) => valid.has(id)))
+  }, [historyList])
+
+  const selectableTasks = useMemo(
+    () =>
+      historyList.filter((item) =>
+        ['COMPLETED', 'FAILED', 'CANCELLED'].includes(String(item.status || '').toUpperCase()),
+      ),
+    [historyList],
+  )
+  const allSelectableSelected =
+    selectableTasks.length > 0 && selectedTaskIds.length === selectableTasks.length
 
   // 详情弹窗内的筛选状态与分页
   const [filterStatus, setFilterStatus] = useState<'ALL' | 'FAILED' | 'SUCCESS'>('ALL')
@@ -163,6 +181,29 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     const ok = await clearAllHistory()
     if (!ok) {
       showToast({ type: 'error', message: '清空历史记录失败，请稍后重试' })
+    }
+  }
+
+  const handleBatchDelete = async () => {
+    if (selectedTaskIds.length === 0) return
+    if (!confirm(`确定要批量删除选中的 ${selectedTaskIds.length} 条历史记录吗？`)) return
+    setIsBatchDeleting(true)
+    try {
+      const res = await batchDeleteHistory(selectedTaskIds)
+      if (!res) {
+        showToast({ type: 'error', message: '批量删除历史记录失败' })
+        return
+      }
+      setSelectedTaskIds([])
+      showToast({
+        type: 'success',
+        message:
+          res.skippedActiveIds.length > 0
+            ? `已删除 ${res.deletedIds.length} 条历史记录（跳过 ${res.skippedActiveIds.length} 条运行中任务）`
+            : `已批量删除 ${res.deletedIds.length} 条历史记录`,
+      })
+    } finally {
+      setIsBatchDeleting(false)
     }
   }
 
@@ -317,6 +358,35 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
         </div>
 
         <div className="flex items-center gap-2.5">
+          {selectableTasks.length > 0 && (
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={allSelectableSelected}
+                onChange={() =>
+                  setSelectedTaskIds(
+                    allSelectableSelected ? [] : selectableTasks.map((t) => t.task_id),
+                  )
+                }
+                className="rounded border-slate-300"
+              />
+              <span>全选 ({selectableTasks.length})</span>
+            </label>
+          )}
+
+          {selectedTaskIds.length > 0 && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={isBatchDeleting}
+              onClick={() => void handleBatchDelete()}
+              className="gap-1 text-xs text-rose-600 border-rose-200 hover:bg-rose-50 dark:text-rose-400 dark:border-rose-800 dark:hover:bg-rose-950/40 cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>批量删除 ({selectedTaskIds.length})</span>
+            </Button>
+          )}
+
           {historyList.length > 0 && (
             <Button
               variant="ghost"
@@ -377,6 +447,20 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                   <CardContent className="p-3.5 flex flex-col md:flex-row md:items-center gap-3.5 md:gap-4">
                     {/* Zone 1 (Left): Info (弹性自适应) */}
                     <div className="flex-1 min-w-0 flex items-center gap-3">
+                      <input
+                        type="checkbox"
+                        disabled={!['COMPLETED', 'FAILED', 'CANCELLED'].includes(String(item.status || '').toUpperCase())}
+                        checked={selectedTaskIds.includes(item.task_id)}
+                        onChange={() =>
+                          setSelectedTaskIds((prev) =>
+                            prev.includes(item.task_id)
+                              ? prev.filter((id) => id !== item.task_id)
+                              : [...prev, item.task_id],
+                          )
+                        }
+                        className="rounded border-slate-300 shrink-0 cursor-pointer disabled:opacity-40"
+                        aria-label={`选择历史任务 ${item.task_id}`}
+                      />
                       <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600 border border-blue-100 dark:bg-blue-950/60 dark:text-blue-400 dark:border-blue-900/60 shadow-2xs">
                         <FileSpreadsheet className="h-5 w-5" />
                       </div>

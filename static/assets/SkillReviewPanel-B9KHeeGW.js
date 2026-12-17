@@ -1,4 +1,4 @@
-import{a as e,i as t,n,t as r}from"./jsx-runtime-Wy9s6hX0.js";import{t as i}from"./ConfirmationDialog-CWkm_OPh.js";import{t as a}from"./button-DsuyT49k.js";import{i as o}from"./index-CCmPXCVw.js";import{n as s}from"./AgentPanel-BBajU_oe.js";import{t as c}from"./ScriptSkillEditor-B5yrZxm_.js";var l=t({ScriptSkillReview:()=>h,SkillReviewPanel:()=>_,VersionDiffView:()=>g}),u=e(n(),1),d=r(),f=`w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100`,p=`[
+import{a as e,i as t,n,t as r}from"./jsx-runtime-Wy9s6hX0.js";import{t as i}from"./ConfirmationDialog-VZ8g282n.js";import{t as a}from"./button-CZ-ajg9B.js";import{i as o}from"./index-BohnuTgQ.js";import{n as s}from"./AgentPanel-CtwXw5mx.js";import{t as c}from"./ScriptSkillEditor-DRe3xW96.js";var l=t({ScriptSkillReview:()=>h,SkillReviewPanel:()=>_,VersionDiffView:()=>g}),u=e(n(),1),d=r(),f=`w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100`,p=`[
   {
     "name": "基本用例",
     "arguments": {},

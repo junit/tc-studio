@@ -45,6 +45,8 @@ export interface KnowledgeDoc {
   size_formatted: string
   chunks_count: number
   enabled: boolean
+  index_status?: 'indexing' | 'ready' | 'failed'
+  error_message?: string
   tags: string[]
   created_at: string
   preview?: string

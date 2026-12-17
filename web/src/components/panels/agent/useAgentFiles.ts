@@ -121,6 +121,40 @@ export function useAgentFiles({
     })
   }
 
+  const handleBatchDeleteBotFiles = async (filenames: string[]): Promise<boolean> => {
+    const uniqueNames = Array.from(new Set(filenames.filter(Boolean)))
+    const botId = activeBotId
+    const requestEpoch = requestEpochRef.current
+    if (!botId || uniqueNames.length === 0) return false
+    if (!window.confirm(`确定要批量彻底删除选中的 ${uniqueNames.length} 个文件吗？`)) {
+      return false
+    }
+    try {
+      const response = await fetch(
+        `/api/agent/bots/${botId}/files/batch-delete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filenames: uniqueNames }),
+        },
+      )
+      if (!isCurrentBotRequest(botId, requestEpoch)) return false
+      if (response.ok) {
+        const data = await response.json()
+        showToast({ type: 'success', message: `已批量删除 ${data.deleted_count ?? uniqueNames.length} 个文件` })
+        fetchBotFiles(botId, requestEpoch)
+        loadBotDetails(botId, requestEpoch)
+        return true
+      }
+      showToast({ type: 'error', message: await extractApiError(response, '批量删除文件失败') })
+    } catch {
+      if (isCurrentBotRequest(botId, requestEpoch)) {
+        showToast({ type: 'error', message: '批量删除网络异常' })
+      }
+    }
+    return false
+  }
+
   return {
     botFiles,
     setBotFiles,
@@ -129,6 +163,7 @@ export function useAgentFiles({
     isCleaningFiles,
     fetchBotFiles,
     handleDeleteBotFile,
+    handleBatchDeleteBotFiles,
     handleCleanupOrphanFiles,
     handleExportAllFiles,
   }

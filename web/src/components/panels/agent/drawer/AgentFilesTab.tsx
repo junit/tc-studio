@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   FolderArchive,
   Loader2,
@@ -20,6 +20,7 @@ interface AgentFilesTabProps {
   onCleanupOrphanFiles: () => void
   onExportAllFiles: () => void
   onDeleteBotFile: (filename: string) => void
+  onBatchDeleteBotFiles?: (filenames: string[]) => Promise<boolean> | void
   onPreviewImage: (file: { url: string; name: string }) => void
   getAttachmentIcon: (category?: string, type?: string) => React.ReactNode
 }
@@ -31,10 +32,35 @@ export const AgentFilesTab: React.FC<AgentFilesTabProps> = ({
   onCleanupOrphanFiles,
   onExportAllFiles,
   onDeleteBotFile,
+  onBatchDeleteBotFiles,
   onPreviewImage,
   getAttachmentIcon,
 }) => {
   const showToast = useApiStore((state) => state.showToast)
+  const [selectedNames, setSelectedNames] = useState<string[]>([])
+  const [isBatchDeleting, setIsBatchDeleting] = useState(false)
+
+  useEffect(() => {
+    const existing = new Set(botFiles.map((f) => f.name))
+    setSelectedNames((prev) => prev.filter((name) => existing.has(name)))
+  }, [botFiles])
+
+  const allSelected = botFiles.length > 0 && selectedNames.length === botFiles.length
+  const toggleSelect = (name: string) => {
+    setSelectedNames((prev) =>
+      prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name],
+    )
+  }
+  const handleRunBatchDelete = async () => {
+    if (!onBatchDeleteBotFiles || selectedNames.length === 0) return
+    setIsBatchDeleting(true)
+    try {
+      const ok = await onBatchDeleteBotFiles(selectedNames)
+      if (ok !== false) setSelectedNames([])
+    } finally {
+      setIsBatchDeleting(false)
+    }
+  }
   return (
     <div className="space-y-3">
       <div className="p-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-[11px] text-blue-800 dark:text-blue-300 leading-relaxed">
@@ -42,12 +68,35 @@ export const AgentFilesTab: React.FC<AgentFilesTabProps> = ({
       </div>
 
       {/* 工具操作栏 */}
-      <div className="flex items-center justify-between gap-2 p-2 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
-        <div className="flex items-center gap-1.5 text-[11px] text-slate-500 font-mono">
+      <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+        <div className="flex items-center gap-2 text-[11px] text-slate-500 font-mono">
+          {botFiles.length > 0 && onBatchDeleteBotFiles && (
+            <label className="inline-flex items-center gap-1 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={allSelected}
+                onChange={() => setSelectedNames(allSelected ? [] : botFiles.map((f) => f.name))}
+                className="rounded border-slate-300"
+              />
+              <span>全选</span>
+            </label>
+          )}
           <span>共 {botFiles.length} 个文件</span>
           {isLoadingFiles && <Loader2 className="h-3 w-3 animate-spin text-blue-500" />}
         </div>
         <div className="flex items-center gap-1.5">
+          {selectedNames.length > 0 && onBatchDeleteBotFiles && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isBatchDeleting}
+              onClick={() => void handleRunBatchDelete()}
+              className="h-6 px-2 text-[10px] gap-1 cursor-pointer text-rose-600 border-rose-200 hover:bg-rose-50 dark:border-rose-800 dark:hover:bg-rose-950/50"
+            >
+              {isBatchDeleting ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Trash2 className="h-2.5 w-2.5" />}
+              <span>批量删除 ({selectedNames.length})</span>
+            </Button>
+          )}
           <Button
             size="sm"
             variant="outline"
@@ -89,6 +138,15 @@ export const AgentFilesTab: React.FC<AgentFilesTabProps> = ({
               className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xs flex items-center justify-between gap-2.5 group hover:border-blue-300 dark:hover:border-blue-700 transition-colors"
             >
               <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                {onBatchDeleteBotFiles && (
+                  <input
+                    type="checkbox"
+                    checked={selectedNames.includes(f.name)}
+                    onChange={() => toggleSelect(f.name)}
+                    className="rounded border-slate-300 shrink-0 cursor-pointer"
+                    aria-label={`选择 ${f.original_name}`}
+                  />
+                )}
                 <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/70 border border-blue-100 dark:border-blue-900 flex items-center justify-center shrink-0">
                   {getAttachmentIcon(f.category, f.type)}
                 </div>

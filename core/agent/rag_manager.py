@@ -4,6 +4,9 @@
 支持文档切片（MD/TXT/DOCX/PDF/JSON）、纯 Python BM25 倒排检索、知识召回与 Prompt 动态注入
 """
 
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, suppress
+import contextvars
 import os
 import re
 import json
@@ -11,7 +14,6 @@ import math
 import threading
 import time
 import uuid
-from contextlib import contextmanager, suppress
 from typing import Any, Dict, List, Optional
 import weakref
 
@@ -43,6 +45,8 @@ MAX_RAG_QUERY_CHARS = 4_096
 MAX_RAG_DOCS_PER_SCOPE = 100
 MAX_RAG_BYTES_PER_SCOPE = 50 * 1024 * 1024
 MAX_RAG_CHUNK_CHARS = 650
+ASYNC_INDEX_THRESHOLD_BYTES = 512 * 1024
+HEAVY_RAG_EXTENSIONS = frozenset({"pdf", "docx"})
 
 
 def tokenize(text: str) -> List[str]:
@@ -97,6 +101,20 @@ class RagManager:
         self._partition_locks_guard = threading.Lock()
         self._partition_locks: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
         self._file_lock_state = threading.local()
+        self._index_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rag-index")
+        self._futures_lock = threading.Lock()
+        self._pending_futures: dict[str, Future[Any]] = {}
+
+    @staticmethod
+    def should_async_index(
+        filename: str,
+        content_len: int,
+        explicit_async: bool | None = None,
+    ) -> bool:
+        if explicit_async is not None:
+            return bool(explicit_async)
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        return content_len > ASYNC_INDEX_THRESHOLD_BYTES or ext in HEAVY_RAG_EXTENSIONS
 
     def _get_partition_lock(self, lock_key: str) -> threading.RLock:
         with self._partition_locks_guard:
@@ -452,6 +470,9 @@ class RagManager:
             "size_formatted": format_file_size(len(content)),
             "chunks_count": len(chunks_data),
             "enabled": True,
+            "status": "ENABLED",
+            "index_status": "ready",
+            "error_message": "",
             "tags": tags or ["运维手册", "业务规范"],
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
             "preview": text[:200].strip()
@@ -508,6 +529,224 @@ class RagManager:
 
             return doc_meta
 
+    def _submit_index_worker(self, bot_id: str, doc_id: str) -> Future[Any]:
+        ctx = contextvars.copy_context()
+        fut = self._index_executor.submit(ctx.run, self._index_document_worker, bot_id, doc_id)
+        with self._futures_lock:
+            self._pending_futures[doc_id] = fut
+
+        def _cleanup(done_fut: Future[Any]) -> None:
+            with self._futures_lock:
+                if self._pending_futures.get(doc_id) is done_fut:
+                    self._pending_futures.pop(doc_id, None)
+
+        fut.add_done_callback(_cleanup)
+        return fut
+
+    def enqueue_document(
+        self,
+        bot_id: str,
+        filename: str,
+        content: bytes,
+        tags: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """落盘原文件并以 INDEXING 状态入库，立即返回并交由后台线程执行解析与切片。"""
+        if not self._bot_scope_matches_runtime(bot_id):
+            raise PermissionError("当前认证范围无权访问该智能体的知识库")
+        safe_filename = os.path.basename(filename)
+        doc_id = f"doc_{uuid.uuid4().hex}"
+        ext = safe_filename.rsplit(".", 1)[-1].lower() if "." in safe_filename else "txt"
+        stored_name = f"{doc_id}_{safe_filename}"
+        doc_meta = {
+            "id": doc_id,
+            "name": safe_filename,
+            "stored_name": stored_name,
+            "file_type": ext,
+            "size": len(content),
+            "size_formatted": format_file_size(len(content)),
+            "chunks_count": 0,
+            "enabled": False,
+            "status": "INDEXING",
+            "index_status": "indexing",
+            "error_message": "",
+            "tags": tags or ["运维手册", "业务规范"],
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+            "preview": "",
+        }
+
+        with self._storage_lock(bot_id):
+            if not self._bot_scope_matches_runtime(bot_id):
+                raise PermissionError("当前认证范围无权访问该智能体的知识库")
+            scope = self._metadata_scope(bot_id)
+            existing_docs = self.metadata_store.list_rag_documents(bot_id, **scope)
+            if len(existing_docs) >= MAX_RAG_DOCS_PER_SCOPE:
+                raise ValueError(f"当前知识库文档数量已达到上限 ({MAX_RAG_DOCS_PER_SCOPE})")
+            existing_bytes = sum(int(d.get("size", 0) or 0) for d in existing_docs)
+            if existing_bytes + len(content) > MAX_RAG_BYTES_PER_SCOPE:
+                raise ValueError(
+                    f"当前知识库存储空间超过上限 ({MAX_RAG_BYTES_PER_SCOPE // (1024 * 1024)} MiB)"
+                )
+            self._get_kb_dir(bot_id)
+            stored_path = self._safe_document_file_path(bot_id, stored_name)
+            if stored_path is None:
+                raise ValueError("知识库文件名不安全")
+            temp_path = f"{stored_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as output:
+                    output.write(content)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.chmod(temp_path, 0o600)
+                os.replace(temp_path, stored_path)
+                self.metadata_store.replace_rag_document(
+                    bot_id=bot_id,
+                    document=doc_meta,
+                    chunks=[],
+                    blob_uri=self._document_blob_uri(bot_id, stored_name),
+                    **scope,
+                )
+            except Exception:
+                with suppress(Exception):
+                    self.metadata_store.delete_rag_document(bot_id, doc_id, **scope)
+                with suppress(OSError):
+                    os.remove(temp_path)
+                with suppress(OSError):
+                    os.remove(stored_path)
+                raise
+
+        self._submit_index_worker(bot_id, doc_id)
+        return doc_meta
+
+    def _index_document_worker(self, bot_id: str, doc_id: str) -> None:
+        doc = self.get_document(bot_id, doc_id)
+        if doc is None:
+            return
+        safe_filename = str(doc.get("name") or doc_id)
+        stored_name = str(doc.get("stored_name") or "")
+        stored_path = self._safe_document_file_path(bot_id, stored_name)
+
+        try:
+            if not stored_path or not os.path.isfile(stored_path):
+                raise FileNotFoundError("原始文档文件不存在，无法完成索引")
+            with open(stored_path, "rb") as stream:
+                content = stream.read()
+            text = self.extract_text_from_bytes(safe_filename, content)
+            if len(text) > MAX_RAG_TEXT_CHARS:
+                raise ValueError(f"知识库文本超过 {MAX_RAG_TEXT_CHARS:,} 字符限制")
+            raw_chunks = self.chunk_text(text, safe_filename)
+            if len(raw_chunks) > MAX_RAG_CHUNKS:
+                raise ValueError(f"知识库切片超过 {MAX_RAG_CHUNKS:,} 块限制")
+
+            chunks_data = []
+            for idx, rc in enumerate(raw_chunks):
+                chunk_id = f"{doc_id}_c{idx}"
+                c_text = rc["content"]
+                tokens = tokenize(f"{rc['title']} {c_text}")
+                chunks_data.append({
+                    "chunk_id": chunk_id,
+                    "doc_id": doc_id,
+                    "doc_name": safe_filename,
+                    "index": idx,
+                    "title": rc["title"],
+                    "content": c_text,
+                    "tokens": tokens,
+                    "token_count": len(tokens),
+                })
+
+            with self._storage_lock(bot_id):
+                if not self._bot_scope_matches_runtime(bot_id):
+                    return
+                scope = self._metadata_scope(bot_id)
+                latest = self.metadata_store.get_rag_document(bot_id, doc_id, **scope)
+                if latest is None:
+                    # User deleted the document while indexing; never resurrect it.
+                    return
+                updated_meta = {
+                    **latest,
+                    "chunks_count": len(chunks_data),
+                    "enabled": True,
+                    "status": "ENABLED",
+                    "index_status": "ready",
+                    "error_message": "",
+                    "preview": text[:200].strip(),
+                }
+                self.metadata_store.replace_rag_document(
+                    bot_id=bot_id,
+                    document=updated_meta,
+                    chunks=chunks_data,
+                    blob_uri=self._document_blob_uri(bot_id, stored_name),
+                    **scope,
+                )
+        except Exception as exc:
+            with self._storage_lock(bot_id):
+                if not self._bot_scope_matches_runtime(bot_id):
+                    return
+                scope = self._metadata_scope(bot_id)
+                latest = self.metadata_store.get_rag_document(bot_id, doc_id, **scope)
+                if latest is None:
+                    return
+                failed_meta = {
+                    **latest,
+                    "chunks_count": 0,
+                    "enabled": False,
+                    "status": "FAILED",
+                    "index_status": "failed",
+                    "error_message": str(exc)[:500],
+                }
+                self.metadata_store.replace_rag_document(
+                    bot_id=bot_id,
+                    document=failed_meta,
+                    chunks=[],
+                    blob_uri=self._document_blob_uri(bot_id, stored_name) if stored_name else None,
+                    **scope,
+                )
+
+    def retry_document(self, bot_id: str, doc_id: str) -> Optional[Dict[str, Any]]:
+        """重试失败文档的后台解析与切片索引。"""
+        with self._storage_lock(bot_id):
+            if not self._bot_scope_matches_runtime(bot_id):
+                return None
+            scope = self._metadata_scope(bot_id)
+            doc = self.metadata_store.get_rag_document(bot_id, doc_id, **scope)
+            if doc is None:
+                return None
+            if doc.get("index_status") == "indexing":
+                return doc
+            stored_name = str(doc.get("stored_name") or "")
+            stored_path = self._safe_document_file_path(bot_id, stored_name)
+            if not stored_path or not os.path.isfile(stored_path):
+                raise ValueError("原始文档文件已缺失，请重新上传")
+            retrying_meta = {
+                **doc,
+                "chunks_count": 0,
+                "enabled": False,
+                "status": "INDEXING",
+                "index_status": "indexing",
+                "error_message": "",
+            }
+            self.metadata_store.replace_rag_document(
+                bot_id=bot_id,
+                document=retrying_meta,
+                chunks=[],
+                blob_uri=self._document_blob_uri(bot_id, stored_name),
+                **scope,
+            )
+
+        self._submit_index_worker(bot_id, doc_id)
+        return retrying_meta
+
+    def wait_for_indexing(self, doc_id: str | None = None, timeout: float = 10.0) -> None:
+        """Wait for one or all queued async RAG indexing jobs (used in tests)."""
+        with self._futures_lock:
+            if doc_id is not None:
+                fut = self._pending_futures.get(doc_id)
+                targets = [fut] if fut is not None else []
+            else:
+                targets = list(self._pending_futures.values())
+        for fut in targets:
+            fut.result(timeout=timeout)
+
     def toggle_document(self, bot_id: str, doc_id: str, enabled: Optional[bool] = None) -> bool:
         """启用或禁用某篇文档参与 RAG 语义检索"""
         with self._storage_lock(bot_id):
@@ -543,6 +782,36 @@ class RagManager:
                     os.remove(fpath)
 
             return True
+
+    def delete_documents_batch(self, bot_id: str, doc_ids: List[str]) -> Dict[str, Any]:
+        """批量删除挂载的知识库文档、索引切片与磁盘原文件。"""
+        requested = list(dict.fromkeys(str(item).strip() for item in doc_ids if str(item).strip()))
+        with self._storage_lock(bot_id):
+            if not self._bot_scope_matches_runtime(bot_id):
+                return {"deleted_ids": [], "deleted_count": 0, "not_found_ids": requested}
+            scope = self._metadata_scope(bot_id)
+            deleted_docs = self.metadata_store.batch_delete_rag_documents(
+                bot_id,
+                requested,
+                **scope,
+            )
+            deleted_ids = [str(item.get("id")) for item in deleted_docs if item.get("id")]
+            deleted_set = set(deleted_ids)
+            not_found = [item for item in requested if item not in deleted_set]
+
+            self._get_kb_dir(bot_id)
+            for item in deleted_docs:
+                stored_name = item.get("stored_name")
+                fpath = self._safe_document_file_path(bot_id, stored_name)
+                if fpath and os.path.isfile(fpath):
+                    with suppress(OSError):
+                        os.remove(fpath)
+
+            return {
+                "deleted_ids": deleted_ids,
+                "deleted_count": len(deleted_ids),
+                "not_found_ids": not_found,
+            }
 
     def search(
         self,

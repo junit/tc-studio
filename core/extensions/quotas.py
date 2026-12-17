@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 import os
 import sqlite3
+from typing import Any
+
+from core.db_backend import PostgresConnection
 
 
 class ExtensionQuotaExceeded(ValueError):
@@ -136,8 +139,148 @@ def _specifications():
     return specs
 
 
-def initialize_accounting(connection: sqlite3.Connection) -> None:
+def _pg_initialize_accounting(connection: PostgresConnection) -> None:
+    """PostgreSQL equivalent of SQLite quota accounting ledger and triggers."""
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='extension_storage_meta'"
+    ).fetchone()
+    if exists:
+        version = connection.execute(
+            "SELECT value FROM extension_storage_meta WHERE key='accounting-version'"
+        ).fetchone()
+        if version and version[0] == ACCOUNTING_VERSION:
+            return
+
+    connection.execute("BEGIN")
+    connection.executescript(SCHEMA)
+    for metric in METRICS[:-1]:
+        connection.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_extension_usage_{metric} ON extension_storage_usage(scope_kind,{metric})"
+        )
+
+    connection.execute(
+        """
+        CREATE OR REPLACE FUNCTION quota_usage_owner_insert_fn() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.scope_kind = 'owner' THEN
+            INSERT INTO extension_storage_usage(scope_kind,issuer,tenant_id,owner_subject,records,metadata_bytes)
+            VALUES('global','','','',1,128)
+            ON CONFLICT(scope_kind,issuer,tenant_id,owner_subject)
+            DO UPDATE SET records=extension_storage_usage.records+1, metadata_bytes=extension_storage_usage.metadata_bytes+128;
+          END IF;
+          RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql
+        """
+    )
+    connection.execute("DROP TRIGGER IF EXISTS quota_usage_owner_insert ON extension_storage_usage")
+    connection.execute(
+        "CREATE TRIGGER quota_usage_owner_insert AFTER INSERT ON extension_storage_usage "
+        "FOR EACH ROW EXECUTE FUNCTION quota_usage_owner_insert_fn()"
+    )
+
+    connection.execute(
+        """
+        CREATE OR REPLACE FUNCTION quota_usage_owner_delete_fn() RETURNS trigger AS $$
+        BEGIN
+          IF OLD.scope_kind = 'owner' THEN
+            UPDATE extension_storage_usage
+            SET records=records-1, metadata_bytes=metadata_bytes-128
+            WHERE scope_kind='global';
+          END IF;
+          RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql
+        """
+    )
+    connection.execute("DROP TRIGGER IF EXISTS quota_usage_owner_delete ON extension_storage_usage")
+    connection.execute(
+        "CREATE TRIGGER quota_usage_owner_delete AFTER DELETE ON extension_storage_usage "
+        "FOR EACH ROW EXECUTE FUNCTION quota_usage_owner_delete_fn()"
+    )
+
+    connection.execute("DELETE FROM extension_storage_usage")
+
+    def _to_pg_expr(expr: str) -> str:
+        out = expr.replace("length(CAST(", "octet_length(coalesce(").replace(" AS BLOB))", ", ''))")
+        return out
+
+    for table, identity, assets, records, payload, package, audits, use_global, use_owner in _specifications():
+        for kind in ("global", "owner"):
+            if (kind == "global" and not use_global) or (kind == "owner" and not use_owner):
+                continue
+            raw_expressions = (
+                assets,
+                records,
+                payload,
+                "0" if table == "extension_blob_owners" and kind == "global" else package,
+                audits,
+            )
+            expressions = tuple(_to_pg_expr(expr) for expr in raw_expressions)
+            keys = ("''", "''", "''") if kind == "global" else identity
+
+            key_sql = [key.format(r="r") for key in keys]
+            counts = [f"coalesce(sum({expression.format(r='r')}),0)" for expression in expressions]
+            grouping = " GROUP BY 2,3,4" if kind == "owner" else ""
+            connection.execute(
+                f"INSERT INTO extension_storage_usage(scope_kind,issuer,tenant_id,owner_subject,{','.join(METRICS)}) "
+                f"SELECT '{kind}',{','.join(key_sql+counts)} FROM {table} r{grouping} "
+                "ON CONFLICT(scope_kind,issuer,tenant_id,owner_subject) DO UPDATE SET "
+                + ",".join(f"{metric}=extension_storage_usage.{metric}+excluded.{metric}" for metric in METRICS)
+            )
+
+            def _pg_delta_stmt(row_alias: str, sign: int) -> str:
+                vals = [key.format(r=row_alias) for key in keys]
+                deltas = [f"({expr.format(r=row_alias)})*({sign})" for expr in expressions]
+                return (
+                    f"INSERT INTO extension_storage_usage(scope_kind,issuer,tenant_id,owner_subject,{','.join(METRICS)}) "
+                    f"VALUES('{kind}',{','.join(vals + deltas)}) "
+                    "ON CONFLICT(scope_kind,issuer,tenant_id,owner_subject) DO UPDATE SET "
+                    + ", ".join(
+                        f"{m}=extension_storage_usage.{m}+excluded.{m}" for m in METRICS
+                    )
+                    + ";"
+                )
+
+            fn_base = f"quota_{table}_{kind}"
+            connection.execute(
+                f"""
+                CREATE OR REPLACE FUNCTION {fn_base}_fn() RETURNS trigger AS $$
+                BEGIN
+                  IF TG_OP = 'INSERT' THEN
+                    {_pg_delta_stmt('NEW', 1)}
+                  ELSIF TG_OP = 'DELETE' THEN
+                    {_pg_delta_stmt('OLD', -1)}
+                  ELSIF TG_OP = 'UPDATE' THEN
+                    {_pg_delta_stmt('OLD', -1)}
+                    {_pg_delta_stmt('NEW', 1)}
+                  END IF;
+                  RETURN NULL;
+                END;
+                $$ LANGUAGE plpgsql
+                """
+            )
+            for op in ("insert", "delete", "update"):
+                trg_name = f"{fn_base}_{op}"
+                connection.execute(f"DROP TRIGGER IF EXISTS {trg_name} ON {table}")
+                connection.execute(
+                    f"CREATE TRIGGER {trg_name} AFTER {op.upper()} ON {table} "
+                    f"FOR EACH ROW EXECUTE FUNCTION {fn_base}_fn()"
+                )
+
+    connection.execute(
+        "INSERT INTO extension_storage_meta(key,value) VALUES('accounting-version',?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (ACCOUNTING_VERSION,),
+    )
+    connection.commit()
+
+
+def initialize_accounting(connection: Any) -> None:
     """Backfill SQL counters once, serialized with every worker's schema setup."""
+    if isinstance(connection, PostgresConnection):
+        _pg_initialize_accounting(connection)
+        return
     if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='extension_storage_meta'").fetchone():
         version = connection.execute("SELECT value FROM extension_storage_meta WHERE key='accounting-version'").fetchone()
         if version and version[0] == ACCOUNTING_VERSION:

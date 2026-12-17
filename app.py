@@ -257,6 +257,7 @@ async def lifespan(_app: FastAPI):
             SqliteSyncJobStore(
                 bot_manager.metadata_store.path
             ).reconcile_orphaned_on_startup(),
+            bot_manager.metadata_store.reconcile_orphaned_rag_indexing(),
             cleanup_retention_records(bot_manager.metadata_store.path),
         )
     )
@@ -2015,6 +2016,96 @@ def get_history_detail(
         data["result_has_more"] = offset + len(page) < total
     data.pop("results_path", None)
     return {"status": "success", "data": data}
+
+
+class BatchDeleteHistoryRequest(BaseModel):
+    task_ids: list[str] = Field(..., min_length=1, max_length=100)
+
+
+@app.post("/api/history/batch-delete")
+def batch_delete_history(
+    req: BatchDeleteHistoryRequest,
+    user: CurrentUser = Depends(require_operator),
+):
+    requested = list(dict.fromkeys(str(tid).strip() for tid in req.task_ids if str(tid).strip()))
+    history_items = {
+        str(item.get("task_id")): item
+        for item in load_history(issuer=user.issuer, tenant_id=user.tenant_id)
+        if item.get("task_id")
+    }
+    deleted_ids: list[str] = []
+    skipped_active_ids: list[str] = []
+    not_found_ids: list[str] = []
+
+    for tid in requested:
+        task = task_runner.tasks.get(tid)
+        record = None if task is not None else task_runner.get_task_record(tid)
+        if task is None and record is None:
+            task = task_runner.get_task(tid)
+        history_match = history_items.get(tid) if (task is None and record is None) else None
+
+        if task is None and record is None and history_match is None:
+            not_found_ids.append(tid)
+            continue
+
+        if task is not None:
+            record_issuer = str(getattr(task, "issuer", "") or "")
+            record_tenant = str(getattr(task, "tenant_id", "") or "")
+            owner_id = getattr(task, "owner_id", None)
+        elif record is not None:
+            record_issuer = str(record.get("issuer") or "")
+            record_tenant = str(record.get("tenant_id") or "")
+            owner_id = record.get("owner_subject") or None
+        else:
+            record_issuer = str((history_match or {}).get("issuer") or "")
+            record_tenant = str((history_match or {}).get("tenant_id") or "")
+            owner_id = (history_match or {}).get("owner_id")
+
+        if record_issuer != user.issuer or record_tenant != user.tenant_id:
+            not_found_ids.append(tid)
+            continue
+        if not user.is_admin and (not owner_id or owner_id != user.subject):
+            not_found_ids.append(tid)
+            continue
+
+        durable_record = record if record is not None else task_runner.get_task_record(tid)
+        if durable_record is not None and str(durable_record.get("status")) not in {
+            "COMPLETED",
+            "FAILED",
+            "CANCELLED",
+        }:
+            skipped_active_ids.append(tid)
+            continue
+        if task is not None and str(getattr(task, "status", "")) not in {
+            "COMPLETED",
+            "FAILED",
+            "CANCELLED",
+        }:
+            skipped_active_ids.append(tid)
+            continue
+
+        if delete_history_item(tid):
+            deleted_ids.append(tid)
+        else:
+            not_found_ids.append(tid)
+
+    _write_audit(
+        user,
+        action="history.batch_delete",
+        resource_type="batch_history",
+        metadata={
+            "requested_count": len(requested),
+            "deleted_count": len(deleted_ids),
+            "skipped_active_count": len(skipped_active_ids),
+        },
+    )
+    return {
+        "status": "success",
+        "deleted_ids": deleted_ids,
+        "deleted_count": len(deleted_ids),
+        "skipped_active_ids": skipped_active_ids,
+        "not_found_ids": not_found_ids,
+    }
 
 
 @app.delete("/api/history/{task_id}", dependencies=[Depends(require_batch_task)])

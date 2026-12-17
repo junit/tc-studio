@@ -32,12 +32,14 @@ interface AgentAssetDrawerProps {
   skills: ComponentProps<typeof AgentSkillsTab>
   files: ComponentProps<typeof AgentFilesTab>
   knowledge: ComponentProps<typeof AgentKnowledgeTab>
+  onBatchDeleteGuidelines?: (ids: string[]) => Promise<boolean> | void
+  onBatchDeleteMemories?: (keys: string[]) => Promise<boolean> | void
 }
 
 export function AgentAssetDrawer({
   isDrawerOpen, onClose, windowWidth, activeTab, onSelectTab, activeBotId, activeBot,
   isAdminUser, currentIdentity, ownershipSubject, setOwnershipSubject, handleTransferOwnership,
-  prompt, skills, files, knowledge,
+  prompt, skills, files, knowledge, onBatchDeleteGuidelines, onBatchDeleteMemories,
 }: AgentAssetDrawerProps) {
   const isCompact = windowWidth < 1440
 
@@ -224,11 +226,16 @@ export function AgentAssetDrawer({
                   isPublicBot={activeBot?.visibility === 'public'}
                   canEdit={Boolean(activeBot?.permissions?.can_edit_definition)}
                   onDeleteGuideline={prompt.onDeleteGuideline}
+                  onBatchDeleteGuidelines={onBatchDeleteGuidelines}
                 />
               )}
               {activeTab === 'skills' && <AgentSkillsTab {...skills} />}
               {activeTab === 'memory' && (
-                <AgentMemoryTab memories={activeBot?.memories || []} onDeleteMemory={prompt.onDeleteMemory} />
+                <AgentMemoryTab
+                  memories={activeBot?.memories || []}
+                  onDeleteMemory={prompt.onDeleteMemory}
+                  onBatchDeleteMemories={onBatchDeleteMemories}
+                />
               )}
               {activeTab === 'files' && <AgentFilesTab {...files} />}
               {activeTab === 'knowledge' && <AgentKnowledgeTab {...knowledge} />}

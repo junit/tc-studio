@@ -1,9 +1,11 @@
-import React from 'react'
+import React, { useEffect, useState } from 'react'
 import {
+  AlertCircle,
   BookOpen,
   Loader2,
   Plus,
   Download,
+  RotateCw,
   Trash2,
   Search,
 } from 'lucide-react'
@@ -28,6 +30,8 @@ interface AgentKnowledgeTabProps {
   onUploadKnowledge: (e: React.ChangeEvent<HTMLInputElement>) => void
   onToggleKnowledgeDoc: (docId: string, currentStatus: boolean) => void
   onDeleteKnowledgeDoc: (docId: string) => void
+  onRetryKnowledgeDoc?: (docId: string) => void
+  onBatchDeleteKnowledgeDocs?: (docIds: string[]) => Promise<boolean> | void
   onTestSearchKnowledge: () => void
 }
 
@@ -46,9 +50,43 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   onUploadKnowledge,
   onToggleKnowledgeDoc,
   onDeleteKnowledgeDoc,
+  onRetryKnowledgeDoc,
+  onBatchDeleteKnowledgeDocs,
   onTestSearchKnowledge,
 }) => {
   const showToast = useApiStore((state) => state.showToast)
+  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([])
+  const [isBatchDeleting, setIsBatchDeleting] = useState(false)
+
+  useEffect(() => {
+    const existingIds = new Set(knowledgeDocs.map((d) => d.id))
+    setSelectedDocIds((prev) => prev.filter((id) => existingIds.has(id)))
+  }, [knowledgeDocs])
+
+  const allSelected = knowledgeDocs.length > 0 && selectedDocIds.length === knowledgeDocs.length
+
+  const toggleSelectDoc = (docId: string) => {
+    setSelectedDocIds((prev) =>
+      prev.includes(docId) ? prev.filter((id) => id !== docId) : [...prev, docId],
+    )
+  }
+
+  const handleToggleSelectAll = () => {
+    setSelectedDocIds(allSelected ? [] : knowledgeDocs.map((d) => d.id))
+  }
+
+  const handleRunBatchDelete = async () => {
+    if (!onBatchDeleteKnowledgeDocs || selectedDocIds.length === 0) return
+    setIsBatchDeleting(true)
+    try {
+      const ok = await onBatchDeleteKnowledgeDocs(selectedDocIds)
+      if (ok !== false) {
+        setSelectedDocIds([])
+      }
+    } finally {
+      setIsBatchDeleting(false)
+    }
+  }
   return (
     <div className="space-y-4">
       {/* 说明 Banner */}
@@ -68,15 +106,27 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
       {/* 隐藏文件输入控件 */}
       <input
         type="file"
+        multiple
         ref={knowledgeFileInputRef}
         onChange={onUploadKnowledge}
         accept=".md,.txt,.docx,.pdf,.json,.csv,.tsv,.log"
         className="hidden"
       />
 
-      {/* 工具条：上传按钮与统计 */}
-      <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
-        <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 font-medium">
+      {/* 工具条：上传按钮与批量删除/统计 */}
+      <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+        <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 font-medium flex-wrap">
+          {knowledgeDocs.length > 0 && onBatchDeleteKnowledgeDocs && (
+            <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer select-none mr-1">
+              <input
+                type="checkbox"
+                checked={allSelected}
+                onChange={handleToggleSelectAll}
+                className="rounded border-slate-300"
+              />
+              <span>全选</span>
+            </label>
+          )}
           <span>共 {knowledgeDocs.length} 份手册</span>
           <span className="text-slate-300 dark:text-slate-700">|</span>
           <span className="text-emerald-600 dark:text-emerald-400 font-mono text-[11px]">
@@ -85,24 +135,39 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
           {isLoadingKnowledge && <Loader2 className="h-3 w-3 animate-spin text-blue-500" />}
         </div>
 
-        <Button
-          size="sm"
-          onClick={() => knowledgeFileInputRef.current?.click()}
-          disabled={isUploadingKnowledge}
-          className="h-7 text-xs bg-sky-600 hover:bg-sky-500 text-white gap-1 cursor-pointer"
-        >
-          {isUploadingKnowledge ? (
-            <>
-              <Loader2 className="h-3 w-3 animate-spin" />
-              <span>正在切片索引...</span>
-            </>
-          ) : (
-            <>
-              <Plus className="h-3 w-3" />
-              <span>上传规范手册</span>
-            </>
+        <div className="flex items-center gap-1.5">
+          {selectedDocIds.length > 0 && onBatchDeleteKnowledgeDocs && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isBatchDeleting}
+              onClick={() => void handleRunBatchDelete()}
+              className="h-7 px-2 text-xs text-rose-600 border-rose-200 hover:bg-rose-50 dark:border-rose-800 dark:hover:bg-rose-950/40 gap-1 cursor-pointer"
+            >
+              {isBatchDeleting ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
+              <span>批量删除 ({selectedDocIds.length})</span>
+            </Button>
           )}
-        </Button>
+
+          <Button
+            size="sm"
+            onClick={() => knowledgeFileInputRef.current?.click()}
+            disabled={isUploadingKnowledge}
+            className="h-7 text-xs bg-sky-600 hover:bg-sky-500 text-white gap-1 cursor-pointer"
+          >
+            {isUploadingKnowledge ? (
+              <>
+                <Loader2 className="h-3 w-3 animate-spin" />
+                <span>正在上传...</span>
+              </>
+            ) : (
+              <>
+                <Plus className="h-3 w-3" />
+                <span>上传规范手册</span>
+              </>
+            )}
+          </Button>
+        </div>
       </div>
 
       {/* 文档列表卡片 */}
@@ -116,19 +181,43 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
         </div>
       ) : (
         <div className="space-y-2.5">
-          {knowledgeDocs.map((doc) => (
+          {knowledgeDocs.map((doc) => {
+            const indexStatus = doc.index_status || 'ready'
+            const isIndexing = indexStatus === 'indexing'
+            const isFailed = indexStatus === 'failed'
+            const isSelected = selectedDocIds.includes(doc.id)
+            return (
             <div
               key={doc.id}
               className={`p-3 rounded-xl border transition-all duration-200 ${
-                doc.enabled
+                isFailed
+                  ? 'border-rose-200 dark:border-rose-900 bg-rose-50/40 dark:bg-rose-950/20'
+                  : isIndexing
+                  ? 'border-sky-200 dark:border-sky-800 bg-sky-50/40 dark:bg-sky-950/20'
+                  : doc.enabled
                   ? 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xs hover:border-sky-300 dark:hover:border-sky-700'
                   : 'border-slate-200/50 dark:border-slate-800/40 bg-slate-50/60 dark:bg-slate-950/40 opacity-70'
               }`}
             >
               <div className="flex items-start justify-between gap-2.5">
                 <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  {onBatchDeleteKnowledgeDocs && (
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => toggleSelectDoc(doc.id)}
+                      className="mt-2.5 rounded border-slate-300 shrink-0 cursor-pointer"
+                      aria-label={`选择 ${doc.name}`}
+                    />
+                  )}
                   <div className="w-8 h-8 rounded-lg bg-sky-50 dark:bg-sky-950/70 border border-sky-100 dark:border-sky-900 flex items-center justify-center shrink-0 mt-0.5 text-sky-600 dark:text-sky-400">
-                    <BookOpen className="h-4 w-4" />
+                    {isIndexing ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : isFailed ? (
+                      <AlertCircle className="h-4 w-4 text-rose-500" />
+                    ) : (
+                      <BookOpen className="h-4 w-4" />
+                    )}
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate flex items-center gap-1.5" title={doc.name}>
@@ -136,15 +225,32 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
                       <Badge variant="outline" className="text-[9px] px-1 py-0 font-mono uppercase shrink-0">
                         {doc.file_type}
                       </Badge>
+                      {isIndexing && (
+                        <Badge className="bg-sky-100 text-sky-700 border-sky-300 dark:bg-sky-950 dark:text-sky-300 text-[9px] px-1.5 py-0">
+                          索引中...
+                        </Badge>
+                      )}
+                      {isFailed && (
+                        <Badge className="bg-rose-100 text-rose-700 border-rose-300 dark:bg-rose-950 dark:text-rose-300 text-[9px] px-1.5 py-0">
+                          索引失败
+                        </Badge>
+                      )}
                     </div>
                     <div className="text-[10px] text-slate-400 flex items-center gap-2 mt-1 font-mono">
                       <span>{doc.size_formatted}</span>
                       <span>·</span>
-                      <span className="text-sky-600 dark:text-sky-400 font-semibold">{doc.chunks_count} 个切片</span>
+                      <span className="text-sky-600 dark:text-sky-400 font-semibold">
+                        {isIndexing ? '正在后台切片...' : `${doc.chunks_count} 个切片`}
+                      </span>
                       <span>·</span>
                       <span>{doc.created_at?.slice(0, 16)}</span>
                     </div>
-                    {doc.preview && (
+                    {isFailed && doc.error_message && (
+                      <div className="text-[11px] text-rose-600 dark:text-rose-300 mt-1.5 bg-rose-50 dark:bg-rose-950/40 px-2 py-1 rounded border border-rose-200 dark:border-rose-900/60">
+                        {doc.error_message}
+                      </div>
+                    )}
+                    {!isFailed && doc.preview && (
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 line-clamp-2 leading-relaxed bg-slate-50 dark:bg-slate-950/60 p-1.5 rounded-md border border-slate-100 dark:border-slate-800/60 font-mono">
                         {doc.preview}
                       </div>
@@ -154,18 +260,33 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
 
                 {/* 操作按钮区 */}
                 <div className="flex items-center gap-1 shrink-0 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => onToggleKnowledgeDoc(doc.id, doc.enabled)}
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-medium transition-colors cursor-pointer border ${
-                      doc.enabled
-                        ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-500'
-                    }`}
-                    title={doc.enabled ? '点击禁用该文档参与检索' : '点击启用该文档参与检索'}
-                  >
-                    {doc.enabled ? '已启用' : '已停用'}
-                  </button>
+                  {isFailed && onRetryKnowledgeDoc ? (
+                    <button
+                      type="button"
+                      onClick={() => onRetryKnowledgeDoc(doc.id)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-600 hover:bg-rose-700 text-white cursor-pointer"
+                      title="重新切片建索引"
+                    >
+                      <RotateCw className="h-2.5 w-2.5" />
+                      <span>重试索引</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isIndexing}
+                      onClick={() => onToggleKnowledgeDoc(doc.id, doc.enabled)}
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-medium transition-colors border ${
+                        isIndexing
+                          ? 'bg-sky-50 border-sky-200 text-sky-500 cursor-not-allowed'
+                          : doc.enabled
+                          ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 cursor-pointer'
+                          : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-500 cursor-pointer'
+                      }`}
+                      title={isIndexing ? '后台索引中' : doc.enabled ? '点击禁用该文档参与检索' : '点击启用该文档参与检索'}
+                    >
+                      {isIndexing ? '索引中' : doc.enabled ? '已启用' : '已停用'}
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -194,7 +315,8 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
                 </div>
               </div>
             </div>
-          ))}
+            )
+          })}
         </div>
       )}
 

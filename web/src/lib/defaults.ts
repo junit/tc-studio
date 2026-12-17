@@ -15,7 +15,7 @@ export interface ServiceAppearanceMeta {
   iconName: 'message' | 'video' | 'cloud'
   badgeColor: string
   docUrl?: string
-  protocol?: 'rest' | 'api3'
+  protocol?: 'rest' | 'api3' | 'openapi'
   default_version?: string
   api_count?: number
 }

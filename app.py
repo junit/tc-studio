@@ -16,7 +16,7 @@ import threading
 import time
 import zipfile
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from typing import Any
+from typing import Any, Literal
 
 import openpyxl
 import anyio
@@ -31,6 +31,8 @@ from starlette.concurrency import run_in_threadpool
 from apis.agent import router as agent_router
 from apis.extensions import router as extensions_router
 from apis.mcp_server_routes import router as mcp_server_router, set_mcp_policy_refresh_hook
+from apis.openapi_routes import router as openapi_router
+from core.cloud_policy import redact_cloud_preview
 from core.mcp_server.policy import load_policy
 from core.mcp_server.server import build_mcp_server
 from core.runtime_context import runtime_auth_scope
@@ -314,6 +316,7 @@ app.add_middleware(
 app.include_router(agent_router)
 app.include_router(extensions_router)
 app.include_router(mcp_server_router)
+app.include_router(openapi_router)
 app.mount("/mcp", _mounted_mcp_asgi)
 
 # Both catalog operations rewrite files consumed by the shared registry. Keep
@@ -452,6 +455,7 @@ class EnvironmentItem(BaseModel):
     id: str | None = None
     name: str = "未命名环境"
     tag: str | None = "DEV"
+    visibility: Literal["tenant", "personal"] = "tenant"
     remark: str | None = ""
     # 腾讯云 IM 专属配置
     sdkappid: int = 0
@@ -679,8 +683,8 @@ _REDACTED = "<redacted>"
 
 
 def _redact_preview_credentials(preview_data: dict[str, Any]) -> dict[str, Any]:
-    """非管理员 dry-run 输出中抹去可复用的签名凭证（UserSig / TC3 Authorization）。"""
-    redacted = dict(preview_data)
+    """非管理员 dry-run 输出中抹去可复用的签名凭证（UserSig / TC3 Authorization / OpenAPI Key）。"""
+    redacted = redact_cloud_preview(dict(preview_data))
     preview_url = str(redacted.get("preview_url") or "")
     if preview_url:
         redacted["preview_url"] = _USERSIG_PATTERN.sub(rf"\g<1>{_REDACTED}", preview_url)

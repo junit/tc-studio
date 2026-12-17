@@ -39,7 +39,7 @@ def get_input_value(input_data: dict[str, Any], canonical: str, aliases: list[st
     return None
 
 
-from core.service_registry import default_version_for_service, is_rest_protocol
+from core.service_registry import default_version_for_service, is_openapi_protocol, is_rest_protocol
 
 
 class Field:
@@ -92,7 +92,12 @@ class Field:
 class BaseTimApi:
     api_id: str = ""
     name: str = ""
-    service_type: str = "im"  # "im" 或 "live" 等 API 3.0 云服务标识
+    service_type: str = "im"  # "im" 或 "live" 等 API 3.0 / openapi 云服务标识
+    protocol: str = ""
+    http_method: str = ""
+    path_template: str = ""
+    param_locations: dict[str, str] = {}
+    access_level: str | None = None
     category: str = "通用"
     subcategory: str = ""
     path: list[str] = []
@@ -190,6 +195,7 @@ class BaseTimApi:
                 continue
             if (
                 not is_rest_protocol(service_type)
+                and not is_openapi_protocol(self)
                 and known_field_names
                 and not (k in known_field_names or (isinstance(k, str) and k[:1].isupper()))
             ):
@@ -199,18 +205,25 @@ class BaseTimApi:
 
     def to_metadata(self) -> dict:
         service_type = getattr(self, "service_type", "im") or "im"
-        rest_proto = is_rest_protocol(service_type)
-        if rest_proto:
+        openapi_proto = getattr(self, "protocol", "") == "openapi"
+        rest_proto = False if openapi_proto else is_rest_protocol(service_type)
+        if openapi_proto:
+            full_cmd = self.command
+            resolved_version = getattr(self, "version", "") or "1.0.0"
+        elif rest_proto:
             full_cmd = (
                 f"v4/{self.service_name}/{self.command}"
                 if self.service_name and not self.command.startswith("v4/")
                 else self.command
             )
+            resolved_version = getattr(self, "version", "") or default_version_for_service(
+                self.service_name or service_type
+            )
         else:
             full_cmd = self.command
-        resolved_version = getattr(self, "version", "") or default_version_for_service(
-            self.service_name or service_type
-        )
+            resolved_version = getattr(self, "version", "") or default_version_for_service(
+                self.service_name or service_type
+            )
 
         meta = {
             "api_id": self.api_id,
@@ -227,7 +240,7 @@ class BaseTimApi:
             "version": resolved_version,
             "endpoint": getattr(self, "endpoint", "") or (
                 f"{self.service_name or service_type}.tencentcloudapi.com"
-                if not rest_proto
+                if (not rest_proto and not openapi_proto)
                 else ""
             ),
             "doc_url": self.doc_url,
@@ -235,6 +248,13 @@ class BaseTimApi:
             "fields": [f.to_dict() for f in self.fields],
             "sample_payload": self.sample_payload
         }
+        if openapi_proto:
+            meta["protocol"] = "openapi"
+            meta["http_method"] = getattr(self, "http_method", "")
+            meta["path_template"] = getattr(self, "path_template", "")
+            meta["param_locations"] = dict(getattr(self, "param_locations", {}) or {})
+        if getattr(self, "access_level", None) is not None:
+            meta["access_level"] = self.access_level
         if getattr(self, "risk_level", None) is not None:
             meta["risk_level"] = self.risk_level
         if getattr(self, "is_destructive", None) is not None:

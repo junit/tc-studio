@@ -61,8 +61,7 @@ def resolve_direct_tool_apis(policy: CloudMcpPolicy) -> list[Any]:
     from core.registry import registry
 
     registry.discover()
-    with registry._lock:
-        ordered = list(registry._ordered_apis)
+    ordered = registry.iter_apis()
     matched: list[Any] = []
     seen_ids: set[str] = set()
     for api in ordered:
@@ -83,8 +82,7 @@ def summarize_policy_coverage(policy: CloudMcpPolicy) -> dict[str, Any]:
     from core.registry import registry
 
     registry.discover()
-    with registry._lock:
-        ordered = list(registry._ordered_apis)
+    ordered = registry.iter_apis()
     total = 0
     allowed_count = 0
     by_level: dict[str, dict[str, int]] = {

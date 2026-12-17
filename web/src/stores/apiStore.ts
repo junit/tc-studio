@@ -37,6 +37,10 @@ export interface ApiMeta {
   doc_url: string
   description: string
   is_high_risk?: boolean
+  protocol?: string
+  http_method?: string
+  path_template?: string
+  access_level?: string
   fields: ApiField[]
   sample_payload: Record<string, any>
 }
@@ -62,7 +66,7 @@ export interface CloudService {
   iconName: 'message' | 'video' | 'cloud'
   badgeColor: string
   docUrl?: string
-  protocol?: 'rest' | 'api3'
+  protocol?: 'rest' | 'api3' | 'openapi'
   default_version?: string
   api_count?: number
 }

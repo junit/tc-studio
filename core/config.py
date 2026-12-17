@@ -25,6 +25,7 @@ _DEFAULT_CONFIG_PATH = os.path.abspath(
 CONFIG_PATH = os.path.abspath(
     get_env("CONFIG_PATH", default=_DEFAULT_CONFIG_PATH) or _DEFAULT_CONFIG_PATH
 )
+_INITIAL_CONFIG_PATH = CONFIG_PATH
 
 _config_lock = threading.RLock()
 _config_file_lock_state = threading.local()
@@ -88,6 +89,7 @@ DEFAULT_ENV = {
     "id": "env_default",
     "name": "示例开发环境",
     "tag": "DEV",
+    "visibility": "tenant",
     "remark": "请在「环境配置」中填入腾讯云控制台对应的 SDKAppID 和 SecretKey，或腾讯云 API 3.0 密钥",
     "sdkappid": DEFAULT_SDK_APP_ID,
     "secret_key": "YOUR_SECRET_KEY_HERE",
@@ -150,8 +152,38 @@ def is_secret_masked(secret: str) -> bool:
     return "*" in secret or "•" in secret or secret.startswith("...")
 
 
+def _use_vault_store() -> bool:
+    """Route credentials to the tenant-isolated SQLite Vault unless overridden for file tests."""
+    override = (get_env("ENV_STORE") or "").strip().lower()
+    if override == "vault":
+        return True
+    if override == "file":
+        return False
+
+    from .runtime_context import runtime_auth_scope
+
+    scope = runtime_auth_scope.get()
+    if scope.issuer or scope.tenant_id:
+        return True
+
+    if os.path.abspath(CONFIG_PATH) != os.path.abspath(_INITIAL_CONFIG_PATH):
+        return False
+    return True
+
+
+def _vault_store():
+    from .env_vault import EnvVaultStore
+
+    return EnvVaultStore()
+
+
 def load_raw_config() -> dict:
     """读取未经处理的原始配置"""
+    if _use_vault_store():
+        return _vault_store().load_raw(
+            legacy_config_path=CONFIG_PATH,
+            is_sensitive_fn=is_field_sensitive,
+        )
     with _config_lock:
         if os.path.exists(CONFIG_PATH):
             try:
@@ -192,6 +224,12 @@ def _normalize_loaded_config(raw: dict) -> dict:
 
 def load_config_for_write() -> dict:
     """Strictly load config before mutations; fail closed on corrupt JSON or read error."""
+    if _use_vault_store():
+        raw = _vault_store().load_raw(
+            legacy_config_path=CONFIG_PATH,
+            is_sensitive_fn=is_field_sensitive,
+        )
+        return _normalize_loaded_config(raw)
     with _config_lock:
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -269,27 +307,37 @@ def _write_config_unlocked(new_config: dict) -> dict:
 
 
 def save_config(new_config: dict) -> dict:
-    """持久化保存配置：进程锁 + 跨进程文件锁 + 原子替换。"""
-    with _config_transaction():
-        environments = new_config.get("environments", [])
-        if not isinstance(environments, list):
-            raise ValueError("environments 必须是列表")
-        for environment in environments:
-            if not isinstance(environment, dict):
-                raise ValueError("环境配置必须是对象")
-            environment["delay_sec"] = validate_delay_sec(
-                environment.get("delay_sec"),
-                default=DEFAULT_ENV["delay_sec"],
+    """持久化保存配置：Vault 模式写入 AES-GCM SQLite，文件模式使用文件锁原子替换。"""
+    environments = new_config.get("environments", [])
+    if not isinstance(environments, list):
+        raise ValueError("environments 必须是列表")
+    for environment in environments:
+        if not isinstance(environment, dict):
+            raise ValueError("环境配置必须是对象")
+        environment["delay_sec"] = validate_delay_sec(
+            environment.get("delay_sec"),
+            default=DEFAULT_ENV["delay_sec"],
+        )
+
+    if _use_vault_store():
+        with _config_lock:
+            return _vault_store().save_all(
+                new_config,
+                is_sensitive_fn=is_field_sensitive,
             )
+
+    with _config_transaction():
         return _write_config_unlocked(new_config)
 
 
 def get_environments_payload(mask: bool = True) -> dict:
     """获取所有环境列表与当前活动环境（支持密钥脱敏与泛化安全检查）"""
+    using_vault = _use_vault_store()
     cfg = load_config()
     envs = []
     for e in cfg["environments"]:
         item = dict(e)
+        item.setdefault("visibility", "tenant")
         # 输出前端需要的固定字段布尔标识
         item["has_secret"] = bool(item.get("secret_key"))
         item["has_tc_secret"] = bool(item.get("tc_secret_key"))
@@ -309,11 +357,22 @@ def get_environments_payload(mask: bool = True) -> dict:
         "active_env_id": cfg["active_env_id"],
         "active_env": active_env,
         "environments": envs,
+        "storage_backend": "vault" if using_vault else "file",
+        "vault_encrypted": using_vault,
     }
 
 
 def switch_environment(env_id: str) -> dict:
     """切换当前活动环境"""
+    if _use_vault_store():
+        with _config_lock:
+            _vault_store().switch_environment(
+                env_id,
+                legacy_config_path=CONFIG_PATH,
+                is_sensitive_fn=is_field_sensitive,
+            )
+            return get_environments_payload(mask=True)
+
     with _config_transaction():
         cfg = load_config_for_write()
         target_env = next((e for e in cfg["environments"] if e.get("id") == env_id), None)
@@ -331,6 +390,24 @@ def save_environment(env_data: dict) -> dict:
     关键安全特性：如果提交的敏感密钥为空或为脱敏掩码（包含星号），则保留原真实密钥不变！
     全面支持动态扩展属性，杜绝新业务字段被覆盖或丢弃。
     """
+    if _use_vault_store():
+        with _config_lock:
+            saved_id = _vault_store().save_environment(
+                env_data,
+                default_env=DEFAULT_ENV,
+                validate_delay_fn=validate_delay_sec,
+                is_sensitive_fn=is_field_sensitive,
+                is_masked_fn=is_secret_masked,
+                legacy_config_path=CONFIG_PATH,
+            )
+            payload = get_environments_payload(mask=True)
+            saved_env = next((e for e in payload["environments"] if e.get("id") == saved_id), None)
+            return {
+                **payload,
+                "saved_env": saved_env,
+                "saved_id": saved_id,
+            }
+
     with _config_transaction():
         cfg = load_config_for_write()
         env_id = env_data.get("id")
@@ -388,6 +465,15 @@ def save_environment(env_data: dict) -> dict:
 
 def delete_environment(env_id: str) -> dict:
     """删除环境（至少保留一个环境）"""
+    if _use_vault_store():
+        with _config_lock:
+            _vault_store().delete_environment(
+                env_id,
+                legacy_config_path=CONFIG_PATH,
+                is_sensitive_fn=is_field_sensitive,
+            )
+            return get_environments_payload(mask=True)
+
     with _config_transaction():
         cfg = load_config_for_write()
         if len(cfg["environments"]) <= 1:

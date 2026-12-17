@@ -26,6 +26,7 @@ import {
   Video,
   MessageSquare,
   Cloud,
+  Lock,
 } from 'lucide-react'
 import { getServiceDotClass, DEFAULT_TIM_DOMAIN, DEFAULT_TC_REGION } from '@/lib/defaults'
 import { Button } from '@/components/ui/button'
@@ -36,6 +37,7 @@ import { useConfigStore, Environment } from '@/stores/configStore'
 import { useApiStore, CLOUD_SERVICES } from '@/stores/apiStore'
 import { getTagBadgeStyle } from '@/components/common/Header'
 import { McpServerSettingsCard } from './McpServerSettingsCard'
+import { OpenApiServicesCard } from './OpenApiServicesCard'
 
 const PRESET_TAGS = ['PROD', 'DEV', 'TEST', 'STAGE', 'PRE']
 
@@ -216,6 +218,7 @@ export const SettingsPanel: React.FC = () => {
     environments,
     activeEnvId,
     activeEnv,
+    vaultEncrypted,
     isLoading,
     isSaving,
     isTesting,
@@ -229,6 +232,7 @@ export const SettingsPanel: React.FC = () => {
 
   const { showToast, activeServiceId, setActiveServiceId, cloudServices } = useApiStore()
   const availableServices = (cloudServices && cloudServices.length > 0) ? cloudServices : CLOUD_SERVICES
+  const cloudCredentialServices = availableServices.filter((s) => s.protocol !== 'openapi')
 
   const [selectedEnvId, setSelectedEnvId] = useState<string>('')
   const [formData, setFormData] = useState<Environment | null>(null)
@@ -251,17 +255,17 @@ export const SettingsPanel: React.FC = () => {
     setFormData((prev) => (prev ? updater(prev) : prev))
     setIsDirty(true)
   }
-  // 当前正在配置的服务选项卡（默认与全局顶部选中的服务严格联动）
+  // 当前正在配置的服务选项卡（默认与全局顶部选中的腾讯云服务联动）
   const [activeServiceTab, setActiveServiceTab] = useState<string>(activeServiceId || 'im')
-  const currentTabService = availableServices.find((s) => s.id === activeServiceTab) || availableServices[0]
-  const [settingsSubView, setSettingsSubView] = useState<'environments' | 'mcp_server'>('environments')
+  const currentTabService = cloudCredentialServices.find((s) => s.id === activeServiceTab) || cloudCredentialServices[0] || availableServices[0]
+  const [settingsSubView, setSettingsSubView] = useState<'environments' | 'openapi_services' | 'mcp_server'>('environments')
 
-  // 当全局服务切换时，配置面板自动同步切换对应视图
+  // 当全局服务切换为内置云服务时，配置面板自动同步切换对应视图
   useEffect(() => {
-    if (activeServiceId) {
+    if (activeServiceId && cloudCredentialServices.some((s) => s.id === activeServiceId)) {
       setActiveServiceTab(activeServiceId)
     }
-  }, [activeServiceId])
+  }, [activeServiceId, cloudServices])
 
   const handleSwitchServiceTab = (serviceId: string) => {
     setActiveServiceTab(serviceId)
@@ -394,6 +398,7 @@ export const SettingsPanel: React.FC = () => {
       id: '',
       name: `新环境 ${environments.length + 1}`,
       tag: 'DEV',
+      visibility: 'tenant',
       remark: '新创建的环境配置',
       sdkappid: 0,
       secret_key: '',
@@ -567,6 +572,18 @@ export const SettingsPanel: React.FC = () => {
           </button>
           <button
             type="button"
+            onClick={() => setSettingsSubView('openapi_services')}
+            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              settingsSubView === 'openapi_services'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Globe className="h-3.5 w-3.5" />
+            内部服务导入 (OpenAPI)
+          </button>
+          <button
+            type="button"
             onClick={() => setSettingsSubView('mcp_server')}
             className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
               settingsSubView === 'mcp_server'
@@ -581,13 +598,19 @@ export const SettingsPanel: React.FC = () => {
         <span className="hidden sm:inline text-[11px] text-slate-500 dark:text-slate-400">
           {settingsSubView === 'mcp_server'
             ? '脱离内置智能体运行纯云能力 MCP 网关，控制只读 / 写权限与 API 白名单'
-            : '管理运行环境、多云服务密钥、默认环境与签名测试'}
+            : settingsSubView === 'openapi_services'
+              ? '一键导入 OpenAPI 3.0 / 3.1 内部 HTTP 服务并自动接入风控审批与 MCP'
+              : '管理运行环境、多云服务密钥、默认环境与签名测试'}
         </span>
       </div>
 
       {settingsSubView === 'mcp_server' ? (
         <div className="flex-1 overflow-y-auto">
           <McpServerSettingsCard />
+        </div>
+      ) : settingsSubView === 'openapi_services' ? (
+        <div className="flex-1 overflow-y-auto">
+          <OpenApiServicesCard />
         </div>
       ) : (
       /* Main Two-Column Layout */
@@ -600,6 +623,15 @@ export const SettingsPanel: React.FC = () => {
               <span className="text-[10px] font-mono bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 px-1.5 py-0.5 rounded-full font-semibold">
                 {environments.length}
               </span>
+              {vaultEncrypted && (
+                <span
+                  title="凭据已按租户/个人作用域经 AES-GCM 加密持久化在 SQLite Vault"
+                  className="inline-flex items-center gap-0.5 text-[10px] font-medium bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800 px-1.5 py-0.5 rounded-full"
+                >
+                  <Lock className="h-2.5 w-2.5" />
+                  加密隔离
+                </span>
+              )}
             </div>
             <Button
               size="sm"
@@ -959,16 +991,46 @@ export const SettingsPanel: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                      环境备注与用途说明 (Remark)
-                    </label>
-                    <Input
-                      value={formData.remark}
-                      onChange={(e) => setFormData({ ...formData, remark: e.target.value })}
-                      placeholder="例如: 腾讯云即时通信 IM 正式生产集群，仅运维团队管理员操作"
-                      className="bg-white dark:bg-slate-800 text-xs"
-                    />
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-end">
+                    <div className="lg:col-span-2 space-y-1.5">
+                      <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        环境备注与用途说明 (Remark)
+                      </label>
+                      <Input
+                        value={formData.remark}
+                        onChange={(e) => setFormData({ ...formData, remark: e.target.value })}
+                        placeholder="例如: 腾讯云即时通信 IM 正式生产集群，仅运维团队管理员操作"
+                        className="bg-white dark:bg-slate-800 text-xs"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        可见范围
+                      </label>
+                      <div className="flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-0.5 h-9">
+                        {([
+                          { value: 'tenant', label: '团队共享' },
+                          { value: 'personal', label: '仅自己可见' },
+                        ] as const).map((opt) => {
+                          const currentVis = formData.visibility || 'tenant'
+                          const active = currentVis === opt.value
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() => updateFormData((prev) => ({ ...prev, visibility: opt.value }))}
+                              className={`flex-1 h-full rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 shadow-2xs'
+                                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
                   </div>
                 </CardContent>
               </Card>
@@ -976,7 +1038,7 @@ export const SettingsPanel: React.FC = () => {
               {/* 服务凭据专属切换栏 (动态由 SSoT 云服务清单驱动，支持多业务自由扩展) */}
               <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 p-3 flex flex-col xl:flex-row xl:items-center justify-between gap-3 shadow-2xs">
                 <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-white dark:bg-slate-800 border border-slate-200/80 dark:border-slate-750 shadow-2xs">
-                  {availableServices.map((srv) => {
+                  {cloudCredentialServices.map((srv) => {
                     const isTabActive = activeServiceTab === srv.id
                     const isConfigured = srv.protocol === 'rest'
                       ? Boolean(formData.sdkappid && formData.secret_key)

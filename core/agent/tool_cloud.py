@@ -406,7 +406,7 @@ class CloudSearchApisTool(Tool):
         query = (keyword or "").lower().strip()
         service_name = (service or "all").lower().strip()
         matches = []
-        for api in registry._ordered_apis:
+        for api in registry.iter_apis():
             service_type = getattr(api, "service_type", "im") or "im"
             if service_name and service_name != "all" and service_type != service_name:
                 continue

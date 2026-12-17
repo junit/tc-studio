@@ -15,7 +15,7 @@ class ServiceDescriptor:
     short_name: str
     tag: str
     description: str
-    protocol: Literal["rest", "api3"] = "api3"
+    protocol: Literal["rest", "api3", "openapi"] = "api3"
     default_version: str = ""
     doc_url: str = ""
     icon_name: Literal["message", "video", "cloud"] = "cloud"
@@ -173,6 +173,30 @@ def service_id_for_catalog_filename(filename: str) -> str:
 def is_rest_protocol(service_id: str | None) -> bool:
     """Return True when the given service uses proprietary REST signing (IM v4)."""
     return get_service_descriptor(service_id).protocol == "rest"
+
+
+def is_openapi_protocol(service_or_meta: Any) -> bool:
+    """Return True when an API metadata object or registered service descriptor uses OpenAPI."""
+    if service_or_meta is None:
+        return False
+    if not isinstance(service_or_meta, str):
+        proto = str(getattr(service_or_meta, "protocol", "") or "").strip().lower()
+        if proto:
+            return proto == "openapi"
+        service_id = getattr(service_or_meta, "service_type", None)
+    else:
+        service_id = service_or_meta
+    normalized = str(service_id or "").strip().lower()
+    if not normalized:
+        return False
+    if normalized in SERVICE_DESCRIPTOR_MAP:
+        return SERVICE_DESCRIPTOR_MAP[normalized].protocol == "openapi"
+    try:
+        from core.openapi_store import OpenApiServiceStore
+
+        return OpenApiServiceStore().get_service(normalized, include_catalog=False) is not None
+    except Exception:
+        return False
 
 
 def default_version_for_service(service_id: str | None) -> str:

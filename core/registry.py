@@ -24,6 +24,11 @@ class DynamicTimApi(BaseTimApi):
     def __init__(self, data: dict):
         self.api_id = data.get("api_id", "")
         self.service_type = data.get("service_type", "im")
+        self.protocol = data.get("protocol", "")
+        self.http_method = data.get("http_method", "")
+        self.path_template = data.get("path_template", "")
+        self.param_locations = dict(data.get("param_locations") or {})
+        self.access_level = data.get("access_level")
         self.doc_id = data.get("doc_id", 0)
         self.name = data.get("name", "")
         self.category = data.get("category", "")
@@ -65,6 +70,10 @@ class ApiRegistry:
         self._discovered = False
         self._lock = threading.RLock()
         self._catalog_signature: tuple[tuple[str, int, int], ...] = ()
+        self._openapi_cache: dict[
+            tuple[str, str, str],
+            tuple[tuple[str, str, str, int, float], dict[str, BaseTimApi], list[BaseTimApi], list[dict]],
+        ] = {}
 
     @staticmethod
     def _catalog_sources() -> dict[str, str]:
@@ -281,6 +290,82 @@ class ApiRegistry:
         self._discovered = True
         self._catalog_signature = self._read_catalog_signature()
 
+    def _openapi_overlay(self) -> tuple[dict[str, BaseTimApi], list[BaseTimApi], list[dict]]:
+        """Load tenant-scoped OpenAPI endpoints & service definitions without cross-tenant leakage."""
+        try:
+            from core.openapi_store import OpenApiServiceStore
+            from core.runtime_context import runtime_auth_scope
+
+            scope = runtime_auth_scope.get()
+            store = OpenApiServiceStore()
+            stamp = store.scope_version_stamp(scope)
+        except Exception:
+            return {}, [], []
+
+        cache_key = (stamp[0], stamp[1], stamp[2])
+        with self._lock:
+            cached = self._openapi_cache.get(cache_key)
+            if cached is not None and cached[0] == stamp:
+                return cached[1], cached[2], cached[3]
+
+        rows = store.list_services(scope, include_catalog=True)
+        lookup: dict[str, BaseTimApi] = {}
+        ordered: list[BaseTimApi] = []
+        service_defs: list[dict] = []
+
+        def _bind_local(key: Optional[str], inst: BaseTimApi) -> None:
+            if not key:
+                return
+            s = str(key).strip()
+            if not s:
+                return
+            lookup[s] = inst
+            lookup[s.lower()] = inst
+
+        for svc in rows:
+            sid = str(svc.get("service_id") or "").strip().lower()
+            catalog = svc.get("catalog") or []
+            if not sid:
+                continue
+            service_defs.append(
+                {
+                    "id": sid,
+                    "name": svc.get("name") or sid.upper(),
+                    "short_name": svc.get("short_name") or sid.upper(),
+                    "tag": sid.upper()[:10],
+                    "description": svc.get("description") or f"OpenAPI 3.0 内部服务: {svc.get('name')}",
+                    "protocol": "openapi",
+                    "default_version": "",
+                    "doc_url": svc.get("spec_url") or "",
+                    "icon_name": "cloud",
+                    "badge_color": "purple",
+                    "api_count": len(catalog),
+                    "base_url": svc.get("base_url") or "",
+                }
+            )
+            for item in catalog:
+                if not isinstance(item, dict):
+                    continue
+                enriched = {
+                    **item,
+                    "service_type": sid,
+                    "service_name": sid,
+                    "protocol": "openapi",
+                }
+                inst = DynamicTimApi(enriched)
+                ordered.append(inst)
+                _bind_local(inst.api_id, inst)
+                _bind_local(inst.command, inst)
+                _bind_local(inst.action, inst)
+                _bind_local(inst.name, inst)
+                if inst.command:
+                    _bind_local(f"{sid}/{inst.command}", inst)
+                    _bind_local(f"{sid}_{inst.command}", inst)
+
+        with self._lock:
+            self._openapi_cache[cache_key] = (stamp, lookup, ordered, service_defs)
+        return lookup, ordered, service_defs
+
     def get_api(self, api_id: str) -> Optional[BaseTimApi]:
         self.discover()
         if not api_id:
@@ -288,7 +373,19 @@ class ApiRegistry:
         clean = str(api_id).strip()
         with self._lock:
             apis = self._apis
-        found = apis.get(clean) or apis.get(clean.lower())
+        oa_lookup, _, oa_services = self._openapi_overlay()
+        oa_service_ids = {str(s["id"]).lower() for s in oa_services}
+        lower_clean = clean.lower()
+        # Prefer explicit service-qualified OpenAPI matches when targeting an OpenAPI service
+        if any(
+            lower_clean.startswith(f"{sid}_") or lower_clean.startswith(f"{sid}/")
+            for sid in oa_service_ids
+        ):
+            found = oa_lookup.get(clean) or oa_lookup.get(lower_clean)
+            if found:
+                return found
+
+        found = apis.get(clean) or apis.get(lower_clean)
         if found:
             return found
         if clean.startswith("v4/"):
@@ -299,18 +396,29 @@ class ApiRegistry:
             found = apis.get(f"v4/{clean}") or apis.get(f"v4/{clean}".lower())
             if found:
                 return found
-        return None
+        return oa_lookup.get(clean) or oa_lookup.get(lower_clean)
 
-    def list_apis(self, service_type: Optional[str] = None) -> List[dict]:
+    def iter_apis(self, service_type: Optional[str] = None) -> List[BaseTimApi]:
+        """Return ordered API instances for built-in services plus caller tenant's OpenAPI services."""
         self.discover()
         with self._lock:
             ordered = list(self._ordered_apis)
+        _, oa_ordered, _ = self._openapi_overlay()
+        combined = ordered + oa_ordered
         if service_type:
-            return [api.to_metadata() for api in ordered if getattr(api, "service_type", "im") == service_type]
-        return [api.to_metadata() for api in ordered]
+            target = str(service_type).strip().lower()
+            return [
+                api
+                for api in combined
+                if (getattr(api, "service_type", "im") or "im").lower() == target
+            ]
+        return combined
+
+    def list_apis(self, service_type: Optional[str] = None) -> List[dict]:
+        return [api.to_metadata() for api in self.iter_apis(service_type=service_type)]
 
     def list_services(self) -> List[dict]:
-        """统计并返回已注册的腾讯云产品服务列表（含 IM、云直播及任意未来扩展服务）"""
+        """统计并返回已注册的腾讯云产品服务列表（含 IM、云直播、OpenAPI 内部服务及任意未来扩展服务）"""
         self.discover()
         with self._lock:
             ordered = list(self._ordered_apis)
@@ -330,19 +438,23 @@ class ApiRegistry:
             if st not in seen_services:
                 service_defs.append(get_service_descriptor(st).to_service_dict(api_count=count))
 
+        _, _, oa_services = self._openapi_overlay()
+        service_defs.extend(oa_services)
+
         return service_defs
 
     def get_services_summary(self) -> dict:
         """获取当前注册表中所有业务与接口的动态统计摘要 (SSoT 单点真实源，防止提示词与UI硬编码)"""
         self.discover()
-        total_apis = len(self._ordered_apis)
         services = self.list_services()
+        _, oa_ordered, _ = self._openapi_overlay()
+        total_apis = len(self._ordered_apis) + len(oa_ordered)
         parts = [f"{s.get('name', s.get('id'))} ({s.get('api_count', 0)} 项)" for s in services]
         service_names = [s.get('name', s.get('id')) for s in services]
 
         breakdown_text = "、".join(parts) if parts else f"共 {total_apis} 项"
         prompt_text = (
-            f"腾讯云多业务全量云接口（动态聚合 {len(services)} 大服务体系、共计 {total_apis} 项官方接口，"
+            f"腾讯云与内部多业务全量接口（动态聚合 {len(services)} 大服务体系、共计 {total_apis} 项接口，"
             f"当前已加载 {breakdown_text}，支持即插即用任意扩展更多业务）"
         )
 
@@ -362,6 +474,7 @@ class ApiRegistry:
             self._ordered_apis = shadow._ordered_apis
             self._discovered = True
             self._catalog_signature = shadow._catalog_signature
+            self._openapi_cache.clear()
 
 
 registry = ApiRegistry()

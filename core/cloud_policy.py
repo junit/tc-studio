@@ -78,6 +78,14 @@ _UNSAFE_TARGET_CHARS = ("%", "?", "#", "@", "\\", " ", "\t", "\r", "\n")
 _USERSIG_MASK_RE = re.compile(r"([?&]usersig=)([^&\"'\s\\]+)")
 _SIGNATURE_MASK_RE = re.compile(r"(Signature=)([^\"',\s]+)")
 _CREDENTIAL_MASK_RE = re.compile(r"(Credential=)([^/\s,\"']+)")
+_QUERY_SECRET_MASK_RE = re.compile(
+    r"([?&](?:api_key|apikey|token|access_token|secret)=)([^&\"'\s\\]+)",
+    re.IGNORECASE,
+)
+_HEADER_SECRET_LINE_RE = re.compile(
+    r'(-H\s*["\']?(?:Authorization|X-API-Key|X-Api-Key|Api-Key)\s*:\s*)([^"\']*)(["\']?)',
+    re.IGNORECASE,
+)
 
 
 def _clean_str_list(value: Any, *, lowercase: bool = False) -> list[str]:
@@ -151,17 +159,22 @@ def resolve_cloud_api(target_name: str, service: str | None = None) -> Any | Non
 
 def classify_api_access(target_name: str, api_meta: Any | None = None) -> AccessLevel:
     """Classify a cloud API into read, write, or high_risk using lexical tokens."""
-    if api_meta is not None:
-        declared = str(getattr(api_meta, "access_level", "") or "").strip().lower()
-        if declared in {"read", "write", "high_risk"}:
-            return declared  # type: ignore[return-value]
-        if getattr(api_meta, "is_read_only", None) is True and not is_high_risk_api(
-            target_name, api_meta
-        ):
-            return "read"
+    declared = (
+        str(getattr(api_meta, "access_level", "") or "").strip().lower()
+        if api_meta is not None
+        else ""
+    )
+    if declared == "high_risk":
+        return "high_risk"
 
     if is_high_risk_api(target_name, api_meta):
         return "high_risk"
+
+    if api_meta is not None:
+        if declared in {"read", "write"}:
+            return declared  # type: ignore[return-value]
+        if getattr(api_meta, "is_read_only", None) is True:
+            return "read"
 
     # Fail closed for unregistered or unresolvable endpoints.
     if api_meta is None:
@@ -357,23 +370,33 @@ def evaluate_api_access(
 
 
 def redact_cloud_preview(preview: dict[str, Any]) -> dict[str, Any]:
-    """Strip live signatures, credentials, and UserSig tokens from preview payloads."""
+    """Strip live signatures, credentials, API keys, and UserSig tokens from preview payloads."""
     sanitized = dict(preview)
     for key in ("preview_url", "curl_command"):
         val = sanitized.get(key)
         if isinstance(val, str):
             val = _USERSIG_MASK_RE.sub(r"\1<redacted>", val)
+            val = _QUERY_SECRET_MASK_RE.sub(r"\1<redacted>", val)
             val = _SIGNATURE_MASK_RE.sub(r"\1<redacted>", val)
             val = _CREDENTIAL_MASK_RE.sub(r"\1<redacted>", val)
+            val = _HEADER_SECRET_LINE_RE.sub(r"\1<redacted>\3", val)
             sanitized[key] = val
     headers = sanitized.get("headers")
     if isinstance(headers, dict):
         clean_headers = dict(headers)
-        auth = clean_headers.get("Authorization")
-        if isinstance(auth, str):
-            auth = _SIGNATURE_MASK_RE.sub(r"\1<redacted>", auth)
-            auth = _CREDENTIAL_MASK_RE.sub(r"\1<redacted>", auth)
-            clean_headers["Authorization"] = auth
+        for h_name in list(clean_headers):
+            lower = str(h_name).lower()
+            if lower in {"authorization", "x-api-key", "api-key"} or any(
+                suffix in lower for suffix in ("token", "secret", "key", "auth")
+            ):
+                if lower == "authorization" and isinstance(clean_headers[h_name], str):
+                    auth = _SIGNATURE_MASK_RE.sub(r"\1<redacted>", clean_headers[h_name])
+                    auth = _CREDENTIAL_MASK_RE.sub(r"\1<redacted>", auth)
+                    if auth == clean_headers[h_name]:
+                        auth = "<redacted>"
+                    clean_headers[h_name] = auth
+                else:
+                    clean_headers[h_name] = "<redacted>"
         sanitized["headers"] = clean_headers
     return sanitized
 

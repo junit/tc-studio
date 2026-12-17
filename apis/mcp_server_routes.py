@@ -166,8 +166,7 @@ def preview_mcp_server_policy(
     allowed_sample: list[dict[str, str]] = []
     blocked_sample: list[dict[str, str]] = []
 
-    with registry._lock:
-        ordered = list(registry._ordered_apis)
+    ordered = registry.iter_apis()
 
     for api in ordered:
         aid = str(getattr(api, "api_id", "") or "")

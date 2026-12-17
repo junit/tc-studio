@@ -15,7 +15,8 @@ from .config import (
     DEFAULT_TIM_DOMAIN,
     load_config,
 )
-from .service_registry import default_version_for_service, is_rest_protocol
+from .openapi_client import OpenApiClient
+from .service_registry import default_version_for_service, is_openapi_protocol, is_rest_protocol
 from .tim_client import TimClient
 from .tc3_client import TencentCloudApi3Client
 
@@ -25,6 +26,7 @@ class UniversalCloudClient:
         self._custom_config = config
         self.tim_client = TimClient(config)
         self.tc3_client = TencentCloudApi3Client(config)
+        self.openapi_client = OpenApiClient()
 
     @property
     def config(self) -> dict:
@@ -48,6 +50,9 @@ class UniversalCloudClient:
         统一调用接口：自动根据 api_meta.service_type 选择相应驱动
         """
         service_type = getattr(api_meta, "service_type", "im") or "im"
+
+        if is_openapi_protocol(api_meta):
+            return self.openapi_client.invoke(api_meta, payload, timeout=timeout)
 
         if is_rest_protocol(service_type):
             # 腾讯云 IM 专有体系 (v4 REST + UserSig)
@@ -80,6 +85,9 @@ class UniversalCloudClient:
         统一预览模式生成器 (返回 cURL、请求头与预览地址)
         """
         service_type = getattr(api_meta, "service_type", "im") or "im"
+
+        if is_openapi_protocol(api_meta):
+            return self.openapi_client.generate_preview(api_meta, payload)
 
         if is_rest_protocol(service_type):
             from urllib.parse import quote
@@ -145,6 +153,8 @@ class UniversalCloudClient:
     def test_connection(self, service: str = "im") -> dict:
         """根据 service 类型动态路由到相应驱动执行连通性测试"""
         service_norm = str(service or "im").lower()
+        if is_openapi_protocol(service_norm):
+            return self.openapi_client.test_connection(service_norm)
         if service_norm in ("im", "tim"):
             return self.tim_client.test_connection()
         else:

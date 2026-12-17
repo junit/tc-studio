@@ -6,6 +6,7 @@ export interface Environment {
   id: string
   name: string
   tag: string
+  visibility?: 'tenant' | 'personal'
   remark: string
   sdkappid: number
   secret_key: string
@@ -45,6 +46,8 @@ interface ConfigState {
   activeEnvId: string
   activeEnv: Environment | null
   config: TimConfig
+  storageBackend: 'vault' | 'file'
+  vaultEncrypted: boolean
   isLoading: boolean
   isSaving: boolean
   isTesting: boolean
@@ -66,6 +69,8 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
   environments: [],
   activeEnvId: '',
   activeEnv: null,
+  storageBackend: 'vault',
+  vaultEncrypted: true,
   config: {
     sdkappid: 0,
     secret_key: '',
@@ -84,11 +89,13 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       const res = await fetch('/api/environments')
       const json = await res.json()
       if (json.status === 'success' && json.data) {
-        const { active_env_id, active_env, environments } = json.data
+        const { active_env_id, active_env, environments, storage_backend, vault_encrypted } = json.data
         set({
           environments: environments || [],
           activeEnvId: active_env_id || '',
           activeEnv: active_env || null,
+          storageBackend: storage_backend || 'vault',
+          vaultEncrypted: vault_encrypted !== undefined ? Boolean(vault_encrypted) : true,
           config: active_env ? {
             sdkappid: active_env.sdkappid,
             secret_key: active_env.secret_key,

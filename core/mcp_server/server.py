@@ -244,8 +244,9 @@ class CloudMcpGateway:
         q_tokens = tokenize_for_relevance(q) if q else set()
 
         scored: list[tuple[float, dict[str, Any]]] = []
-        with registry._lock:
-            ordered = list(registry._ordered_apis)
+        ordered = registry.iter_apis(
+            service_type=(service_filter if service_filter and service_filter != "all" else None)
+        )
 
         for api in ordered:
             st = str(getattr(api, "service_type", "im") or "im").lower()

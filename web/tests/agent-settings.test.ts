@@ -356,3 +356,19 @@ test('a hung request times out and explicitly reports uncertain server state', a
   context.mock.timers.tick(30000)
   await assertion
 })
+
+test('summary_model_name and topic_idle_timeout_minutes validate bounds and trigger dirty saves', async () => {
+  const { options, writes } = fixture()
+  options.model.summary_model_name = 'x'.repeat(257)
+  await assert.rejects(saveSettings(options), SettingsValidationError)
+
+  options.model.summary_model_name = 'deepseek-lite'
+  options.model.topic_idle_timeout_minutes = 10081
+  await assert.rejects(saveSettings(options), SettingsValidationError)
+
+  options.model.topic_idle_timeout_minutes = 180
+  await saveSettings(options)
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].body.summary_model_name, 'deepseek-lite')
+  assert.equal(writes[0].body.topic_idle_timeout_minutes, 180)
+})

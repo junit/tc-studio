@@ -419,6 +419,8 @@ def context_archive(job):
 
 
 async def docker_command(args, *, input=None, output=False):
+    from .stdio import docker_client_environment
+
     docker = shutil.which("docker")
     if not docker:
         raise BuildFailure("部署未安装 Docker 客户端")
@@ -427,6 +429,7 @@ async def docker_command(args, *, input=None, output=False):
         input=input,
         stdout=-1 if output else -3,
         stderr=-3,
+        env=docker_client_environment(),
         check=False,
     )
     if result.returncode:
@@ -508,9 +511,12 @@ async def build_package(store, builds, job):
                 ["cp", "--archive", "-", name + ":/opt/"], input=context_archive(job)
             )
             result = None
+            from .stdio import docker_client_environment
+
             process = await anyio.open_process(
                 [shutil.which("docker"), "start", "--attach", "--interactive", name],
                 stderr=-3,
+                env=docker_client_environment(),
             )
             async with process:
                 buffer = b""

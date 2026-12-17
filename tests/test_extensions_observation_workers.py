@@ -9,6 +9,8 @@ import anyio
 import httpx2
 import pytest
 
+pytestmark = pytest.mark.slow
+
 from core.extensions.mcp_runtime import definition_digest
 from core.extensions.observation_store import McpObservations
 from tests.test_extensions_mcp import peer, extensions, identity  # noqa: F401 -- imported pytest fixtures

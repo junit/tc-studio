@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react'
 import { downloadWithAuth } from '@/lib/auth'
+import { extractApiError } from '@/lib/http'
 import type { BotFileItem } from './drawer/types'
 
 interface UseAgentFilesOptions {
@@ -65,7 +66,7 @@ export function useAgentFiles({
         fetchBotFiles(botId, requestEpoch)
         loadBotDetails(botId, requestEpoch)
       } else {
-        showToast({ type: 'error', message: '删除文件失败' })
+        showToast({ type: 'error', message: await extractApiError(response, '删除文件失败') })
       }
     } catch {
       if (isCurrentBotRequest(botId, requestEpoch)) {
@@ -95,7 +96,7 @@ export function useAgentFiles({
         fetchBotFiles(botId, requestEpoch)
         loadBotDetails(botId, requestEpoch)
       } else {
-        showToast({ type: 'error', message: '清理失败' })
+        showToast({ type: 'error', message: await extractApiError(response, '清理失败') })
       }
     } catch {
       if (isCurrentBotRequest(botId, requestEpoch)) {

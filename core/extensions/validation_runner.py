@@ -106,19 +106,24 @@ def validate_cases(cases: list[dict]) -> list[dict]:
         raise ValueError("invalid_validation_cases") from None
 
 
-def runtime_fingerprint() -> dict:
-    """Fingerprint actual policy sources, live allowlists, limits and Python."""
+def _python_source_digest(paths: tuple[tuple[str, Path], ...]) -> bytes:
     digest = hashlib.sha256()
-    sources = {
-        "tools": Path(tools.__file__),
-        "sandbox_policy": Path(sandbox_policy.__file__),
-        "executor_transport": Path(executor_transport.__file__),
-        "contracts": Path(contracts.__file__),
-        "validation_runner": Path(__file__),
-    }
-    for name, source in sorted(sources.items()):
+    for name, source in paths:
         data = source.read_bytes()
         digest.update(name.encode() + b"\0" + str(len(data)).encode() + b"\0" + data)
+    return digest.digest()
+
+
+def runtime_fingerprint() -> dict:
+    """Fingerprint actual policy sources, live allowlists, limits and Python."""
+    sources = (
+        ("contracts", Path(contracts.__file__)),
+        ("executor_transport", Path(executor_transport.__file__)),
+        ("sandbox_policy", Path(sandbox_policy.__file__)),
+        ("tools", Path(tools.__file__)),
+        ("validation_runner", Path(__file__)),
+    )
+    digest = hashlib.sha256(_python_source_digest(sources))
     policy = {
         "imports": sorted(tools._SKILL_ALLOWED_IMPORTS),
         "attributes": {name: sorted(attrs) for name, attrs in tools._SAFE_MODULE_ATTRS.items()},

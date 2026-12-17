@@ -233,19 +233,20 @@ async def reap_expired_containers(store: ExtensionStore) -> int:
     docker = shutil.which("docker")
     if not docker:
         return 0
+    client_env = docker_client_environment()
     instance = hashlib.sha256(os.path.realpath(store.path).encode()).hexdigest()
     count = 0
     with anyio.move_on_after(15):
         listed = await anyio.run_process([
             docker, "ps", "-a", "--filter", "label=tc-studio.extension",
             "--filter", "label=tc-studio.instance=" + instance, "--format", "{{.Names}}",
-        ], stderr=-3, check=False)
+        ], stderr=-3, env=client_env, check=False)
         if listed.returncode:
             return 0
         for name in listed.stdout.decode().splitlines()[:256]:
             if not re.fullmatch(r"tc-studio-(?:(?:mcp|skill-package)-[0-9a-f]{32}|build-[0-9a-f]{16}-[0-9a-f]{32})", name):
                 continue
-            inspected = await anyio.run_process([docker, "inspect", name, "--format", "{{json .Config.Labels}}"], stderr=-3, check=False)
+            inspected = await anyio.run_process([docker, "inspect", name, "--format", "{{json .Config.Labels}}"], stderr=-3, env=client_env, check=False)
             if inspected.returncode:
                 continue
             try:
@@ -262,7 +263,7 @@ async def reap_expired_containers(store: ExtensionStore) -> int:
                                               (labels.get("tc-studio.build-id"), labels.get("tc-studio.build-lease"), labels.get("tc-studio.build-generation"), time.time())).fetchone() if exists else None
                 expired = expired or not live
             if labels.get("tc-studio.instance") == instance and labels.get("tc-studio.extension") in {"mcp", "skill_package", "build"} and expired:
-                removed = await anyio.run_process([docker, "rm", "-f", name], stdout=-3, stderr=-3, check=False)
+                removed = await anyio.run_process([docker, "rm", "-f", name], stdout=-3, stderr=-3, env=client_env, check=False)
                 count += removed.returncode == 0
     return count
 

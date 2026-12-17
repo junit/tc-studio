@@ -37,7 +37,9 @@ from .sandbox_policy import (
 )
 from .tool_cloud import (
     CloudCallTool,
+    CloudCommonSpecsTool,
     CloudGetDocTool,
+    CloudPreviewTool,
     CloudSearchApisTool,
     build_sandbox_scope,
 )
@@ -68,7 +70,9 @@ __all__ = [
     "AskUserTool",
     "CallAgentTool",
     "CloudCallTool",
+    "CloudCommonSpecsTool",
     "CloudGetDocTool",
+    "CloudPreviewTool",
     "CloudSearchApisTool",
     "CreateBotTool",
     "DeleteLearnedGuidelineTool",
@@ -299,16 +303,26 @@ _SKILL_BLOCKED_NAMES = frozenset({
     "__import__",
     "__builtins__",
     "breakpoint",
+    "classmethod",
     "compile",
     "delattr",
+    "dir",
     "eval",
     "exec",
+    "format",
     "getattr",
     "globals",
+    "hasattr",
     "help",
+    "id",
     "input",
     "locals",
+    "memoryview",
+    "object",
+    "property",
     "setattr",
+    "staticmethod",
+    "super",
     "vars",
 })
 _SKILL_BLOCKED_ATTRIBUTES = frozenset({
@@ -381,11 +395,15 @@ def _validate_skill_ast(code: str) -> None:
             or (node.id.startswith("_") and node.id != "__name__")
         ):
             raise ValueError(f"技能代码禁止使用危险内置函数 '{node.id}'")
+        elif isinstance(node, (ast.Match, ast.MatchClass)):
+            raise ValueError("技能代码禁止使用 match/case 模式匹配语法")
         elif isinstance(node, ast.Attribute):
             if isinstance(node.value, ast.Name) and node.value.id in imported_modules:
                 module = imported_modules[node.value.id]
                 if node.attr not in _SAFE_MODULE_ATTRS.get(module, set()):
                     raise ValueError(f"技能代码禁止访问模块属性 '{node.value.id}.{node.attr}'")
+            if node.attr in {"format", "format_map"}:
+                raise ValueError(f"技能代码禁止调用字符串格式化属性 '{node.attr}'")
             if node.attr in _SKILL_BLOCKED_ATTRIBUTES or (
                 node.attr.startswith("_") and node.attr != "__name__"
             ):
@@ -394,14 +412,44 @@ def _validate_skill_ast(code: str) -> None:
             raise ValueError(f"技能代码禁止调用危险内置函数 '{node.func.id}'")
 
 
+class _SafeTypeView:
+    """Expose only a value's class name without exposing the underlying class object."""
+
+    __slots__ = ("__name__",)
+
+    def __init__(self, name: str):
+        object.__setattr__(self, "__name__", name)
+
+    def __repr__(self) -> str:
+        return f"<type '{object.__getattribute__(self, '__name__')}'>"
+
+    def __str__(self) -> str:
+        return repr(self)
+
+    def __eq__(self, other: object) -> bool:
+        name = object.__getattribute__(self, "__name__")
+        if isinstance(other, _SafeTypeView):
+            return name == object.__getattribute__(other, "__name__")
+        if isinstance(other, type):
+            return name == other.__name__
+        return False
+
+
+def _safe_skill_type(*args):
+    if len(args) != 1:
+        raise TypeError("安全拦截：技能禁止使用多参数 type() 动态创建类")
+    return _SafeTypeView(type(args[0]).__name__)
+
+
 def _skill_safe_builtins() -> dict:
     import builtins
 
-    return {
+    safe = {
         name: value
         for name, value in builtins.__dict__.items()
-        if name not in _SKILL_BLOCKED_NAMES and name not in {"__import__", "open"} and not name.startswith("_")
+        if name not in _SKILL_BLOCKED_NAMES and name not in {"__import__", "open", "type"} and not name.startswith("_")
     }
+    return safe
 
 
 def _safe_rpc_value(value: Any) -> Any:
@@ -528,9 +576,26 @@ def _invoke_skill_callable(execute, args: dict, scope: dict):
     return execute(*positional, **keyword)
 
 
+def _scrub_worker_environment() -> None:
+    """Remove host secrets and control-plane config variables from skill workers."""
+    if multiprocessing.current_process().name == "MainProcess":
+        return
+    sensitive_tokens = ("KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTH")
+    for key in list(os.environ.keys()):
+        upper = key.upper()
+        if (
+            upper.startswith("TC_STUDIO_")
+            or upper.startswith("TIM_")
+            or upper.startswith("OIDC_")
+            or any(token in upper for token in sensitive_tokens)
+        ):
+            os.environ.pop(key, None)
+
+
 def _skill_worker_entry(conn, code: str, args: dict, function_names: list, constants: dict, cloud_enabled: bool):
     """Execute a skill in a killable worker with only RPC-backed capabilities."""
     try:
+        _scrub_worker_environment()
         with suppress(Exception):
             import resource
             for limit_name, values in (
@@ -553,6 +618,7 @@ def _skill_worker_entry(conn, code: str, args: dict, function_names: list, const
 
         safe_builtins = _skill_safe_builtins()
         safe_builtins["__import__"] = safe_import
+        safe_builtins["type"] = _safe_skill_type
         scope = {
             "__builtins__": safe_builtins,
             "args": args,
@@ -766,7 +832,7 @@ class PythonScriptRunner:
             parent_conn.close()
 
         if timed_out:
-            return {"success": False, "error": "执行技能超时，隔离进程已终止（超过 25 秒限制）"}
+            return {"success": False, "error": f"执行技能超时，隔离进程已终止（超过 {_SKILL_TIMEOUT_SECONDS:g} 秒限制）"}
         if not result_message:
             return {"success": False, "error": "技能隔离进程异常退出"}
         if result_message.get("ok"):
@@ -1107,19 +1173,27 @@ class CallAgentTool(Tool):
                     target_bot = bot_manager.get_bot(b_id)
                     break
 
-        # 4. 语义核心关键词/领域匹配 (自然语言口语化称谓如 "风控", "巡检", "管理员", "投研", "运维")
+        # 4. 跨语种分词相关性匹配 (复用 context_assembly 分词能力，要求正向词汇重合)
         if not target_bot and len(clean_name) >= 2:
-            keywords = ["风控", "安全", "巡检", "监控", "管理", "对账", "投研", "研报", "运维", "测试", "客服"]
-            matched_kws = [k for k in keywords if k in clean_name]
-            for kw in matched_kws:
+            from .context_assembly import tokenize_for_relevance
+
+            q_tokens = tokenize_for_relevance(clean_name)
+            if q_tokens:
+                best_bot = None
+                best_score = 0.0
                 for b in all_bots:
-                    b_name = b.get("name", "")
-                    b_desc = b.get("description", "")
-                    if kw in b_name or kw in b_desc:
-                        target_bot = bot_manager.get_bot(b.get("id", ""))
-                        break
-                if target_bot:
-                    break
+                    if b.get("id") == bot_id:
+                        continue
+                    candidate_text = f"{b.get('id', '')} {b.get('name', '')} {b.get('description', '')}"
+                    overlap = q_tokens & tokenize_for_relevance(candidate_text)
+                    if not overlap or not any(len(tok) >= 2 for tok in overlap):
+                        continue
+                    score = sum(2.0 if len(tok) >= 2 else 0.25 for tok in overlap)
+                    if score > best_score:
+                        best_score = score
+                        best_bot = b
+                if best_bot and best_score >= 1.0:
+                    target_bot = bot_manager.get_bot(best_bot.get("id", ""))
 
         if not target_bot:
             available = ", ".join([f"【{b.get('name', '')}】" for b in all_bots])

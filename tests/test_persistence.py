@@ -678,3 +678,63 @@ def test_audit_metadata_redacts_credentials(tmp_path):
     assert payload["secret_key"] == "[redacted]"
     assert payload["nested"]["Authorization"] == "[redacted]"
     assert payload["count"] == 2
+
+
+def test_expired_paused_lease_reconciles_and_reserved_recovery_preserves_env(tmp_path, monkeypatch):
+    import core.config as config_module
+    import core.task_runner as task_runner_module
+
+    database = tmp_path / "tim.sqlite3"
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "active_env_id": "env_b",
+                "environments": [
+                    {"id": "env_a", "name": "A", "sdkappid": 111, "secret_key": "k_a"},
+                    {"id": "env_b", "name": "B", "sdkappid": 222, "secret_key": "k_b"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_module, "CONFIG_PATH", str(cfg_path))
+    monkeypatch.setattr(task_runner_module, "IDEMPOTENCY_DB_PATH", str(database))
+
+    store = task_runner_module.SqliteTaskStore(str(database))
+    store.create_batch_task(
+        {
+            "task_id": "paused-expired",
+            "api_id": "c2c_msg_send",
+            "status": "PAUSED",
+            "total": 1,
+            "items_json": '[{"id":"1"}]',
+            "worker_id": "w1",
+            "lease_until": 1.0,
+        }
+    )
+    reconciled = store.get_batch_task("paused-expired")
+    assert reconciled is not None
+    assert reconciled["status"] == "UNKNOWN"
+
+    # list_batch_tasks omits heavy items_json by default.
+    listed = store.list_batch_tasks(include_all=True)
+    assert listed and "items_json" not in listed[0]
+
+    # RESERVED recovery must bind to recorded environment_id, not active_env_id.
+    store.create_batch_task(
+        {
+            "task_id": "reserved-env-a",
+            "api_id": "c2c_msg_send",
+            "status": "RESERVED",
+            "total": 1,
+            "items_json": '[{"id":"1"}]',
+            "environment_id": "env_a",
+            "delay_sec": 0.35,
+        }
+    )
+    runner = task_runner_module.TaskRunner()
+    hydrated = runner.get_task("reserved-env-a")
+    assert hydrated is not None
+    assert hydrated.config_snapshot["id"] == "env_a"
+    assert hydrated.delay_sec == 0.35

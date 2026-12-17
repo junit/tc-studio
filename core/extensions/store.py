@@ -744,16 +744,18 @@ class ExtensionStore:
                 (asset_id, version_id),
             ).fetchone():
                 raise ExtensionConflict("该技能版本仍被安装使用，不能归档")
-            connection.execute("DELETE FROM extension_package_run_pins WHERE expires_at<=?", (time.time(),))
+            now = time.time()
+            connection.execute("DELETE FROM extension_package_run_pins WHERE expires_at<=?", (now,))
             if connection.execute(
                 "SELECT 1 FROM extension_package_run_pins WHERE version_id=? LIMIT 1", (version_id,),
             ).fetchone():
                 raise ExtensionConflict("该技能包版本仍被在途任务固定，不能归档")
             if connection.execute(
                 "SELECT 1 FROM extension_jobs WHERE asset_id=? AND state IN ('queued','running','reconnecting') "
+                "AND NOT (operation='validation' AND lease_until IS NOT NULL AND lease_until<=?) "
                 "AND (json_extract(payload_json,'$.version_id')=? OR json_extract(payload_json,'$.target.version_id')=? "
                 "OR json_extract(payload_json,'$.digest')=?) LIMIT 1",
-                (asset_id, version_id, version_id, row["digest"]),
+                (asset_id, now, version_id, version_id, row["digest"]),
             ).fetchone():
                 raise ExtensionConflict("该技能版本仍被活动任务固定，不能归档")
             connection.execute("DELETE FROM extension_versions WHERE id=? AND asset_id=?", (version_id, asset_id))

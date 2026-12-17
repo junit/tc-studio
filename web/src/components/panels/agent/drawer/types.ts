@@ -60,6 +60,8 @@ export interface LLMConfigData {
   max_steps?: number
   context_budget?: number
   max_context_turns?: number
+  summary_model_name?: string
+  topic_idle_timeout_minutes?: number
 }
 
 export interface BotSummary {
@@ -68,6 +70,11 @@ export interface BotSummary {
   avatar: string
   description: string
   base_prompt: string
+  is_builtin?: boolean
+  is_default?: boolean
+  readonly_definition?: boolean
+  can_create_bots?: boolean
+  service_scope?: string
   learned_guidelines: LearnedGuideline[]
   script_skills_count: number
   memories_count: number
@@ -109,4 +116,7 @@ export interface HierarchicalMemoryData {
   runtime_variables: Record<string, string>
   total_history_count: number
   assembled_task_prompt: string
+  active_topic_id?: string | null
+  compaction_mode?: string
+  static_system_prompt_chars?: number
 }

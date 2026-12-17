@@ -43,8 +43,7 @@ class _ModelPolicy:
             # Match the model guard's public-address rule. Revalidating a
             # rewritten numeric URL would incorrectly give an untrusted DNS
             # name the local-host or literal-CIDR exception of that new URL.
-            if any(address.is_private or address.is_loopback or address.is_link_local or address.is_reserved
-                   or address.is_multicast or address.is_unspecified for address in addresses):
+            if any(guard._is_blocked_public_address(address) for address in addresses):
                 raise guard.UnsafeModelUrlError("禁止访问内网、环回、链路本地或保留地址")
 
     def check_resolved(self, url, address=None):
@@ -127,23 +126,15 @@ class ConfiguredSampler:
         self.getter = getter
         self.config = getter().model_dump()
         self.digest = hashlib.sha256(encode(self.config).encode()).digest()
-        from core.agent.constants import PROVIDER_DEFAULTS
-        provider = (self.config.get("provider") or "deepseek").lower()
-        defaults = PROVIDER_DEFAULTS.get(provider, {})
-        self.model = (self.config.get("model_name") or "").strip() or defaults.get("default_model", "deepseek-chat")
-        self.base_url = (self.config.get("base_url") or "").strip() or defaults.get("base_url")
-        if self.base_url:
-            self.base_url = self.base_url.rstrip("/")
-            if provider == "ollama" and not self.base_url.endswith("/v1"):
-                self.base_url += "/v1"
-            elif provider == "qwen" and self.base_url in {
-                "https://dashscope.aliyuncs.com", "https://dashscope.aliyuncs.com/compatible-mode",
-            }:
-                # Only expand known legacy endpoints; preserve regional/custom URLs.
-                self.base_url = defaults["base_url"]
-        self.key = (self.config.get("api_key") or "").strip()
-        if not self.key and provider == "ollama":
-            self.key = "ollama"
+        from core.agent.providers import resolve_provider_connection
+
+        _provider, self.base_url, self.model, self.key = resolve_provider_connection(
+            self.config.get("provider"),
+            self.config.get("base_url"),
+            self.config.get("model_name"),
+            self.config.get("api_key"),
+            allow_localhost_no_key=False,
+        )
         if not self.key or not self.base_url or not isinstance(self.model, str) or not 1 <= len(self.model) <= 128 or any(ord(c) < 32 for c in self.model):
             raise ExtensionPermissionError("尚未配置可用于此请求的模型")
 

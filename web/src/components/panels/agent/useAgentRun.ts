@@ -20,6 +20,39 @@ import { executionStatus } from './runUtils'
 
 type ActiveRunsMap = Record<string, ActiveRunSummary>
 
+function applyChunkDeltaToMessage(
+  msg: ChatMessage,
+  thoughtDelta: string,
+  contentDelta: string,
+): ChatMessage {
+  const updated: ChatMessage = { ...msg }
+  if (thoughtDelta) {
+    updated.thought = (updated.thought || '') + thoughtDelta
+    if (!contentDelta) updated.streamStatus = 'thinking'
+  }
+  if (contentDelta) {
+    let text = contentDelta
+    updated.streamStatus = 'answering'
+    if (updated.codeBlocks) {
+      updated.codeBlocks = updated.codeBlocks.map((code) =>
+        code.status === 'running' ? { ...code, status: 'success' as const } : code
+      )
+    }
+    if (text.includes('<think>')) {
+      const thinkMatch = text.match(/<think>([\s\S]*?)(?:<\/think>|$)/i)
+      if (thinkMatch) {
+        const extracted = thinkMatch[1].trim()
+        if (extracted) {
+          updated.thought = (updated.thought ? updated.thought + '\n\n' : '') + extracted
+        }
+        text = text.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '').trim()
+      }
+    }
+    updated.content = (updated.content || '') + text
+  }
+  return updated
+}
+
 interface UseAgentRunOptions {
   abortControllerRef: MutableRefObject<AbortController | null>
   requestEpochRef: MutableRefObject<number>
@@ -87,6 +120,48 @@ export function useAgentRun({
     let terminalFailed = false
     let streamRunId = expectedRunId
     let replacedRun = false
+    let pendingThoughtDelta = ''
+    let pendingContentDelta = ''
+    let rafHandle: number | ReturnType<typeof setTimeout> | null = null
+
+    const cancelScheduledFlush = () => {
+      if (rafHandle === null) return
+      if (typeof cancelAnimationFrame === 'function' && typeof rafHandle === 'number') {
+        cancelAnimationFrame(rafHandle)
+      } else if (typeof clearTimeout === 'function') {
+        clearTimeout(rafHandle as ReturnType<typeof setTimeout>)
+      }
+      rafHandle = null
+    }
+
+    const flushPendingChunks = () => {
+      cancelScheduledFlush()
+      if (!pendingThoughtDelta && !pendingContentDelta) return
+      const thoughtDelta = pendingThoughtDelta
+      const contentDelta = pendingContentDelta
+      pendingThoughtDelta = ''
+      pendingContentDelta = ''
+      setMessages((prev) =>
+        prev.map((msg) => (msg.id === assistantMsgId ? applyChunkDeltaToMessage(msg, thoughtDelta, contentDelta) : msg))
+      )
+    }
+
+    const scheduleChunkFlush = () => {
+      if (rafHandle !== null) return
+      if (typeof requestAnimationFrame === 'function') {
+        rafHandle = requestAnimationFrame(() => {
+          rafHandle = null
+          flushPendingChunks()
+        })
+      } else if (typeof setTimeout === 'function') {
+        rafHandle = setTimeout(() => {
+          rafHandle = null
+          flushPendingChunks()
+        }, 16)
+      } else {
+        flushPendingChunks()
+      }
+    }
 
     if (!body) throw new Error('无法读取响应流')
 
@@ -106,6 +181,25 @@ export function useAgentRun({
             }
             streamRunId = payload.run_id
           }
+          if (currentEvent === 'thought_chunk') {
+            const delta = payload.delta || ''
+            if (delta) {
+              pendingThoughtDelta += delta
+              scheduleChunkFlush()
+            }
+            continue
+          }
+          if (currentEvent === 'chunk') {
+            const delta = payload.delta || ''
+            if (delta) {
+              pendingContentDelta += delta
+              scheduleChunkFlush()
+            }
+            continue
+          }
+
+          flushPendingChunks()
+
           const terminalStatus = currentEvent === 'sync' ? payload.status : currentEvent
           const isTerminalEvent = terminalStatus === 'done' || terminalStatus === 'error' || terminalStatus === 'stopped'
           if (isTerminalEvent) {
@@ -135,6 +229,9 @@ export function useAgentRun({
                   start_time: payload.start_time,
                   current_step: payload.current_step || 1,
                   user_message: payload.user_message || prev[botId]?.user_message || '',
+                  pending_approval: payload.pending_approval !== undefined
+                    ? payload.pending_approval
+                    : prev[botId]?.pending_approval,
                   pending_question: receiveQuestion(payload.pending_question) ?? undefined,
                 },
               }
@@ -213,12 +310,6 @@ export function useAgentRun({
                   updated.streamStatus = run.status === 'error' ? 'error' : 'done'
                   updated.questionCards = closePendingQuestions(updated.questionCards, run.status === 'stopped' ? 'cancelled' : 'closed')
                 }
-              } else if (currentEvent === 'thought_chunk') {
-                const delta = payload.delta || ''
-                if (delta) {
-                  updated.thought = (updated.thought || '') + delta
-                  updated.streamStatus = 'thinking'
-                }
               } else if (currentEvent === 'thought') {
                 const clean = (payload.content || '').trim()
                 if (clean) {
@@ -246,7 +337,12 @@ export function useAgentRun({
                 const status = executionStatus(payload.status)
                 const existingLogs = [...(updated.executionLogs || [])]
                 const logIndex = existingLogs.findIndex((log) => (log.step || 1) === stepNum)
-                const logItem = { step: stepNum, output: payload.output || '', status }
+                const logItem = {
+                  step: stepNum,
+                  output: payload.output || '',
+                  status,
+                  ...(typeof payload.kind === 'string' ? { kind: payload.kind } : {}),
+                }
                 if (logIndex >= 0) {
                   existingLogs[logIndex] = logItem
                 } else {
@@ -279,6 +375,8 @@ export function useAgentRun({
                   updated.pendingApproval = {
                     ...updated.pendingApproval,
                     decision: payload.decision,
+                    durable: payload.durable ?? updated.pendingApproval.durable,
+                    expires_at: payload.expires_at ?? updated.pendingApproval.expires_at,
                   }
                 }
                 if (payload.decision === 'approve') {
@@ -304,8 +402,8 @@ export function useAgentRun({
                     code.status === 'running' ? { ...code, status: 'success' as const } : code
                   )
                 }
-              } else if (currentEvent === 'chunk' || currentEvent === 'message') {
-                let text = currentEvent === 'chunk' ? (payload.delta || '') : (payload.content || '')
+              } else if (currentEvent === 'message') {
+                let text = payload.content || ''
                 updated.streamStatus = 'answering'
                 if (updated.codeBlocks) {
                   updated.codeBlocks = updated.codeBlocks.map((code) =>
@@ -322,11 +420,7 @@ export function useAgentRun({
                     text = text.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '').trim()
                   }
                 }
-                if (currentEvent === 'chunk') {
-                  updated.content = (updated.content || '') + text
-                } else {
-                  updated.content = text || updated.content
-                }
+                updated.content = text || updated.content
               } else if (currentEvent === 'done' || currentEvent === 'stopped') {
                 updated.isStreaming = false
                 if (typeof payload.message_id === 'string') {
@@ -369,8 +463,10 @@ export function useAgentRun({
         }
       }
     } finally {
+      cancelScheduledFlush()
       const isCurrentController = abortControllerRef.current === controller
       if (!isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken() || !isCurrentController) return
+      flushPendingChunks()
       if (isCurrentController) {
         setIsGenerating(false)
         abortControllerRef.current = null
@@ -652,33 +748,35 @@ export function useAgentRun({
             historyRetryTimerRef.current = null
             if (!isCurrentHistory()) return
             try {
-              const retryResponse = await fetch(`/api/agent/bots/${botId}/history`)
+              const retryResponse = await fetch(`/api/agent/bots/${botId}/history?limit=30`)
               const retryData = await retryResponse.json()
               if (isCurrentHistory() && retryResponse.ok && retryData.history
                 && retryData.history.length > initialMessages.length) {
-                setMessages(
-                  retryData.history.map((history: any) => ({
-                    id: history.id || `msg-${Math.random()}`,
-                    role: history.role,
-                    content: history.content,
-                    attachments: history.metadata?.attachments || [],
-                    thought: history.metadata?.thought || '',
-                    codeBlocks: (history.metadata?.code_blocks || []).map((code: any) => ({
-                      ...code,
-                      status: executionStatus(code.status),
-                    })),
-                    executionLogs: (history.metadata?.execution_logs || []).map((log: any) => ({
-                      ...log,
-                      status: executionStatus(log.status),
-                    })),
-                    toolCalls: history.metadata?.tool_calls || [],
-                    orchestrations: history.metadata?.orchestrations || [],
-                    metadata: history.metadata || {},
-                    timestamp: history.timestamp,
-                    isStreaming: false,
-                    streamStatus: 'done',
-                  }))
-                )
+                setHasMoreHistory(Boolean(retryData.has_more))
+                setTotalHistoryCount(retryData.total || retryData.history.length || 0)
+                const nextRetryMessages = retryData.history.map((history: any) => ({
+                  id: history.id || `msg-${Math.random()}`,
+                  role: history.role,
+                  content: history.content,
+                  attachments: history.metadata?.attachments || [],
+                  thought: history.metadata?.thought || '',
+                  codeBlocks: (history.metadata?.code_blocks || []).map((code: any) => ({
+                    ...code,
+                    status: executionStatus(code.status),
+                  })),
+                  executionLogs: (history.metadata?.execution_logs || []).map((log: any) => ({
+                    ...log,
+                    status: executionStatus(log.status),
+                  })),
+                  toolCalls: history.metadata?.tool_calls || [],
+                  orchestrations: history.metadata?.orchestrations || [],
+                  metadata: history.metadata || {},
+                  timestamp: history.timestamp,
+                  isStreaming: false,
+                  streamStatus: 'done' as const,
+                }))
+                revokeDetachedPreviewUrls(nextRetryMessages)
+                setMessages(nextRetryMessages)
                 requestAnimationFrame(() => {
                   if (messagesContainerRef.current) {
                     messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight

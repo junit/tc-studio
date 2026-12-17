@@ -9,6 +9,16 @@ services:
     environment:
       TC_STUDIO_APP_ENV: "${TC_STUDIO_APP_ENV:-production}"
       TC_STUDIO_AUTH_ENABLED: "${TC_STUDIO_AUTH_ENABLED:-true}"
+      OIDC_ISSUER_URL:
+      OIDC_CLIENT_ID:
+      OIDC_AUDIENCE:
+      OIDC_JWKS_URL:
+      TC_STUDIO_AUTH_REQUIRED_ROLE:
+      TC_STUDIO_OIDC_JWKS_TTL_SECONDS:
+      TC_STUDIO_ALLOW_INSECURE_LOCAL_AUTH:
+      TC_STUDIO_CORS_ALLOWED_ORIGINS:
+      TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS:
+      TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS:
       TC_STUDIO_DATABASE_URL: "sqlite:////var/lib/tc-studio/tc_studio.sqlite3"
       TC_STUDIO_CONFIG_PATH: "/var/lib/tc-studio/config.json"
       TC_STUDIO_DATA_DIR: "/var/lib/tc-studio/data"

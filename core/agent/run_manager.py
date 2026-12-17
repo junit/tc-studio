@@ -116,14 +116,18 @@ class AgentRun:
         tenant_id: str = "",
         command: Optional[Dict[str, Any]] = None,
         question_followup: Optional[Dict[str, Any]] = None,
+        db_path: Optional[str] = None,
+        original_prompt: Optional[str] = None,
     ):
         self.run_id = run_id
         self.bot_id = bot_id
         self.user_message = user_message
+        self.original_prompt = str(original_prompt or user_message or "")
         self.attachments = attachments or []
         self.skip_user_append = skip_user_append
         self.command = json.loads(json.dumps(command)) if command else None
         self.question_followup = json.loads(json.dumps(question_followup)) if question_followup else None
+        self.db_path = db_path
         self.user_id = user_id
         self.issuer = str(issuer or "")
         self.tenant_id = str(tenant_id or "")
@@ -176,11 +180,19 @@ class AgentRun:
 
     def request_stop(self):
         """请求中断执行"""
+        from .durable_approvals import SqliteDurableApprovalStore
+
         terminator = None
+        pending_durable_id = ""
         with self._commit_lock, self._lock:
             if self.status != "running":
                 return
             self._stop_requested = True
+            if self.pending_approval and (
+                self.pending_approval.get("durable")
+                or self.pending_approval.get("durable_supported")
+            ):
+                pending_durable_id = str(self.pending_approval.get("approval_id") or "")
             # Close cards and unfinished code in the same critical section
             # as the stop flag. Executor teardown may take time, and a
             # reconnect during that wait must already see a terminal snapshot.
@@ -194,6 +206,11 @@ class AgentRun:
             self._question_consumed = True
             self.pending_question = None
             terminator = self._execution_terminator
+        if pending_durable_id:
+            with suppress(Exception):
+                SqliteDurableApprovalStore(self.db_path).cancel_pending(
+                    pending_durable_id, reason="cancelled"
+                )
         if approval_event:
             approval_event.set()
         if question_event:
@@ -214,24 +231,73 @@ class AgentRun:
                 terminator()
 
     def request_approval(self, approval_data: Dict[str, Any]) -> str:
-        """挂起当前执行线程，向订阅者分发 approval_required 事件，等待用户授权或拒绝"""
+        """挂起当前执行线程，短等后未决议则自动转入 SQLite 持久异步等待。"""
+        from .durable_approvals import SqliteDurableApprovalStore, load_approval_policy
+
+        policy = load_approval_policy(
+            self.db_path, issuer=self.issuer, tenant_id=self.tenant_id
+        )
+        explicit_timeout = approval_data.get("timeout_seconds")
+        timeout_sec = (
+            float(explicit_timeout)
+            if explicit_timeout is not None
+            else float(policy.inline_wait_seconds)
+        )
+        durable_supported = bool(
+            approval_data.get("durable_supported") and approval_data.get("approval_id")
+        )
+        event_payload = dict(approval_data)
+        event_payload["timeout_seconds"] = timeout_sec
+        expires_at: float | None = None
+
         with self._lock:
             if self._stop_requested or self.status != "running":
                 return "rejected"
             if self.pending_approval is not None or self.pending_question is not None:
                 return "rejected"
+            context_snapshot = (self.content or self.thought or "")[:2000]
+            prompt_snapshot = (self.original_prompt or self.user_message or "")[:4096]
             event = threading.Event()
-            self.pending_approval = approval_data
+            if durable_supported:
+                stored = SqliteDurableApprovalStore(self.db_path).create_pending(
+                    approval_id=str(approval_data["approval_id"]),
+                    bot_id=self.bot_id,
+                    run_id=self.run_id,
+                    issuer=self.issuer,
+                    tenant_id=self.tenant_id,
+                    owner_subject=self.user_id,
+                    kind=str(approval_data.get("kind") or "cloud_api"),
+                    api_path=str(approval_data.get("api_path") or ""),
+                    api_id=str(approval_data.get("api_id") or ""),
+                    canonical_action=str(approval_data.get("canonical_action") or ""),
+                    service=str(approval_data.get("service") or ""),
+                    payload=(
+                        approval_data.get("payload")
+                        if isinstance(approval_data.get("payload"), dict)
+                        else {}
+                    ),
+                    environment_id=str(approval_data.get("environment_id") or ""),
+                    warning=str(approval_data.get("warning") or ""),
+                    target_summary=str(approval_data.get("target_summary") or ""),
+                    original_prompt=prompt_snapshot,
+                    context_summary=context_snapshot,
+                    ttl_hours=policy.ttl_hours,
+                )
+                expires_at = stored.get("expires_at")
+                event_payload["durable"] = True
+                event_payload["expires_at"] = expires_at
+                event_payload["ttl_hours"] = policy.ttl_hours
+                event_payload["status"] = "PENDING"
+            self.pending_approval = event_payload
             self._approval_decision = None
             self._approval_consumed = False
             self._approval_event = event
             self.stream_status = "waiting_approval"
 
         # 分发 approval_required 事件给前端
-        self.dispatch_event("approval_required", approval_data)
+        self.dispatch_event("approval_required", event_payload)
 
-        # 阻塞等待用户决策（最长等待 300 秒 = 5 分钟）
-        timeout_sec = approval_data.get("timeout_seconds", 300)
+        # 短等窗口内等待即时授权；超时后按 Option 2 转入持久化异步等待
         signaled = event.wait(timeout=timeout_sec)
 
         with self._lock:
@@ -245,18 +311,44 @@ class AgentRun:
             elif decision is None:
                 # A decision accepted before we reacquire the lock wins over
                 # an expired wait, just as it does for question responses.
-                decision = "rejected" if signaled else "timeout"
+                if signaled:
+                    decision = "rejected"
+                elif durable_supported:
+                    decision = "suspended"
+                else:
+                    decision = "timeout"
             if self.status == "running":
                 self.stream_status = "executing"
 
-        self.dispatch_event("approval_resolved", {
+        if durable_supported:
+            store = SqliteDurableApprovalStore(self.db_path)
+            approval_id = str(approval_data["approval_id"])
+            if decision == "suspended":
+                store.mark_suspended(approval_id)
+            elif decision in {"approve", "reject"}:
+                store.mark_inline_resolved(
+                    approval_id,
+                    decision=decision,
+                    decided_by=self.user_id,
+                    run_id=self.run_id,
+                )
+            else:
+                store.cancel_pending(approval_id, reason=decision or "cancelled")
+
+        resolved_payload: Dict[str, Any] = {
             "approval_id": approval_data.get("approval_id"),
-            "decision": decision
-        })
+            "decision": decision,
+        }
+        if durable_supported:
+            resolved_payload["durable"] = True
+            resolved_payload["expires_at"] = expires_at
+        self.dispatch_event("approval_resolved", resolved_payload)
         return decision
 
     def resolve_approval(self, approval_id: str, decision: str) -> bool:
         """接收用户在前端提交的决策 (approve 或 reject) 并唤醒工作线程"""
+        from .durable_approvals import SqliteDurableApprovalStore
+
         with self._lock:
             if (
                 self._stop_requested
@@ -269,6 +361,17 @@ class AgentRun:
             normalized_decision = decision.lower().strip()
             if normalized_decision not in {"approve", "reject"}:
                 return False
+            pending_durable = bool(
+                self.pending_approval.get("durable")
+                or self.pending_approval.get("durable_supported")
+            )
+            if pending_durable:
+                SqliteDurableApprovalStore(self.db_path).mark_inline_resolved(
+                    approval_id,
+                    decision=normalized_decision,
+                    decided_by=self.user_id,
+                    run_id=self.run_id,
+                )
             self._approval_decision = normalized_decision
             # Consume the pending approval before waking the worker.  A
             # concurrent/replayed request must not overwrite the first
@@ -785,7 +888,7 @@ class AgentRunManager:
 
     def stop_all_runs(self, bot_id: str) -> int:
         """Stop every active run for a BOT before its definition is deleted."""
-        stopped = 0
+        runs_to_stop: list[AgentRun] = []
         with self._lock:
             active_run_ids = {
                 run_id
@@ -795,12 +898,13 @@ class AgentRunManager:
             for run_id in active_run_ids:
                 run = self.runs.get(run_id)
                 if run and run.status == "running":
-                    run.request_stop()
-                    stopped += 1
+                    runs_to_stop.append(run)
             for key, run_id in list(self.active_bot_runs.items()):
                 if run_id in active_run_ids:
                     self.active_bot_runs.pop(key, None)
-        return stopped
+        for run in runs_to_stop:
+            run.request_stop()
+        return len(runs_to_stop)
 
     def start_run(
         self,
@@ -822,6 +926,7 @@ class AgentRunManager:
         """启动新的后台执行任务（若已有运行中的任务先中止旧任务）"""
         self._bot_manager = bot_manager
         guard = bot_manager._history_storage_lock(bot_id, user_id) if hasattr(bot_manager, "_history_storage_lock") else nullcontext()
+        old_run_to_stop: Optional[AgentRun] = None
         with guard, self._lock:
             self._evict_stale_runs_unlocked()
             old_run_id = self.active_bot_runs.get(
@@ -830,8 +935,9 @@ class AgentRunManager:
             if old_run_id and old_run_id in self.runs:
                 old_run = self.runs[old_run_id]
                 if old_run.status == "running":
-                    old_run.request_stop()
+                    old_run_to_stop = old_run
 
+            db_path = getattr(getattr(bot_manager, "metadata_store", None), "path", None)
             run_id = f"run_{bot_id}_{uuid.uuid4().hex}"
             run = AgentRun(
                 run_id,
@@ -847,11 +953,15 @@ class AgentRunManager:
                 tenant_id=tenant_id,
                 command=command,
                 question_followup=question_followup,
+                db_path=db_path,
             )
             self.runs[run_id] = run
             run.conversation_key = self._run_key(bot_id, user_id, issuer, tenant_id)
             run._scoped_conversation_key = True
             self.active_bot_runs[run.conversation_key] = run_id
+
+        if old_run_to_stop is not None:
+            old_run_to_stop.request_stop()
 
         worker = threading.Thread(
             target=self._execute_run_worker,
@@ -861,6 +971,196 @@ class AgentRunManager:
         )
         worker.start()
         return run
+
+    def resume_durable_approval(
+        self,
+        record: Dict[str, Any],
+        engine,
+        bot_manager,
+        *,
+        user_id: str = "local",
+        is_admin: bool = True,
+        is_operator: bool = True,
+        issuer: str = "",
+        tenant_id: str = "",
+        cloud_client_factory=None,
+    ) -> AgentRun:
+        """Deterministically execute an approved action and resume the assistant asynchronously."""
+        bot_id = str(record["bot_id"])
+        summary_label = str(record.get("api_id") or record.get("api_path") or "云接口")
+        prompt_summary = f"已批准挂起操作 {summary_label}（{record['approval_id']}），正在自动执行并续跑。"
+        self._bot_manager = bot_manager
+        guard = (
+            bot_manager._history_storage_lock(bot_id, user_id)
+            if hasattr(bot_manager, "_history_storage_lock")
+            else nullcontext()
+        )
+        old_run_to_stop: Optional[AgentRun] = None
+        db_path = getattr(getattr(bot_manager, "metadata_store", None), "path", None)
+        with guard, self._lock:
+            self._evict_stale_runs_unlocked()
+            old_run_id = self.active_bot_runs.get(
+                self._run_key(bot_id, user_id, issuer, tenant_id)
+            )
+            if old_run_id and old_run_id in self.runs:
+                old_run = self.runs[old_run_id]
+                if old_run.status == "running":
+                    old_run_to_stop = old_run
+
+            run_id = f"run_{bot_id}_{uuid.uuid4().hex}"
+            run = AgentRun(
+                run_id,
+                bot_id,
+                prompt_summary,
+                skip_user_append=True,
+                user_id=user_id,
+                is_admin=is_admin,
+                is_operator=is_operator,
+                issuer=issuer,
+                tenant_id=tenant_id,
+                db_path=db_path,
+                original_prompt=str(record.get("original_prompt") or ""),
+            )
+            self.runs[run_id] = run
+            run.conversation_key = self._run_key(bot_id, user_id, issuer, tenant_id)
+            run._scoped_conversation_key = True
+            self.active_bot_runs[run.conversation_key] = run_id
+
+        if old_run_to_stop is not None:
+            old_run_to_stop.request_stop()
+
+        worker = threading.Thread(
+            target=self._execute_resumed_approval_worker,
+            args=(run, engine, bot_manager, dict(record), cloud_client_factory),
+            daemon=True,
+            name=f"ResumeWorker-{run_id}",
+        )
+        worker.start()
+        return run
+
+    def _execute_resumed_approval_worker(
+        self,
+        run: AgentRun,
+        engine,
+        bot_manager,
+        record: Dict[str, Any],
+        cloud_client_factory=None,
+    ):
+        """Run deterministic approved cloud call first, then wake engine to continue."""
+        from .durable_approvals import (
+            SqliteDurableApprovalStore,
+            execute_approved_cloud_action,
+        )
+
+        token = runtime_user_id.set(run.user_id)
+        scope_token = runtime_auth_scope.set(
+            AuthScope(
+                issuer=run.issuer,
+                tenant_id=run.tenant_id,
+                subject=run.user_id,
+            )
+        )
+        admin_token = runtime_is_admin.set(run.is_admin)
+        operator_token = runtime_is_operator.set(run.is_operator)
+        invocation_token = runtime_agent_invocation.set((run.run_id, run.bot_id))
+        root_bot_token = runtime_root_bot_id.set(run.bot_id)
+        stream_gen = None
+        store = SqliteDurableApprovalStore(run.db_path)
+        try:
+            if run.is_stopped:
+                store.mark_execution_result(
+                    record["approval_id"],
+                    status="CANCELLED",
+                    execution_result={"ok": False, "error": "任务已被人工中止，未执行该已批准动作"},
+                    resumed_run_id=run.run_id,
+                )
+                return
+            run.dispatch_event("status", {"status": "executing", "step": 1})
+            try:
+                exec_res = execute_approved_cloud_action(
+                    record,
+                    cloud_client_factory=cloud_client_factory,
+                    db_path=run.db_path,
+                    bot_manager=bot_manager,
+                )
+                store.mark_execution_result(
+                    record["approval_id"],
+                    status="EXECUTED" if exec_res.get("ok") else "FAILED",
+                    execution_result=exec_res,
+                    resumed_run_id=run.run_id,
+                )
+            except Exception as exc:
+                exec_res = {"ok": False, "error": str(exc)}
+                store.mark_execution_result(
+                    record["approval_id"],
+                    status="FAILED",
+                    execution_result=exec_res,
+                    resumed_run_id=run.run_id,
+                )
+
+            if engine is None:
+                run.dispatch_event(
+                    "message",
+                    {"content": f"已完成批准动作执行：{json.dumps(exec_res, ensure_ascii=False, default=str)}"},
+                )
+                run.dispatch_event("done", {"status": "done"})
+                return
+
+            exec_json = json.dumps(exec_res, ensure_ascii=False, default=str)[:12000]
+            continuation_prompt = (
+                f"【异步高危审批已获授权并完成确定性执行】\n"
+                f"- 审批单 ID：{record['approval_id']}\n"
+                f"- 原始任务目标：{record.get('original_prompt') or '执行高危云接口操作'}\n"
+                f"- 已执行接口：{record.get('api_id') or record.get('api_path')}（环境：{record.get('environment_id') or '默认环境'}）\n"
+                f"- 挂起前摘要：{record.get('context_summary') or '无'}\n"
+                f"- 真实执行结果 JSON：\n{exec_json}\n\n"
+                "请基于以上真实执行结果向用户清晰总结已完成的操作结果与影响，若原任务还有后续只读核查步骤请继续完成；切勿重复调用同一已执行的高危写接口。"
+            )
+            stream_gen = engine.run_agent_stream(
+                run.bot_id,
+                continuation_prompt,
+                skip_user_append=True,
+                stop_checker=lambda: run.is_stopped,
+                approval_requester=run.request_approval,
+                question_requester=run.request_question,
+                execution_controller=run.set_execution_terminator,
+                commit_guard=run.commit_guard,
+            )
+            for event_obj in stream_gen:
+                if run.is_stopped:
+                    break
+                evt_name = event_obj.get("event", "message")
+                run.dispatch_event(evt_name, event_obj.get("data", {}))
+                if evt_name in ("done", "error"):
+                    break
+        except Exception as e:
+            if not run.is_stopped:
+                run.dispatch_event("error", {"error": str(e)})
+                run.dispatch_event("done", {"status": "error"})
+        finally:
+            close_stream = getattr(stream_gen, "close", None)
+            if close_stream:
+                try:
+                    close_stream()
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Resumed approval cleanup failed for %s", run.run_id
+                    )
+            runtime_root_bot_id.reset(root_bot_token)
+            runtime_agent_invocation.reset(invocation_token)
+            runtime_is_admin.reset(admin_token)
+            runtime_is_operator.reset(operator_token)
+            runtime_user_id.reset(token)
+            runtime_auth_scope.reset(scope_token)
+            with run._lock:
+                needs_done = run.status == "running"
+            if needs_done:
+                run.dispatch_event("done", {"status": "done"})
+            with self._lock:
+                run_key = run.conversation_key
+                if self.active_bot_runs.get(run_key) == run.run_id:
+                    self.active_bot_runs.pop(run_key, None)
+                self._evict_stale_runs_unlocked()
 
     def _execute_run_worker(self, run: AgentRun, engine, bot_manager):
         """后台独立工作线程：执行 agent_engine 并持续分发事件"""

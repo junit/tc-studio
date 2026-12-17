@@ -8,7 +8,14 @@ import json
 import random
 from typing import Any, Optional
 
-from .config import load_config
+from .config import (
+    DEFAULT_ADMIN_USER,
+    DEFAULT_SDK_APP_ID,
+    DEFAULT_TC_REGION,
+    DEFAULT_TIM_DOMAIN,
+    load_config,
+)
+from .service_registry import default_version_for_service, is_rest_protocol
 from .tim_client import TimClient
 from .tc3_client import TencentCloudApi3Client
 
@@ -34,7 +41,7 @@ class UniversalCloudClient:
             cfg_ep = cfg.get("tc_endpoint")
 
         ep = meta_ep or cfg_ep or f"{service}.tencentcloudapi.com"
-        return str(ep).replace("https://", "").replace("http://", "").strip().rstrip("/")
+        return self.tc3_client.clean_endpoint(str(ep), service=service)
 
     def invoke_api(self, api_meta: Any, payload: dict, timeout: int = 15) -> dict:
         """
@@ -42,7 +49,7 @@ class UniversalCloudClient:
         """
         service_type = getattr(api_meta, "service_type", "im") or "im"
 
-        if service_type == "im":
+        if is_rest_protocol(service_type):
             # 腾讯云 IM 专有体系 (v4 REST + UserSig)
             return self.tim_client.invoke(
                 service_name=api_meta.service_name,
@@ -54,9 +61,9 @@ class UniversalCloudClient:
             # 腾讯云 API 3.0 体系 (云直播 live / TRTC / VOD 等)
             service = getattr(api_meta, "service_name", "") or service_type
             action = getattr(api_meta, "action", "") or api_meta.command
-            version = getattr(api_meta, "version", "2018-08-01")
+            version = getattr(api_meta, "version", "") or default_version_for_service(service)
             endpoint = self.resolve_endpoint(service, api_meta)
-            region = getattr(api_meta, "region", None) or self.config.get("tc_region", "ap-guangzhou")
+            region = getattr(api_meta, "region", None) or self.config.get("tc_region", DEFAULT_TC_REGION)
 
             return self.tc3_client.invoke(
                 service=service,
@@ -74,13 +81,13 @@ class UniversalCloudClient:
         """
         service_type = getattr(api_meta, "service_type", "im") or "im"
 
-        if service_type == "im":
+        if is_rest_protocol(service_type):
             from urllib.parse import quote
             from .tim_client import clean_tim_domain
 
-            sdkappid = self.config.get("sdkappid", 1400000000)
-            admin_user = self.config.get("admin_user", "administrator")
-            domain = clean_tim_domain(self.config.get("domain", "console.tim.qq.com"))
+            sdkappid = self.config.get("sdkappid", DEFAULT_SDK_APP_ID)
+            admin_user = self.config.get("admin_user", DEFAULT_ADMIN_USER)
+            domain = clean_tim_domain(self.config.get("domain", DEFAULT_TIM_DOMAIN))
             rand = random.randint(10000000, 99999999)
             usersig = "eJx1j...mock_usersig_for_preview"
             try:
@@ -105,7 +112,7 @@ class UniversalCloudClient:
             )
 
             return {
-                "service_type": "im",
+                "service_type": service_type,
                 "preview_url": preview_url,
                 "curl_command": curl_cmd,
                 "headers": {"Content-Type": "application/json;charset=utf-8"},
@@ -114,9 +121,9 @@ class UniversalCloudClient:
         else:
             service = getattr(api_meta, "service_name", "") or service_type
             action = getattr(api_meta, "action", "") or api_meta.command
-            version = getattr(api_meta, "version", "2018-08-01")
+            version = getattr(api_meta, "version", "") or default_version_for_service(service)
             endpoint = self.resolve_endpoint(service, api_meta)
-            region = getattr(api_meta, "region", None) or self.config.get("tc_region", "ap-guangzhou")
+            region = getattr(api_meta, "region", None) or self.config.get("tc_region", DEFAULT_TC_REGION)
 
             tc3_prev = self.tc3_client.generate_preview(
                 service=service,

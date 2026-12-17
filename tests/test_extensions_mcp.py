@@ -16,6 +16,8 @@ from mcp.client.auth.exceptions import OAuthFlowError
 from pydantic import BaseModel
 import pytest
 import pytest_asyncio
+
+pytestmark = pytest.mark.slow
 from starlette.responses import JSONResponse
 import uvicorn
 

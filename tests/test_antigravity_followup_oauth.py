@@ -9,6 +9,8 @@ import anyio
 import httpx2
 import pytest
 
+pytestmark = pytest.mark.slow
+
 from core.extensions.mcp_runtime import definition_digest
 from core.extensions.observation import McpObserver
 from core.extensions.config import McpConfig

@@ -9,6 +9,8 @@ import anyio
 import httpx2
 import pytest
 
+pytestmark = pytest.mark.slow
+
 from tests.test_extensions_admission_protocol import unreliable, prepared  # noqa: F401 -- pytest fixture
 from tests.test_extensions_mcp import extensions, identity  # noqa: F401 -- pytest fixtures
 from tests.test_extensions_observation_workers import _http_worker

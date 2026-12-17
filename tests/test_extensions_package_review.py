@@ -8,6 +8,8 @@ import zipfile
 
 import pytest
 
+pytestmark = pytest.mark.slow
+
 from core.extensions.bundles import (
     BundleStore, MAX_ARCHIVE, MAX_EXPANDED, MAX_MEMBER, MAX_MEMBERS, inspect_files, inspect_zip,
 )

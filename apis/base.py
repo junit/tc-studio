@@ -39,6 +39,9 @@ def get_input_value(input_data: dict[str, Any], canonical: str, aliases: list[st
     return None
 
 
+from core.service_registry import default_version_for_service, is_rest_protocol
+
+
 class Field:
     def __init__(
         self,
@@ -97,10 +100,12 @@ class BaseTimApi:
     service_name: str = ""
     command: str = ""
     action: str = ""
-    version: str = "2018-08-01"
+    version: str = ""
     endpoint: str = ""
     doc_url: str = ""
     description: str = ""
+    risk_level: str | None = None
+    is_destructive: bool | None = None
     fields: list[Field] = []
     sample_payload: dict[str, Any] = {}
 
@@ -110,13 +115,18 @@ class BaseTimApi:
         子类可按需覆盖此方法
         """
         payload = {}
+        consumed_keys: set[str] = set()
         for f in self.fields:
+            matched_key: str | None = None
             val = input_data.get(f.name)
+            if val is not None:
+                matched_key = f.name
             if val is None:
                 # 检查别名
                 for alias in f.aliases:
                     if alias in input_data and input_data[alias] is not None:
                         val = input_data[alias]
+                        matched_key = alias
                         break
 
             if val is None:
@@ -125,14 +135,25 @@ class BaseTimApi:
                 for k, v in input_data.items():
                     if k.lower().replace("_", "") == f_norm and v is not None:
                         val = v
+                        matched_key = k
                         break
 
+            if matched_key is not None:
+                consumed_keys.add(matched_key)
+
+            f_type = (f.type or "").lower()
+            if f_type in ("number", "int", "integer", "float", "double") and isinstance(val, str) and not val.strip():
+                if f.default is not None:
+                    payload[f.name] = f.default
+                continue
+
             if val is not None:
-                f_type = (f.type or "").lower()
                 if f_type in ("number", "int", "integer", "float", "double"):
                     if isinstance(val, str) and val.strip():
+                        raw_num = val.strip()
+                        unsigned = raw_num[1:] if raw_num[:1] in {"-", "+"} else raw_num
                         with suppress(ValueError, TypeError):
-                            val = int(val) if val.strip().lstrip("-").isdigit() else float(val)
+                            val = int(raw_num) if unsigned.isdigit() else float(raw_num)
                     if isinstance(val, float) and not math.isfinite(val):
                         raise ValueError(f"字段 {f.name} 必须是有限数值")
                 elif f_type in ("boolean", "bool"):
@@ -161,15 +182,25 @@ class BaseTimApi:
             elif f.default is not None:
                 payload[f.name] = f.default
 
-        # 如果 input_data 本身已经包含 sample_payload 结构，直接合并未匹配字段
+        # 合并未匹配的标准扩展字段，跳过已由别名/模糊匹配消费的原键以及内部/UI注解列
+        service_type = getattr(self, "service_type", "im") or "im"
+        known_field_names = {f.name for f in self.fields}
         for k, v in input_data.items():
-            if k not in payload and not k.startswith("_"):
-                payload[k] = v
+            if k in payload or k in consumed_keys or k.startswith("_"):
+                continue
+            if (
+                not is_rest_protocol(service_type)
+                and known_field_names
+                and not (k in known_field_names or (isinstance(k, str) and k[:1].isupper()))
+            ):
+                continue
+            payload[k] = v
         return payload
 
     def to_metadata(self) -> dict:
         service_type = getattr(self, "service_type", "im") or "im"
-        if service_type == "im":
+        rest_proto = is_rest_protocol(service_type)
+        if rest_proto:
             full_cmd = (
                 f"v4/{self.service_name}/{self.command}"
                 if self.service_name and not self.command.startswith("v4/")
@@ -177,8 +208,11 @@ class BaseTimApi:
             )
         else:
             full_cmd = self.command
+        resolved_version = getattr(self, "version", "") or default_version_for_service(
+            self.service_name or service_type
+        )
 
-        return {
+        meta = {
             "api_id": self.api_id,
             "service_type": service_type,
             "name": self.name,
@@ -190,10 +224,19 @@ class BaseTimApi:
             "command": full_cmd,
             "raw_command": self.command,
             "action": getattr(self, "action", "") or self.command,
-            "version": getattr(self, "version", "2018-08-01"),
-            "endpoint": getattr(self, "endpoint", "") or (f"{self.service_name or service_type}.tencentcloudapi.com" if service_type != "im" else ""),
+            "version": resolved_version,
+            "endpoint": getattr(self, "endpoint", "") or (
+                f"{self.service_name or service_type}.tencentcloudapi.com"
+                if not rest_proto
+                else ""
+            ),
             "doc_url": self.doc_url,
             "description": self.description,
             "fields": [f.to_dict() for f in self.fields],
             "sample_payload": self.sample_payload
         }
+        if getattr(self, "risk_level", None) is not None:
+            meta["risk_level"] = self.risk_level
+        if getattr(self, "is_destructive", None) is not None:
+            meta["is_destructive"] = self.is_destructive
+        return meta

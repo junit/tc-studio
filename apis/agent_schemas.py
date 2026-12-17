@@ -1,11 +1,23 @@
 """Request models and input limits for agent HTTP routes."""
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from core.agent.commands import CommandInvocation
+from core.agent.constants import (
+    DEFAULT_STREAM_MAX_STEPS,
+    DEFAULT_WORKING_MEMORY_CHAR_BUDGET,
+    DEFAULT_WORKING_MEMORY_TURNS,
+    MAX_STREAM_MAX_STEPS,
+    MAX_TOPIC_IDLE_TIMEOUT_MINUTES,
+    MAX_WORKING_MEMORY_CHAR_BUDGET,
+    MAX_WORKING_MEMORY_TURNS,
+    MIN_STREAM_MAX_STEPS,
+    MIN_WORKING_MEMORY_CHAR_BUDGET,
+    MIN_WORKING_MEMORY_TURNS,
+)
 from core.agent.questions import MAX_OTHER_CHARS, MAX_QUESTIONS, MAX_REPLY_CHARS
 from core.agent.tools import MAX_SKILL_CODE_BYTES
 from core.agent.web_policy import WebReadPolicy
@@ -48,15 +60,66 @@ def _bound_json_bytes(value: Optional[Dict[str, Any]], *, label: str) -> Optiona
     return value
 
 
+def _validate_model_override(value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    bounded = _bound_json_bytes(value, label="专属模型配置")
+    if bounded is None:
+        return None
+    validated = BotModelOverrideSchema.model_validate(bounded)
+    return {
+        k: v
+        for k, v in validated.model_dump(exclude_unset=True).items()
+        if k in bounded
+    }
+
+
+class BotModelOverrideSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider: Optional[str] = Field(default=None, max_length=MAX_PROVIDER_NAME_CHARS)
+    model_name: Optional[str] = Field(default=None, max_length=MAX_MODEL_NAME_CHARS)
+    base_url: Optional[str] = Field(default=None, max_length=MAX_MODEL_URL_CHARS)
+    api_key: Optional[str] = Field(default=None, max_length=MAX_MODEL_API_KEY_CHARS)
+    api_key_masked: Optional[str] = Field(default=None, max_length=MAX_MODEL_API_KEY_CHARS)
+    has_api_key: Optional[bool] = None
+    temperature: Optional[float] = Field(default=None, ge=0, le=2)
+    max_steps: Optional[int] = Field(
+        default=None, ge=MIN_STREAM_MAX_STEPS, le=MAX_STREAM_MAX_STEPS
+    )
+    context_budget: Optional[int] = Field(
+        default=None, ge=MIN_WORKING_MEMORY_CHAR_BUDGET, le=MAX_WORKING_MEMORY_CHAR_BUDGET
+    )
+    max_context_turns: Optional[int] = Field(
+        default=None, ge=MIN_WORKING_MEMORY_TURNS, le=MAX_WORKING_MEMORY_TURNS
+    )
+
+
 class LLMConfigPayload(BaseModel):
     provider: str = Field(..., max_length=MAX_PROVIDER_NAME_CHARS, description="模型提供商：deepseek, qwen, ollama, openai, custom")
     model_name: str = Field(..., max_length=MAX_MODEL_NAME_CHARS, description="模型名称")
     base_url: str = Field(default="", max_length=MAX_MODEL_URL_CHARS, description="Base URL")
     api_key: Optional[str] = Field(default="", max_length=MAX_MODEL_API_KEY_CHARS, description="API Key")
     temperature: float = Field(default=0.2, ge=0, le=2, description="温度")
-    max_steps: Optional[int] = Field(default=30, ge=1, le=200, description="最大执行步数（推荐 20~50 轮）")
-    context_budget: Optional[int] = Field(default=32000, ge=1_024, le=2_000_000, description="即时工作记忆总字符预算")
-    max_context_turns: Optional[int] = Field(default=25, ge=1, le=200, description="即时工作记忆保留最大轮数")
+    max_steps: Optional[int] = Field(
+        default=DEFAULT_STREAM_MAX_STEPS,
+        ge=MIN_STREAM_MAX_STEPS,
+        le=MAX_STREAM_MAX_STEPS,
+        description="最大执行步数（推荐 20~50 轮）",
+    )
+    context_budget: Optional[int] = Field(
+        default=DEFAULT_WORKING_MEMORY_CHAR_BUDGET,
+        ge=MIN_WORKING_MEMORY_CHAR_BUDGET,
+        le=MAX_WORKING_MEMORY_CHAR_BUDGET,
+        description="即时工作记忆总字符预算",
+    )
+    max_context_turns: Optional[int] = Field(
+        default=DEFAULT_WORKING_MEMORY_TURNS,
+        ge=MIN_WORKING_MEMORY_TURNS,
+        le=MAX_WORKING_MEMORY_TURNS,
+        description="即时工作记忆保留最大轮数",
+    )
+    summary_model_name: Optional[str] = Field(default=None, max_length=MAX_MODEL_NAME_CHARS, description="可选：后台语义压缩模型")
+    topic_idle_timeout_minutes: Optional[int] = Field(
+        default=None, ge=0, le=MAX_TOPIC_IDLE_TIMEOUT_MINUTES, description="话题静默自动切段超时（分钟）"
+    )
 
 
 class FetchModelsPayload(BaseModel):
@@ -99,7 +162,7 @@ class CreateBotPayload(BaseModel):
         cls,
         value: Optional[Dict[str, Any]],
     ) -> Optional[Dict[str, Any]]:
-        return _bound_json_bytes(value, label="专属模型配置")
+        return _validate_model_override(value)
 
 
 class TransferBotOwnershipPayload(BaseModel):
@@ -115,8 +178,8 @@ class TransferBotOwnershipPayload(BaseModel):
 
 
 class GeneratePreviewPayload(BaseModel):
-    name: str = Field(..., description="智能体名称")
-    goal: Optional[str] = Field(default="", description="职责与业务目标")
+    name: str = Field(..., min_length=1, max_length=MAX_BOT_NAME_CHARS, description="智能体名称")
+    goal: Optional[str] = Field(default="", max_length=MAX_BOT_GOAL_CHARS, description="职责与业务目标")
 
 
 class UpdateBotPayload(BaseModel):
@@ -132,7 +195,7 @@ class UpdateBotPayload(BaseModel):
         cls,
         value: Optional[Dict[str, Any]],
     ) -> Optional[Dict[str, Any]]:
-        return _bound_json_bytes(value, label="专属模型配置")
+        return _validate_model_override(value)
 
 
 class AttachmentItem(BaseModel):
@@ -248,7 +311,7 @@ class SearchKnowledgePayload(BaseModel):
 
 
 class ApprovalDecisionPayload(BaseModel):
-    decision: str = Field(..., description="决策：'approve' 或 'reject'")
+    decision: Literal["approve", "reject"] = Field(..., description="决策：'approve' 或 'reject'")
 
 
 class QuestionResponsePayload(BaseModel):

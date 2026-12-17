@@ -32,6 +32,7 @@ interface UseAgentChatOptions {
   isBotBusy: boolean
   isStopping: boolean
   isClearingHistory: boolean
+  isStartingNewTopic: boolean
   lastAssistantMessageId?: string
   requestEpochRef: MutableRefObject<number>
   abortControllerRef: MutableRefObject<AbortController | null>
@@ -51,6 +52,7 @@ interface UseAgentChatOptions {
   ) => Promise<void>
   fetchActiveRuns: () => Promise<void>
   scheduleStreamRecovery: (botId: string, epoch: number) => void
+  loadBotDetails: (botId: string, requestEpoch?: number) => Promise<void>
   loadBotHistory: (
     botId: string,
     requestEpoch?: number,
@@ -68,6 +70,7 @@ interface UseAgentChatOptions {
   setActiveRunsMap: Dispatch<SetStateAction<ActiveRunsMap>>
   setIsStopping: Dispatch<SetStateAction<boolean>>
   setIsClearingHistory: Dispatch<SetStateAction<boolean>>
+  setIsStartingNewTopic: Dispatch<SetStateAction<boolean>>
   setShowScrollBottom: Dispatch<SetStateAction<boolean>>
   setHasMoreHistory: Dispatch<SetStateAction<boolean>>
   setTotalHistoryCount: Dispatch<SetStateAction<number>>
@@ -88,6 +91,7 @@ export function useAgentChat({
   isBotBusy,
   isStopping,
   isClearingHistory,
+  isStartingNewTopic,
   lastAssistantMessageId,
   requestEpochRef,
   abortControllerRef,
@@ -102,6 +106,7 @@ export function useAgentChat({
   consumeSSEStream,
   fetchActiveRuns,
   scheduleStreamRecovery,
+  loadBotDetails,
   loadBotHistory,
   revokeDetachedPreviewUrls,
   setMessages,
@@ -113,6 +118,7 @@ export function useAgentChat({
   setActiveRunsMap,
   setIsStopping,
   setIsClearingHistory,
+  setIsStartingNewTopic,
   setShowScrollBottom,
   setHasMoreHistory,
   setTotalHistoryCount,
@@ -526,6 +532,7 @@ export function useAgentChat({
       setMessages([])
       setHasMoreHistory(false)
       setTotalHistoryCount(0)
+      void loadBotDetails(botId, requestEpoch)
       showToast({ type: 'success', message: '会话已清空' }, 2000)
     } catch (error: any) {
       if (isCurrentBotRequest(botId, requestEpoch) && error.name !== 'AbortError') {
@@ -539,10 +546,81 @@ export function useAgentChat({
     }
   }
 
+  const handleNewTopic = async () => {
+    const botId = activeBotId
+    const requestEpoch = requestEpochRef.current
+    if (
+      !isCurrentBotRequest(botId, requestEpoch)
+      || isStartingNewTopic
+      || isClearingHistory
+      || historyDeleteControllerRef.current
+    ) return
+    setIsStartingNewTopic(true)
+    try {
+      const response = await fetch(`/api/agent/bots/${botId}/topics/new`, {
+        method: 'POST',
+      })
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}))
+        throw new Error(
+          typeof errorData.detail === 'string'
+            ? errorData.detail
+            : `开启新话题失败 (HTTP ${response.status})`,
+        )
+      }
+      const data = await response.json().catch(() => ({}))
+      if (!isCurrentBotRequest(botId, requestEpoch)) return
+      invalidateInteractionRequests()
+      abortControllerRef.current?.abort()
+      abortControllerRef.current = null
+      setIsGenerating(false)
+      markActiveRunChange(botId)
+      const knownRunId = activeRunsMap[botId]?.run_id
+      setActiveRunsMap((previous) => {
+        const currentRunId = previous[botId]?.run_id
+        if (!currentRunId) return previous
+        if (knownRunId && currentRunId !== knownRunId && !knownRunId.startsWith('run-')) {
+          return previous
+        }
+        lastTerminalRunRef.current[botId] = currentRunId
+        const next = { ...previous }
+        delete next[botId]
+        return next
+      })
+      if (data?.marker) {
+        const marker = data.marker
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: marker.id || `topic-${Date.now()}`,
+            role: 'system',
+            content: marker.content || '已开启新话题',
+            metadata: marker.metadata || { kind: 'topic_boundary', reason: 'manual' },
+            timestamp: marker.timestamp || new Date().toISOString(),
+            isStreaming: false,
+            streamStatus: 'done',
+          },
+        ])
+        setTotalHistoryCount((count) => count + 1)
+      }
+      void loadBotDetails(botId, requestEpoch)
+      showToast({ type: 'success', message: '已开启新话题，上文与沙箱变量已隔离' }, 2500)
+    } catch (error: any) {
+      if (isCurrentBotRequest(botId, requestEpoch)) {
+        showToast({ type: 'error', message: error?.message || '开启新话题失败' })
+      }
+    } finally {
+      if (isCurrentBotRequest(botId, requestEpoch)) {
+        setIsStartingNewTopic(false)
+      }
+    }
+  }
+
   return {
     handleRegenerate,
     handleSendMessage,
     handleStopGeneration,
     handleClearHistory,
+    handleNewTopic,
   }
 }

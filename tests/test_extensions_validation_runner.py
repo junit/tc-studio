@@ -6,6 +6,8 @@ import time
 
 import pytest
 
+pytestmark = pytest.mark.slow
+
 from core.agent import tools
 from core.extensions import validation_runner as runner
 

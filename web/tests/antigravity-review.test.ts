@@ -48,6 +48,7 @@ function mount(t, name, initialProps, { clipboard = { writeText: async () => {} 
       }]
     },
     useRef(initial) { return hook('ref', () => ({ current: initial })) },
+    memo(component) { return component },
     useId() { return hook('id', () => ({ value: `review-${componentId}-${cursor}` })).value },
     useMemo(factory, dependencies) {
       const slot = hook('memo', () => ({ dependencies: undefined, value: undefined }))
@@ -77,6 +78,21 @@ function mount(t, name, initialProps, { clipboard = { writeText: async () => {} 
     'react-dom': { createPortal: value => value },
     'lucide-react': new Proxy({}, { get: (_, key) => String(key) }),
     '@/lib/auth': { getAccessToken: () => 'review-identity' },
+    '@/lib/clipboard': {
+      copyText: async (text) => {
+        if (!text) return false
+        try {
+          await clipboard.writeText(text)
+          return true
+        } catch {
+          return false
+        }
+      },
+    },
+    '@/components/common/LazyBoundary': {
+      LazyBoundary: ({ children }) => children,
+      lazyComponent: () => () => null,
+    },
     '@/components/ui/button': { Button: 'button' }, '@/components/ui/badge': { Badge: 'Badge' },
     '@/components/common/CodeEditor': { CodeEditor: 'CodeEditor' },
     './ScriptSkillEditor': { ScriptSkillDirectTest: 'ScriptSkillDirectTest' },
@@ -383,6 +399,35 @@ for (const name of ['MarkdownView', 'ConsentGateCard']) {
     panel.unmount(); resolve(); await panel.flush()
   })
 }
+
+test('ConsentGateCard keeps actions enabled in suspended state and locks expired state', async t => {
+  const decided: string[] = []
+  const suspended = mount(t, 'ConsentGateCard', {
+    approval: {
+      approval_id: 'appr-susp',
+      api_path: 'ForbidLiveStream',
+      durable: true,
+      decision: 'suspended',
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+    },
+    onDecide: (d: string) => decided.push(d),
+  })
+  assert.ok(suspended.text().includes('持久待审批'))
+  await suspended.click('允许执行 (Approve)')
+  assert.deepEqual(decided, ['approve'])
+
+  const expired = mount(t, 'ConsentGateCard', {
+    approval: {
+      approval_id: 'appr-exp',
+      api_path: 'ForbidLiveStream',
+      durable: true,
+      decision: 'expired',
+    },
+    onDecide: () => {},
+  })
+  assert.ok(expired.text().includes('已过期'))
+  assert.equal(expired.elements().filter(node => node.type === 'Button').length, 0)
+})
 
 for (const succeeds of [false, true]) {
   test(`L-24 Markdown code-copy ${succeeds ? 'success clears feedback on timeout' : 'rejection stays retryable'}`, async t => {

@@ -5,6 +5,7 @@
 
 from typing import Any, Dict, List
 
+from .providers import PROVIDER_DEFAULTS, SUPPORTED_PROVIDERS  # noqa: F401
 # Compatibility name; the reviewed effective policy lives in one module.
 from .sandbox_policy import AGENT_IMPORTS
 
@@ -14,12 +15,32 @@ AUTHORIZED_IMPORTS: List[str] = list(AGENT_IMPORTS)
 DEFAULT_MAX_PRINT_OUTPUTS_LENGTH: int = 8000
 DEFAULT_SUBTASK_MAX_STEPS: int = 15
 DEFAULT_STREAM_MAX_STEPS: int = 30
+MIN_STREAM_MAX_STEPS: int = 1
+MAX_STREAM_MAX_STEPS: int = 200
 
 # 四层分级记忆与无限上下文常量 (Hierarchical Infinite Memory)
 DEFAULT_WORKING_MEMORY_TURNS: int = 25           # Layer 1: 即时高保真工作记忆轮数
+MIN_WORKING_MEMORY_TURNS: int = 1
+MAX_WORKING_MEMORY_TURNS: int = 200
 DEFAULT_WORKING_MEMORY_CHAR_BUDGET: int = 32000  # Layer 1: 即时工作记忆总字符预算 (~16k tokens)
+MIN_WORKING_MEMORY_CHAR_BUDGET: int = 1024
+MAX_WORKING_MEMORY_CHAR_BUDGET: int = 2_000_000
 DEFAULT_MESSAGE_CONTENT_MAX_CHARS: int = 4000    # Layer 1: 单条消息最大保留字符
 DEFAULT_SUMMARY_TRIGGER_THRESHOLD: int = 20      # Layer 2: 触发滚动摘要折叠的历史轮数阈值
+DEFAULT_TOPIC_IDLE_TIMEOUT_MINUTES: int = 240    # 话题静默自动切段超时（分钟）
+MAX_TOPIC_IDLE_TIMEOUT_MINUTES: int = 10080      # 最长允许 7 天 (10080 分钟)
+DEFAULT_SUMMARY_MAX_CHARS: int = 2400            # Layer 2: 持久化结构化摘要最大字符数
+
+# 沙箱运行时变量留存边界 (Layer 4)
+DEFAULT_SANDBOX_MAX_VARS: int = 20
+DEFAULT_SANDBOX_MAX_VAR_BYTES: int = 4 * 1024 * 1024
+DEFAULT_SANDBOX_MAX_TOTAL_BYTES: int = 8 * 1024 * 1024
+DEFAULT_SANDBOX_INSPECT_MAX_CHARS: int = 2400
+
+# 单轮多步执行期间观测折叠阈值 (Intra-run Observation Folding)
+RECENT_FULL_OBSERVATION_STEPS: int = 3
+OLD_OBSERVATION_FOLD_THRESHOLD: int = 600
+MAX_INTRA_RUN_OBSERVATION_CHARS: int = 36000
 
 # 后台任务缓存生命周期与最大实例数（防止长时间运行内存泄漏）
 MAX_CACHED_RUNS: int = 50
@@ -37,75 +58,6 @@ HIGH_RISK_API_KEYWORDS: List[str] = [
     "deleteliverecordrule", # 删除直播录制规则
     "deletelivetranscoderule", # 删除直播转码规则
 ]
-
-# 支持的大模型厂商预设与元数据 (SSoT 单点真实源)
-SUPPORTED_PROVIDERS: List[Dict[str, Any]] = [
-    {
-        "id": "deepseek",
-        "name": "DeepSeek",
-        "default_base_url": "https://api.deepseek.com",
-        "default_model": "deepseek-chat",
-        "models": ["deepseek-chat", "deepseek-reasoner"]
-    },
-    {
-        "id": "qwen",
-        "name": "通义千问 (DashScope)",
-        "default_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "default_model": "qwen-plus",
-        "models": ["qwen-max", "qwen-plus", "qwen-turbo"]
-    },
-    {
-        "id": "ollama",
-        "name": "Ollama (本地模型)",
-        "default_base_url": "http://localhost:11434/v1",
-        "default_model": "qwen2.5-coder:7b",
-        "models": ["qwen2.5-coder:7b", "llama3.1:8b", "deepseek-r1:8b"]
-    },
-    {
-        "id": "openai",
-        "name": "OpenAI",
-        "default_base_url": "https://api.openai.com/v1",
-        "default_model": "gpt-4o",
-        "models": ["gpt-4o", "gpt-4o-mini", "o1", "o3-mini"]
-    },
-    {
-        "id": "moonshot",
-        "name": "Moonshot AI (Kimi)",
-        "default_base_url": "https://api.moonshot.cn/v1",
-        "default_model": "moonshot-v1-8k",
-        "models": ["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"]
-    },
-    {
-        "id": "siliconflow",
-        "name": "硅基流动 (SiliconFlow)",
-        "default_base_url": "https://api.siliconflow.cn/v1",
-        "default_model": "deepseek-ai/DeepSeek-V3",
-        "models": ["deepseek-ai/DeepSeek-V3", "deepseek-ai/DeepSeek-R1", "Qwen/Qwen2.5-72B-Instruct"]
-    },
-    {
-        "id": "zhipu",
-        "name": "智谱 GLM",
-        "default_base_url": "https://open.bigmodel.cn/api/paas/v4",
-        "default_model": "glm-4-plus",
-        "models": ["glm-4-plus", "glm-4-flash", "glm-4-long"]
-    },
-    {
-        "id": "custom",
-        "name": "自定义 OpenAI 兼容接口",
-        "default_base_url": "http://127.0.0.1:8000/v1",
-        "default_model": "custom-model",
-        "models": []
-    }
-]
-
-# 大模型厂商默认 Base URL 与推荐模型映射字典
-PROVIDER_DEFAULTS: Dict[str, Dict[str, str]] = {
-    p["id"]: {
-        "base_url": p["default_base_url"],
-        "default_model": p["default_model"],
-    }
-    for p in SUPPORTED_PROVIDERS
-}
 
 # 预设业务智能体角色模板（支持一键孵化与初始化）
 BOT_PRESET_TEMPLATES: List[Dict[str, Any]] = [

@@ -55,10 +55,17 @@ def command_catalog(manager, bot_id: str) -> list[dict[str, Any]]:
             token = "/" + quote(name, safe="-_.")
             if name in {"skill", "mcp"}:
                 token = "/skill:" + quote(name, safe="-_.")
+            frontmatter = manifest.get("frontmatter") or {}
+            interaction_mode = (
+                frontmatter.get("interaction_mode")
+                or manifest.get("interaction_mode")
+                or ("interview" if name == "grilling" else "standard")
+            )
             commands.append({
                 "id": "skill:" + asset["id"], "kind": "skill", "asset_id": asset["id"],
                 "name": name, "description": manifest["description"], "token": token,
                 "version": install["version_id"], "arguments": [],
+                "interaction_mode": interaction_mode,
             })
         elif asset["kind"] == "mcp" and policy.enabled("mcp", "agent") and runtime_is_operator.get():
             snapshot = service.store.get_catalog(scope, asset["id"])

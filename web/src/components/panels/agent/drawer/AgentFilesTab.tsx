@@ -9,6 +9,8 @@ import {
   Trash2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { downloadWithAuth } from '@/lib/auth'
+import { useApiStore } from '@/stores/apiStore'
 import { BotFileItem } from './types'
 
 interface AgentFilesTabProps {
@@ -32,6 +34,7 @@ export const AgentFilesTab: React.FC<AgentFilesTabProps> = ({
   onPreviewImage,
   getAttachmentIcon,
 }) => {
+  const showToast = useApiStore((state) => state.showToast)
   return (
     <div className="space-y-3">
       <div className="p-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-[11px] text-blue-800 dark:text-blue-300 leading-relaxed">
@@ -123,16 +126,18 @@ export const AgentFilesTab: React.FC<AgentFilesTabProps> = ({
                     <Eye className="h-3.5 w-3.5" />
                   </button>
                 )}
-                <a
-                  href={f.url}
-                  download={f.original_name}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="p-1 rounded-lg hover:bg-blue-50 dark:hover:bg-blue-950/60 text-slate-400 hover:text-blue-600 transition-colors"
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadWithAuth(f.url, f.original_name).catch((error) =>
+                      showToast({ type: 'error', message: error?.message || '下载文件失败' })
+                    )
+                  }
+                  className="p-1 rounded-lg hover:bg-blue-50 dark:hover:bg-blue-950/60 text-slate-400 hover:text-blue-600 transition-colors cursor-pointer"
                   title="下载原文件"
                 >
                   <Download className="h-3.5 w-3.5" />
-                </a>
+                </button>
                 <button
                   type="button"
                   onClick={() => onDeleteBotFile(f.name)}

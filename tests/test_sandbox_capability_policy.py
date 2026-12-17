@@ -57,3 +57,38 @@ def test_main_agent_keeps_public_calculation_and_registered_capabilities():
         assert result.logs.strip().splitlines() == ["3.0 3 1", "2 [0, 1]", "True", "report"]
     finally:
         executor.close()
+
+
+def test_main_agent_rejects_generator_frame_introspection_via_getattr():
+    executor = KillablePythonExecutor(AUTHORIZED_IMPORTS, force_spawn=True, timeout_seconds=2)
+    try:
+        executor.send_tools({})
+        with pytest.raises(Exception, match="禁止|安全拦截|InterpreterError|not allowed"):
+            executor(
+                'g = (x for x in [1])\n'
+                'f = getattr(g, "gi_" + "frame")\n'
+                'locs = getattr(f, "f_" + "locals")\n'
+                'locs["authorized_imports"].append("os")\n'
+                'import os\n'
+            )
+    finally:
+        executor.close()
+
+
+def test_skill_ast_rejects_match_case_and_format_introspection():
+    from core.agent.tools import _skill_safe_builtins, _validate_skill_ast
+
+    match_escape = (
+        "match ():\n"
+        "    case object(__class__=t):\n"
+        "        pass\n"
+    )
+    with pytest.raises(ValueError, match="match/case"):
+        _validate_skill_ast(match_escape)
+
+    with pytest.raises(ValueError, match="格式化"):
+        _validate_skill_ast('x = "{0.__class__}".format(())')
+
+    builtins_map = _skill_safe_builtins()
+    for name in ("object", "type", "super", "format", "dir", "id", "hasattr"):
+        assert name not in builtins_map

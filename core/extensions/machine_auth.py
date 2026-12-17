@@ -79,11 +79,11 @@ def client_authentication(data: dict, client_id: str, secret: str | None, method
     return data, headers
 
 
-def token_endpoint(metadata: OAuthMetadata, issuer: str) -> str:
+def token_endpoint(metadata: OAuthMetadata, issuer: str, *, policy: NetworkPolicy | None = None) -> str:
     if not issuers_match(str(metadata.issuer), issuer) or not metadata.token_endpoint:
         raise ValueError("授权服务元数据与配置的 issuer 不匹配")
     endpoint = str(metadata.token_endpoint)
-    NetworkPolicy().validate_url(endpoint)
+    (policy or NetworkPolicy()).validate_url(endpoint)
     if origin(endpoint) != origin(issuer):
         raise ValueError("令牌端点必须与配置的 issuer 同源")
     return endpoint
@@ -91,8 +91,9 @@ def token_endpoint(metadata: OAuthMetadata, issuer: str) -> str:
 
 async def discover_metadata(issuer: str, *, policy: NetworkPolicy | None = None,
                             request_guard: Callable[[], None] | None = None) -> OAuthMetadata:
+    effective_policy = policy or NetworkPolicy()
     async with httpx2.AsyncClient(
-        transport=GuardedTransport(policy or NetworkPolicy(), resource_url=issuer, max_response_bytes=128 * 1024,
+        transport=GuardedTransport(effective_policy, resource_url=issuer, max_response_bytes=128 * 1024,
                                    request_guard=request_guard),
         trust_env=False, follow_redirects=False, timeout=httpx2.Timeout(10, connect=5),
     ) as http:
@@ -107,7 +108,7 @@ async def discover_metadata(issuer: str, *, policy: NetworkPolicy | None = None,
             if response.status_code != 200:
                 raise ValueError("授权服务元数据读取失败")
             metadata = OAuthMetadata.model_validate_json(await response.aread())
-            token_endpoint(metadata, issuer)
+            token_endpoint(metadata, issuer, policy=effective_policy)
             return metadata
     raise ValueError("授权服务未提供有效元数据")
 
@@ -149,7 +150,8 @@ class _DurableMachine(ConfiguredScopeProvider):
         self.tc_storage.check()
         if not self.context.oauth_metadata:
             raise ValueError("机器认证需要授权服务元数据")
-        return token_endpoint(self.context.oauth_metadata, self.tc_config.oauth_issuer)
+        policy = NetworkPolicy(scope=self.tc_storage.scope, database_path=self.tc_storage.store.path)
+        return token_endpoint(self.context.oauth_metadata, self.tc_config.oauth_issuer, policy=policy)
 
     async def _perform_authorization(self):
         self._get_token_endpoint()
@@ -216,7 +218,7 @@ class EnterpriseProvider(IdentityAssertionOAuthProvider):
             trust_env=False, follow_redirects=False, timeout=httpx2.Timeout(10, connect=5),
         ) as http:
             storage.check()
-            response = await http.post(token_endpoint(metadata, config.idp_issuer), data=data, headers=headers)
+            response = await http.post(token_endpoint(metadata, config.idp_issuer, policy=policy), data=data, headers=headers)
             storage.check()
             if response.status_code != 200:
                 raise AuthorizationRequired("企业 IdP 拒绝授权，请检查个人凭据或联系管理员")
@@ -243,12 +245,13 @@ class EnterpriseProvider(IdentityAssertionOAuthProvider):
             self._initialized = True
         if self._token_endpoint is None:
             saved = self.tc_storage._get("oauth.discovery")
+            policy = NetworkPolicy(scope=self.tc_storage.scope, database_path=self.tc_storage.store.path)
             metadata = OAuthMetadata.model_validate(saved["oauth_metadata"]) if saved and saved.get("oauth_metadata") else await discover_metadata(
                 self.tc_config.oauth_issuer,
-                policy=NetworkPolicy(scope=self.tc_storage.scope, database_path=self.tc_storage.store.path),
+                policy=policy,
                 request_guard=self.tc_storage.check,
             )
-            self._token_endpoint = token_endpoint(metadata, self.tc_config.oauth_issuer)
+            self._token_endpoint = token_endpoint(metadata, self.tc_config.oauth_issuer, policy=policy)
             # The SDK's URL model canonicalizes a root issuer with a slash.
             # JWT audiences use the metadata issuer's exact spelling.
             self._issuer = str(metadata.issuer)

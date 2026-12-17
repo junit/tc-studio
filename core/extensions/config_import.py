@@ -5,7 +5,7 @@ import re
 from .build_specs import BuildRequest, PackageBuild
 from .builds import PackageBuilds
 from .config import McpConfig
-from .secrets import SecretConfigurationError
+from .secrets import SecretConfigurationError, validate_credential_entry
 
 
 def _values(raw, prefix):
@@ -20,7 +20,9 @@ def _values(raw, prefix):
             else:
                 unresolved.append(prefix + name)
                 continue
-        values[prefix + name] = value
+        field = prefix + name
+        validate_credential_entry(field, value)
+        values[field] = value
     return values, unresolved
 
 

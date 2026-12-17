@@ -53,6 +53,11 @@ def collect_records(store: ExtensionStore, *, dry_run: bool, limit: int, blob_cu
             # A run whose process died before releasing its lease leaves an
             # expired pin; its version FK would otherwise fail asset deletion.
             targets.append(("package_pins", "extension_package_run_pins", "expires_at<=?", now))
+        has_build_inputs = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='extension_build_inputs'"
+        ).fetchone() is not None
+        if has_build_inputs:
+            targets.append(("expired_build_inputs", "extension_build_inputs", "expires_at<=?", now))
         planned = []
         for label, table, condition, cutoff in targets:
             rows = [row[0] for row in connection.execute(f"SELECT rowid FROM {table} WHERE {condition} ORDER BY rowid LIMIT ?", (cutoff, limit))]

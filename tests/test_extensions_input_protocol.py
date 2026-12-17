@@ -26,6 +26,8 @@ from pydantic import BaseModel
 import pytest
 import pytest_asyncio
 
+pytestmark = pytest.mark.slow
+
 from core.extensions.agent_tools import SkillPackageRun, McpConnectionRun
 from core.extensions.inputs import McpInputs
 from core.extensions.mcp_runtime import UpstreamError, definition_digest

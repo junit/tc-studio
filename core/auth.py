@@ -13,6 +13,7 @@ import jwt
 import requests
 from fastapi import Depends, HTTPException, Request
 from jwt.algorithms import RSAAlgorithm
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
 from core.namespace import get_env
@@ -143,9 +144,11 @@ class _JWKSRefreshState:
 
 def reload_auth_settings() -> AuthSettings:
     """Reload environment-backed settings; useful for tests and process startup."""
-    global _settings, _unknown_kid_cache
+    global _settings, _jwks_cache, _jwks_refresh_state, _unknown_kid_cache
     _settings = AuthSettings()
     with _jwks_lock:
+        _jwks_cache = None
+        _jwks_refresh_state = None
         _unknown_kid_cache = {}
     return _settings
 
@@ -367,7 +370,9 @@ class AuthenticationMiddleware:
             scope["query_string"] = b""
             await self.app(callback_scope, receive, send)
             return
-        if request.method == "OPTIONS" or not request.url.path.startswith("/api/"):
+        path = request.url.path
+        is_protected = path.startswith("/api/") or path == "/mcp" or path.startswith("/mcp/")
+        if request.method == "OPTIONS" or not is_protected:
             await self.app(scope, receive, send)
             return
 
@@ -382,7 +387,10 @@ class AuthenticationMiddleware:
                 message = {**message, "headers": headers}
             await send(message)
         try:
-            user = authenticate_request(request)
+            if _settings.enabled:
+                user = await run_in_threadpool(authenticate_request, request)
+            else:
+                user = authenticate_request(request)
         except HTTPException as exc:
             response = JSONResponse(
                 {"detail": exc.detail},

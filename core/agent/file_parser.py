@@ -240,11 +240,11 @@ def parse_file_summary(file_path: str, filename: str) -> Dict[str, Any]:
                 active_sheet = wb.active or wb[sheet_names[0]]
                 sample_rows = []
                 row_count = 0
-                for r in active_sheet.iter_rows(values_only=True):
+                for r in active_sheet.iter_rows(values_only=True, max_row=6):
                     row_count += 1
-                    if row_count <= 6:
-                        # 转换每行为字符串，避免序列化问题
-                        sample_rows.append([str(v) if v is not None else "" for v in r[:10]])
+                    sample_rows.append([str(v) if v is not None else "" for v in r[:10]])
+                    if row_count >= 6:
+                        break
 
                 wb.close()
                 headers = sample_rows[0] if sample_rows else []

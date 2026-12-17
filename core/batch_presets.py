@@ -4,6 +4,7 @@
 """
 
 import os
+import re
 from typing import List, Dict, Any, Optional
 
 from core.runtime_paths import runtime_docs_dir, runtime_storage_dir
@@ -285,7 +286,7 @@ API_BATCH_RULES = {
         "min_delay": 1.0,
         "recommended_delay": 2.0,
     },
-    "tim_111048": {
+    "v4/timpush/push": {
         "risk_level": "HIGH_RISK",
         "tip": "⚠️ 全员/标签广播属于强管控高危接口，官方每日调用配额极低。批量循环极易导致当日配额耗尽或触发控制台权限风控封停！强烈建议开启「预览模式 (Dry-Run)」演练！",
         "min_delay": 1.0,
@@ -312,6 +313,26 @@ API_BATCH_RULES = {
 }
 
 
+_QPS_LIMIT_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(?:次\s*/\s*秒|次每秒|QPS|req\s*/\s*s)",
+    re.IGNORECASE,
+)
+
+
+def parse_qps_limit(rate_limit_str: str) -> float | None:
+    """Extract numeric QPS limit from documentation rate_limit text."""
+    if not rate_limit_str:
+        return None
+    match = _QPS_LIMIT_RE.search(rate_limit_str)
+    if not match:
+        return None
+    try:
+        qps = float(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    return qps if qps > 0 else None
+
+
 def get_api_batch_guidance(api_id: str) -> Dict[str, Any]:
     """
     根据 API ID 计算智能批量调用建议、QPS 限速规则与风控提示
@@ -329,9 +350,23 @@ def get_api_batch_guidance(api_id: str) -> Dict[str, Any]:
     try:
         from .registry import registry
         api_obj = registry.get_api(api_id)
+        if not rule and api_obj:
+            for candidate in (
+                getattr(api_obj, "api_id", ""),
+                f"v4/{getattr(api_obj, 'service_name', '')}/{getattr(api_obj, 'command', '')}",
+                f"{getattr(api_obj, 'service_name', '')}/{getattr(api_obj, 'command', '')}",
+                getattr(api_obj, "command", ""),
+            ):
+                if candidate and candidate in API_BATCH_RULES:
+                    rule = API_BATCH_RULES[candidate]
+                    min_delay = rule.get("min_delay", min_delay)
+                    recommended_delay = rule.get("recommended_delay", recommended_delay)
+                    risk_level = rule.get("risk_level", risk_level)
+                    tip = rule.get("tip", tip)
+                    break
         if api_obj:
-            from .agent.risk import is_high_risk_api
-            if is_high_risk_api(api_id, api_obj):
+            from .agent.risk import get_configured_high_risk_keywords, is_high_risk_api
+            if is_high_risk_api(api_id, api_obj, keywords=get_configured_high_risk_keywords()):
                 risk_level = "HIGH_RISK"
                 min_delay = max(min_delay, 1.0)
                 recommended_delay = max(recommended_delay, 1.0)
@@ -343,18 +378,19 @@ def get_api_batch_guidance(api_id: str) -> Dict[str, Any]:
             doc_data = get_doc_by_id(api_obj.doc_id)
             if doc_data:
                 rate_limit_str = doc_data.get("rate_limit", "")
-
-                if "5次/秒" in rate_limit_str or "5 次/秒" in rate_limit_str:
-                    min_delay = max(min_delay, 0.2)
-                    recommended_delay = max(recommended_delay, 0.3)
-                    if not tip:
-                        tip = f"官方最高调用频率限制为 5 次/秒，建议执行间隔 ≥200ms。"
-                elif "20次/秒" in rate_limit_str or "20 次/秒" in rate_limit_str:
-                    min_delay = max(min_delay, 0.05)
-                    recommended_delay = max(recommended_delay, 0.1)
-                elif "100次/秒" in rate_limit_str or "100 次/秒" in rate_limit_str:
-                    min_delay = max(min_delay, 0.02)
-                    recommended_delay = max(recommended_delay, 0.05)
+                qps = parse_qps_limit(rate_limit_str)
+                if qps is not None:
+                    min_delay = max(min_delay, round(1.0 / qps, 4))
+                    rec_multiplier = 1.5 if qps <= 10 else 2.0
+                    recommended_delay = max(
+                        recommended_delay,
+                        min_delay,
+                        round(rec_multiplier / qps, 4),
+                    )
+                    if not tip and qps < 20:
+                        qps_display = int(qps) if qps.is_integer() else qps
+                        min_ms = round(1000.0 / qps)
+                        tip = f"官方最高调用频率限制为 {qps_display} 次/秒，建议执行间隔 ≥{min_ms}ms。"
     except Exception as e:
         print(f"[WARN] Failed to load rate limit for {api_id}: {e}")
 

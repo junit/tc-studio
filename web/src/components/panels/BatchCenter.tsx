@@ -101,6 +101,8 @@ export const BatchCenter: React.FC = () => {
     guidance,
     highRiskConfirmed,
     failedItems,
+    errorMessage,
+    clearError,
     retryFailed,
     setApiId,
     setDelaySec,
@@ -135,8 +137,8 @@ export const BatchCenter: React.FC = () => {
       if (targetApi) {
         return (targetApi.service_type || 'im') === activeServiceId
       }
-      if (p.id.startsWith('preset_live_') || p.api_id.startsWith('live_')) {
-        return activeServiceId === 'live'
+      if (p.id.startsWith(`preset_${activeServiceId}_`) || p.api_id.startsWith(`${activeServiceId}_`)) {
+        return true
       }
       const match = p.id.match(/^preset_([a-z0-9]+)_/)
       if (match && match[1]) {
@@ -187,16 +189,6 @@ export const BatchCenter: React.FC = () => {
       return smartMatchApi(api, apiSearchKeyword)
     })
   }, [currentServiceApis, activeServiceId, selectedCategory, apiSearchKeyword])
-
-  // 5. 过滤与跨服务联动：若当前 apiId 不在当前服务接口列表中，自动选中第一个有效项
-  useEffect(() => {
-    if (filteredApis.length > 0) {
-      const exists = filteredApis.some((a) => a.api_id === apiId)
-      if (!exists) {
-        setApiId(filteredApis[0].api_id)
-      }
-    }
-  }, [filteredApis, apiId, setApiId])
 
   // 6. 场景预设载入或外部修改 apiId 时：若当前分类非 all 且与该接口不匹配，自动同步分类
   useEffect(() => {
@@ -535,6 +527,25 @@ export const BatchCenter: React.FC = () => {
               </div>
 
               {/* 2. 目标接口配置与智能风控护栏卡片 */}
+              {errorMessage && (
+                <div
+                  role="alert"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-200"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                    <span className="break-all">{errorMessage}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={clearError}
+                    className="p-1 rounded-md text-rose-500 hover:bg-rose-200/60 dark:hover:bg-rose-900/60 cursor-pointer shrink-0"
+                    title="关闭提示"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
               <Card className="border-slate-200/90 dark:border-slate-800 dark:bg-slate-900 shadow-xs">
                 <CardContent className="p-3.5 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -698,12 +709,35 @@ export const BatchCenter: React.FC = () => {
                         onChange={(e) => setDelaySec(Number(e.target.value))}
                         className="h-8 w-full sm:w-auto max-w-full rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-mono font-medium text-slate-800 shadow-2xs focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 truncate"
                       >
-                        <option value={0.02}>20ms (高速 50 QPS - 仅限高频接口)</option>
-                        <option value={0.05}>50ms (推荐 20 QPS - 稳健通用)</option>
-                        <option value={0.1}>100ms (10 QPS - 推荐群组/安全接口)</option>
-                        <option value={0.25}>250ms (4 QPS - 低频/AI翻译保护)</option>
-                        <option value={0.5}>500ms (2 QPS - 风控安全低速)</option>
-                        <option value={1.0}>1000ms (1 QPS - 极慢巡检)</option>
+                        {(() => {
+                          const presets: Array<{ value: number; label: string }> = [
+                            { value: 0.02, label: '20ms (高速 50 QPS - 仅限高频接口)' },
+                            { value: 0.05, label: '50ms (推荐 20 QPS - 稳健通用)' },
+                            { value: 0.1, label: '100ms (10 QPS - 推荐群组/安全接口)' },
+                            { value: 0.25, label: '250ms (4 QPS - 低频/AI翻译保护)' },
+                            { value: 0.5, label: '500ms (2 QPS - 风控安全低速)' },
+                            { value: 1.0, label: '1000ms (1 QPS - 极慢巡检)' },
+                          ]
+                          const knownValues = new Set(presets.map((p) => p.value))
+                          for (const extra of [guidance?.min_delay, guidance?.recommended_delay, delaySec]) {
+                            if (typeof extra === 'number' && extra > 0 && !knownValues.has(extra)) {
+                              knownValues.add(extra)
+                              presets.push({ value: extra, label: `${Math.round(extra * 1000)}ms (${extra}s)` })
+                            }
+                          }
+                          presets.sort((a, b) => a.value - b.value)
+                          const minDelay = guidance?.min_delay || 0
+                          return presets.map((opt) => (
+                            <option
+                              key={opt.value}
+                              value={opt.value}
+                              disabled={minDelay > 0 && opt.value < minDelay}
+                            >
+                              {opt.label}
+                              {minDelay > 0 && opt.value < minDelay ? ' (低于风控下限)' : ''}
+                            </option>
+                          ))
+                        })()}
                       </select>
                     </div>
 
@@ -835,11 +869,18 @@ export const BatchCenter: React.FC = () => {
                             {items.slice(0, 5).map((row, idx) => (
                               <tr key={idx} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/60">
                                 <td className="py-1.5 px-3 text-slate-400 dark:text-slate-500">{idx + 1}</td>
-                                {Object.keys(items[0]).map((col) => (
-                                  <td key={col} className="py-1.5 px-3 truncate max-w-xs">
-                                    {String(row[col] ?? '')}
-                                  </td>
-                                ))}
+                                {Object.keys(items[0]).map((col) => {
+                                  const rawVal = row[col]
+                                  const formatted =
+                                    rawVal !== null && typeof rawVal === 'object'
+                                      ? JSON.stringify(rawVal)
+                                      : String(rawVal ?? '')
+                                  return (
+                                    <td key={col} className="py-1.5 px-3 truncate max-w-xs" title={formatted}>
+                                      {formatted}
+                                    </td>
+                                  )
+                                })}
                               </tr>
                             ))}
                           </tbody>

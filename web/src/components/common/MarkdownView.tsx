@@ -14,18 +14,8 @@ import yaml from 'highlight.js/lib/languages/yaml'
 import 'highlight.js/styles/atom-one-dark.css'
 import { Copy, Check } from 'lucide-react'
 import { fetchAuthenticatedBlob } from '@/lib/auth'
-
-const lazyComponent = (loader: () => Promise<{ default: React.ComponentType<any> }>) => {
-  if (typeof React.lazy === 'function') return React.lazy(loader)
-  return (() => null) as React.ComponentType<any>
-}
-
-const LazyBoundary = ({ children }: { children: React.ReactNode }) => {
-  if (typeof React.Suspense === 'function') {
-    return React.createElement(React.Suspense, { fallback: null }, children)
-  }
-  return children
-}
+import { copyText } from '@/lib/clipboard'
+import { LazyBoundary, lazyComponent } from '@/components/common/LazyBoundary'
 
 const EChartsViewer = lazyComponent(() =>
   import('@/components/agent/EChartsViewer').then(({ EChartsViewer }) => ({ default: EChartsViewer }))
@@ -51,6 +41,8 @@ interface MarkdownViewProps {
   containerClassName?: string
   /** Package documentation must never load remote images or run chart specs. */
   passive?: boolean
+  /** Skip expensive highlight.js auto-detection while tokens are actively streaming. */
+  isStreaming?: boolean
 }
 
 const escapeHtml = (value: unknown): string =>
@@ -149,30 +141,22 @@ function loadCachedMarkdownImage(src: string): Promise<string> {
 }
 
 
-// 配置 marked 解析选项：支持换行、GFM 表格与 highlight.js 代码语法高亮与代码块独立复制
-marked.setOptions({
-  breaks: true,
-  gfm: true,
-})
-
-marked.use({
-  renderer: {
-    html({ text }: { text: string }) {
-      return escapeHtml(text)
-    },
-    code({ text, lang }: { text: string; lang?: string }) {
-      const cleanLang = (lang || '').trim().toLowerCase()
-      const validLang = Boolean(/^[a-z0-9_+-]{1,32}$/.test(cleanLang) && hljs.getLanguage(cleanLang))
-      let highlighted = escapeHtml(text)
-      try {
-        highlighted = validLang
-          ? hljs.highlight(text, { language: cleanLang }).value
-          : hljs.highlightAuto(text).value
-      } catch {
-        highlighted = escapeHtml(text)
+function buildCodeRenderer(allowAutoDetect: boolean) {
+  return function code({ text, lang }: { text: string; lang?: string }) {
+    const cleanLang = (lang || '').trim().toLowerCase()
+    const validLang = Boolean(/^[a-z0-9_+-]{1,32}$/.test(cleanLang) && hljs.getLanguage(cleanLang))
+    let highlighted = escapeHtml(text)
+    try {
+      if (validLang) {
+        highlighted = hljs.highlight(text, { language: cleanLang }).value
+      } else if (allowAutoDetect) {
+        highlighted = hljs.highlightAuto(text).value
       }
-      const encoded = encodeURIComponent(text)
-      return `
+    } catch {
+      highlighted = escapeHtml(text)
+    }
+    const encoded = encodeURIComponent(text)
+    return `
         <div class="code-block-wrapper relative group/code my-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-[#0b0f19] overflow-hidden shadow-2xs">
           <div class="flex items-center justify-between px-3 py-1.5 bg-slate-100/90 dark:bg-slate-900/90 text-[11px] text-slate-500 dark:text-slate-400 font-mono border-b border-slate-200 dark:border-slate-800/80 select-none">
             <span class="font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider">${escapeHtml(cleanLang || 'code')}</span>
@@ -184,32 +168,58 @@ marked.use({
           <pre class="hljs-pre !my-0 !rounded-none !border-0 bg-slate-50 text-slate-800 dark:bg-[#0b0f19] dark:text-[#e2e8f0]"><code class="hljs ${validLang ? `language-${escapeHtml(cleanLang)}` : ''}">${highlighted}</code></pre>
         </div>
       `
-    },
-    image({ href, title, text }: { href: string; title?: string | null; text: string }) {
-      const safeSrc = sanitizeImageSrc(href)
-      const placeholder = 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs='
-      const titleAttr = title ? ` title="${escapeHtml(title)}"` : ''
-      const isAuthenticatedApiImage = safeSrc.startsWith('/api/')
-      const imageSrc = isAuthenticatedApiImage ? placeholder : safeSrc
-      const dataSrcAttr = isAuthenticatedApiImage ? ` data-src="${escapeHtml(safeSrc)}"` : ''
-      return `<img src="${imageSrc}"${dataSrcAttr} alt="${escapeHtml(text)}"${titleAttr} class="max-w-full rounded-lg" />`
-    },
-    link({ href, title, text }: { href: string; title?: string | null; text: string }) {
-      const safeHref = sanitizeHref(href)
-      const isDangerousProtocol = safeHref === '#'
+  }
+}
 
-      const isFileDownload = Boolean(safeHref && !isDangerousProtocol && (
-          (safeHref.includes('/api/agent/bots/') && safeHref.includes('/files/')) ||
-          /\.(xlsx|xls|csv|zip|pdf|docx|parquet)(\?.*)?$/i.test(safeHref) ||
-          safeHref.includes('download=true')
-        ))
-      const titleAttr = title ? ` title="${escapeHtml(title)}"` : ''
-      const safeText = escapeHtml(text)
-      if (isFileDownload) {
-        return `<a href="${escapeHtml(safeHref)}" download target="_blank" rel="noopener noreferrer"${titleAttr} class="inline-flex items-center gap-1.5 px-2.5 py-1 my-1 rounded-lg font-medium text-xs text-blue-600 dark:text-blue-400 bg-blue-50/90 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 border border-blue-200 dark:border-blue-800 transition-colors shadow-2xs no-underline cursor-pointer"><svg class="w-3.5 h-3.5 shrink-0 inline-block text-blue-500" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg><span>${safeText}</span></a>`
-      }
-      return `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer"${titleAttr} class="text-blue-600 dark:text-blue-400 hover:underline font-medium">${safeText}</a>`
-    },
+const sharedInteractiveRenderer = {
+  html({ text }: { text: string }) {
+    return escapeHtml(text)
+  },
+  image({ href, title, text }: { href: string; title?: string | null; text: string }) {
+    const safeSrc = sanitizeImageSrc(href)
+    const placeholder = 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs='
+    const titleAttr = title ? ` title="${escapeHtml(title)}"` : ''
+    const isAuthenticatedApiImage = safeSrc.startsWith('/api/')
+    const imageSrc = isAuthenticatedApiImage ? placeholder : safeSrc
+    const dataSrcAttr = isAuthenticatedApiImage ? ` data-src="${escapeHtml(safeSrc)}"` : ''
+    return `<img src="${imageSrc}"${dataSrcAttr} alt="${escapeHtml(text)}"${titleAttr} class="max-w-full rounded-lg" />`
+  },
+  link({ href, title, text }: { href: string; title?: string | null; text: string }) {
+    const safeHref = sanitizeHref(href)
+    const isDangerousProtocol = safeHref === '#'
+
+    const isFileDownload = Boolean(safeHref && !isDangerousProtocol && (
+      (safeHref.includes('/api/agent/bots/') && safeHref.includes('/files/')) ||
+      /\.(xlsx|xls|csv|zip|pdf|docx|parquet)(\?.*)?$/i.test(safeHref) ||
+      safeHref.includes('download=true')
+    ))
+    const titleAttr = title ? ` title="${escapeHtml(title)}"` : ''
+    const safeText = escapeHtml(text)
+    if (isFileDownload) {
+      return `<a href="${escapeHtml(safeHref)}" download target="_blank" rel="noopener noreferrer"${titleAttr} class="inline-flex items-center gap-1.5 px-2.5 py-1 my-1 rounded-lg font-medium text-xs text-blue-600 dark:text-blue-400 bg-blue-50/90 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 border border-blue-200 dark:border-blue-800 transition-colors shadow-2xs no-underline cursor-pointer"><svg class="w-3.5 h-3.5 shrink-0 inline-block text-blue-500" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg><span>${safeText}</span></a>`
+    }
+    return `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer"${titleAttr} class="text-blue-600 dark:text-blue-400 hover:underline font-medium">${safeText}</a>`
+  },
+}
+
+marked.setOptions({
+  breaks: true,
+  gfm: true,
+})
+
+marked.use({
+  renderer: {
+    ...sharedInteractiveRenderer,
+    code: buildCodeRenderer(true),
+  },
+})
+
+const streamingMarkdown = new Marked({
+  breaks: true,
+  gfm: true,
+  renderer: {
+    ...sharedInteractiveRenderer,
+    code: buildCodeRenderer(false),
   },
 })
 
@@ -285,7 +295,7 @@ const SafeMarkdownHtml: React.FC<{ html: string; className?: string }> = ({ html
 
   return <div ref={containerRef} className={className} />
 }
-export const MarkdownView: React.FC<MarkdownViewProps> = ({
+export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
   content,
   className = '',
   copyable = false,
@@ -293,6 +303,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
   title = '',
   containerClassName = '',
   passive = false,
+  isStreaming = false,
 }) => {
   const [isCopied, setIsCopied] = useState<boolean>(false)
   const [copyError, setCopyError] = useState('')
@@ -370,15 +381,17 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
     return list
   }, [preprocessedContent, passive])
 
+  const activeParser = passive ? packageMarkdown : isStreaming ? streamingMarkdown : marked
+
   const htmlContent = useMemo(() => {
     if (!preprocessedContent || segments.some((s) => s.type === 'echarts')) return ''
     try {
-      return (passive ? packageMarkdown : marked).parse(preprocessedContent) as string
+      return activeParser.parse(preprocessedContent) as string
     } catch (e) {
       console.error('Failed to parse markdown:', e)
       return passive ? escapeHtml(preprocessedContent) : preprocessedContent
     }
-  }, [preprocessedContent, segments, passive])
+  }, [preprocessedContent, segments, passive, activeParser])
 
   const handleCopy = async (e: React.MouseEvent) => {
     e.stopPropagation()
@@ -386,13 +399,13 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
     const at = copyEpoch.current
     clearTimeout(copyTimers.current.get('all'))
     setIsCopied(false); setCopyError('')
-    try {
-      await navigator.clipboard.writeText(preprocessedContent)
-      if (at !== copyEpoch.current) return
+    const copiedOk = await copyText(preprocessedContent)
+    if (at !== copyEpoch.current) return
+    if (copiedOk) {
       setIsCopied(true)
       copyTimers.current.set('all', setTimeout(() => { setIsCopied(false); copyTimers.current.delete('all') }, 2000))
-    } catch {
-      if (at === copyEpoch.current) setCopyError('复制失败，请检查剪贴板权限后重试')
+    } else {
+      setCopyError('复制失败，请检查剪贴板权限后重试')
     }
   }
 
@@ -411,8 +424,12 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
         const label = target.querySelector('.copy-label')
         if (label) label.textContent = '复制代码'
         target.classList.remove('text-emerald-400')
-        await navigator.clipboard.writeText(code)
+        const copiedOk = await copyText(code)
         if (at !== copyEpoch.current) return
+        if (!copiedOk) {
+          setCopyError('复制失败，请检查剪贴板权限后重试')
+          return
+        }
         if (label) {
           label.textContent = '已复制'
           target.classList.add('text-emerald-400')
@@ -494,7 +511,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
             }
             let html = ''
             try {
-              html = marked.parse(seg.text) as string
+              html = activeParser.parse(seg.text) as string
             } catch {
               html = escapeHtml(seg.text)
             }
@@ -513,4 +530,4 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
       )}
     </div>
   )
-}
+})

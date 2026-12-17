@@ -1,0 +1,4 @@
+var e=class{line=``;eventName=``;data=[];skipLineFeed=!1;push(e){let t=[];for(let n of e){if(this.skipLineFeed&&(this.skipLineFeed=!1,n===`
+`))continue;if(n!==`\r`&&n!==`
+`){this.line+=n;continue}let e=this.line;if(this.line=``,this.skipLineFeed=n===`\r`,!e)this.data.length&&t.push({event:this.eventName||`message`,data:this.data.join(`
+`)}),this.eventName=``,this.data=[];else if(!e.startsWith(`:`)){let t=e.indexOf(`:`),n=t<0?e:e.slice(0,t),r=t<0?``:e.slice(t+1);r.startsWith(` `)&&(r=r.slice(1)),n===`event`&&(this.eventName=r),n===`data`&&this.data.push(r)}}return t}};async function*t(t){let n=t.getReader(),r=new TextDecoder(`utf-8`),i=new e,a=!1;try{for(;;){let{value:e,done:t}=await n.read();if(t){a=!0,yield*i.push(r.decode());return}yield*i.push(r.decode(e,{stream:!0}))}}finally{try{a||await n.cancel().catch(()=>void 0)}finally{n.releaseLock()}}}export{t};

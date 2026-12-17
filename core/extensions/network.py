@@ -12,7 +12,12 @@ from urllib.parse import urlsplit
 
 import anyio
 import httpx2
-from core.network_rules import WebsiteRules, canonical_hostname
+from core.network_rules import (
+    WebsiteRules,
+    canonical_hostname,
+    is_cloud_metadata_or_unusable,
+    is_ipv6_transition_address,
+)
 from core.network_settings import deployment_network, extension_rules, network_scope, network_store
 from core.runtime_context import AuthScope
 
@@ -75,15 +80,11 @@ class NetworkPolicy:
         address = ipaddress.ip_address(value)
         if getattr(address, "ipv4_mapped", None) is not None:
             address = address.ipv4_mapped
-        if address.is_unspecified or address.is_multicast or str(address) in {
-            "169.254.169.254", "100.100.100.200", "168.63.129.16", "fd00:ec2::254",
-        }:
+        if is_cloud_metadata_or_unusable(address):
             raise NetworkPolicyError("扩展网络目标不可用")
         if not address.is_global and key not in approved:
             raise NetworkPolicyError("扩展网络禁止访问未经批准的内部地址")
-        if address.version == 6 and (address.sixtofour is not None or address.teredo is not None
-                                    or address in ipaddress.ip_network("64:ff9b::/96")
-                                    or address in ipaddress.ip_network("64:ff9b:1::/48")):
+        if is_ipv6_transition_address(address, include_ipv4_mapped=False):
             raise NetworkPolicyError("扩展网络不支持地址转换隧道")
 
     def validate_url(self, url: str) -> tuple[str, str, int]:
@@ -93,7 +94,7 @@ class NetworkPolicy:
         return key
 
     async def resolve(self, url: str) -> tuple[tuple[str, str, int], str]:
-        key = self.check_resolved(url)
+        key = await anyio.to_thread.run_sync(self.check_resolved, url)
         try:
             with anyio.fail_after(5):
                 records = await anyio.getaddrinfo(key[1], key[2], type=socket.SOCK_STREAM)
@@ -102,7 +103,7 @@ class NetworkPolicy:
         addresses = sorted({record[4][0].split("%", 1)[0] for record in records})
         if not addresses or len(addresses) > 32:
             raise ValueError("扩展域名未解析到有效地址")
-        approved = self.approved
+        approved = await anyio.to_thread.run_sync(lambda: self.approved)
         for value in addresses:
             self._check_address(value, key, approved)
         return key, addresses[0]
@@ -120,12 +121,12 @@ class _BoundedStream(httpx2.AsyncByteStream):
         try:
             while True:
                 if self.guard is not None:
-                    self.guard()
+                    await anyio.to_thread.run_sync(self.guard)
                 pending = asyncio.ensure_future(anext(iterator))
                 while not pending.done():
                     await asyncio.wait({pending}, timeout=0.5)
                     if self.guard is not None:
-                        self.guard()
+                        await anyio.to_thread.run_sync(self.guard)
                 try:
                     chunk = pending.result()
                 except StopAsyncIteration:
@@ -138,7 +139,6 @@ class _BoundedStream(httpx2.AsyncByteStream):
                     raise ValueError("扩展服务响应超过大小限制")
                 yield chunk
         finally:
-            import anyio
             with anyio.CancelScope(shield=True):
                 if pending is not None:
                     pending.cancel()
@@ -183,9 +183,12 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
         if pool_key not in self._transports:
             if len(self._transports) >= 16:
                 raise ValueError("扩展连接访问的网络目标过多")
+            proxy_url = await anyio.to_thread.run_sync(
+                lambda: self.policy.deployment()["extension_proxy_url"] or None
+            )
             self._transports[pool_key] = httpx2.AsyncHTTPTransport(
                 verify=self.verify, trust_env=False, retries=0, http2=False,
-                proxy=self.policy.deployment()["extension_proxy_url"] or None,
+                proxy=proxy_url,
                 limits=httpx2.Limits(max_connections=4, max_keepalive_connections=2),
             )
         headers = httpx2.Headers(request.headers)

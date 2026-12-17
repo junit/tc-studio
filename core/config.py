@@ -79,18 +79,23 @@ def _config_transaction():
         yield
 
 
+DEFAULT_SDK_APP_ID = 1400000000
+DEFAULT_TIM_DOMAIN = "console.tim.qq.com"
+DEFAULT_TC_REGION = "ap-guangzhou"
+DEFAULT_ADMIN_USER = "administrator"
+
 DEFAULT_ENV = {
     "id": "env_default",
     "name": "示例开发环境",
     "tag": "DEV",
     "remark": "请在「环境配置」中填入腾讯云控制台对应的 SDKAppID 和 SecretKey，或腾讯云 API 3.0 密钥",
-    "sdkappid": 1400000000,
+    "sdkappid": DEFAULT_SDK_APP_ID,
     "secret_key": "YOUR_SECRET_KEY_HERE",
-    "admin_user": "administrator",
-    "domain": "console.tim.qq.com",
+    "admin_user": DEFAULT_ADMIN_USER,
+    "domain": DEFAULT_TIM_DOMAIN,
     "tc_secret_id": "",
     "tc_secret_key": "",
-    "tc_region": "ap-guangzhou",
+    "tc_region": DEFAULT_TC_REGION,
     "tc_endpoint": "live.tencentcloudapi.com",
     "live_push_domain": "",
     "live_play_domain": "",
@@ -158,9 +163,7 @@ def load_raw_config() -> dict:
         return {}
 
 
-def load_config() -> dict:
-    """读取当前多环境配置，缺少配置时使用开发默认环境。"""
-    raw = load_raw_config()
+def _normalize_loaded_config(raw: dict) -> dict:
     environments = raw.get("environments")
     if not isinstance(environments, list) or not environments:
         environments = [dict(DEFAULT_ENV)]
@@ -177,6 +180,51 @@ def load_config() -> dict:
     cfg["environments"] = environments
 
     # 新建环境可以只提交部分字段，缺失字段使用当前契约默认值。
+    for k, v in DEFAULT_ENV.items():
+        if k not in cfg:
+            cfg[k] = v
+    cfg["delay_sec"] = validate_delay_sec(
+        cfg.get("delay_sec"),
+        default=DEFAULT_ENV["delay_sec"],
+    )
+    return cfg
+
+
+def load_config_for_write() -> dict:
+    """Strictly load config before mutations; fail closed on corrupt JSON or read error."""
+    with _config_lock:
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            raw = {}
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"无法安全读取现有配置文件以执行写入: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise RuntimeError("现有配置文件格式无效，拒绝覆盖写入")
+    return _normalize_loaded_config(raw)
+
+
+def load_config() -> dict:
+    """读取当前多环境配置，缺少配置时使用开发默认环境。"""
+    return _normalize_loaded_config(load_raw_config())
+
+
+def load_config_for_env(environment_id: str | None) -> dict:
+    """Resolve configuration snapshot for a recorded environment ID, failing closed if missing."""
+    target_id = str(environment_id or "").strip()
+    if not target_id:
+        return load_config()
+    raw = load_raw_config()
+    environments = raw.get("environments")
+    if not isinstance(environments, list) or not environments:
+        environments = [dict(DEFAULT_ENV)]
+    matched = next((e for e in environments if e.get("id") == target_id), None)
+    if matched is None:
+        raise RuntimeError(f"任务绑定的运行环境 '{target_id}' 已不存在，拒绝回退到当前激活环境")
+    cfg = dict(matched)
+    cfg["active_env_id"] = target_id
+    cfg["environments"] = environments
     for k, v in DEFAULT_ENV.items():
         if k not in cfg:
             cfg[k] = v
@@ -267,7 +315,7 @@ def get_environments_payload(mask: bool = True) -> dict:
 def switch_environment(env_id: str) -> dict:
     """切换当前活动环境"""
     with _config_transaction():
-        cfg = load_config()
+        cfg = load_config_for_write()
         target_env = next((e for e in cfg["environments"] if e.get("id") == env_id), None)
         if not target_env:
             raise ValueError(f"环境 ID {env_id} 不存在")
@@ -284,7 +332,7 @@ def save_environment(env_data: dict) -> dict:
     全面支持动态扩展属性，杜绝新业务字段被覆盖或丢弃。
     """
     with _config_transaction():
-        cfg = load_config()
+        cfg = load_config_for_write()
         env_id = env_data.get("id")
         is_new = False
 
@@ -341,7 +389,7 @@ def save_environment(env_data: dict) -> dict:
 def delete_environment(env_id: str) -> dict:
     """删除环境（至少保留一个环境）"""
     with _config_transaction():
-        cfg = load_config()
+        cfg = load_config_for_write()
         if len(cfg["environments"]) <= 1:
             raise ValueError("至少需要保留一个环境配置，无法全部删除")
 

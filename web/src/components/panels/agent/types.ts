@@ -38,7 +38,7 @@ export interface ChatMetadata {
 
 export interface ChatMessage {
   id: string
-  role: 'user' | 'assistant'
+  role: 'user' | 'assistant' | 'system'
   content: string
   attachments?: AttachmentData[]
   thought?: string
@@ -51,6 +51,7 @@ export interface ChatMessage {
     step: number
     output: string
     status?: 'running' | 'success' | 'error'
+    kind?: string
   }>
   pendingApproval?: ApprovalData
   questionCards?: AgentQuestionData[]

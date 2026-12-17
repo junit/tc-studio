@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 import asyncio
 import hashlib
 import logging
+import threading
 import time
 import uuid
 from typing import Any, Callable
@@ -240,7 +241,8 @@ class McpRuntime:
 
     @asynccontextmanager
     async def connect(self, scope: AuthScope, asset_id: str, *, allow_authorization: bool = False, interaction: McpInteraction | None = None,
-                      lifetime: float = 0, message_handler=None, guard=None, cancelled=None, _candidate_artifact_id: str = ""):
+                      lifetime: float = 0, message_handler=None, guard=None, cancelled=None, _candidate_artifact_id: str = "",
+                      binding_nonce: str | None = None):
         asset, config = self.asset(scope, asset_id)
         if _candidate_artifact_id:
             if config.transport != "stdio" or not config.build_artifact_id or config.template_id:
@@ -251,160 +253,194 @@ class McpRuntime:
         if asset["visibility"] != "personal":
             raise AuthorizationRequired("请先从共享模板创建个人连接")
         oauth_lease = None
+        oauth_state_lock = threading.Lock()
+
+        def release_oauth_lease_locked() -> None:
+            nonlocal oauth_lease
+            with oauth_state_lock:
+                lease_to_release = oauth_lease
+                oauth_lease = None
+                if lease_to_release is not None:
+                    self.store.release_lease(
+                        scope, asset_id, "oauth", lease_to_release["lease_id"]
+                    )
+
         if not 0 <= lifetime <= 900:
             raise ValueError("连接生命周期无效")
         budget = config.connect_timeout + config.call_timeout + (INTERACTION_SECONDS if interaction else 0) + lifetime
         async with self._slot(scope, asset, config, user_wait=interaction is not None, lifetime=lifetime,
                               remote=not _candidate_artifact_id, guard=guard, cancelled=cancelled) as (ticket, feedback):
-            ready = False
-            try:
-                async with AsyncExitStack() as stack:
-                    stack.enter_context(remote_deadline(budget))
-                    if config.transport == "stdio":
-                        transport = open_stdio(self.store, self.vault, scope, asset_id, config.stdio_template_id,
-                                               artifact_id=config.build_artifact_id, operation_timeout=budget)
-                        http, storage = None, None
-                    else:
-                        headers = self._static_headers(scope, asset_id, config)
-                        auth, storage = None, None
-                        if config.auth_type in OAUTH_TYPES:
-                            if not self.vault or asset["visibility"] != "personal":
-                                raise AuthorizationRequired("请先从模板创建个人连接并配置扩展主密钥")
-                            oauth_lease = self.store.acquire_lease(scope, asset_id, "oauth", ttl=budget + 30)
-                            if oauth_lease is None:
-                                raise ExtensionConflict("此连接正在处理另一项授权或刷新")
-                            storage = TokenStorage(
-                                self.store, self.vault, scope, asset_id, lease_id=oauth_lease["lease_id"], expected_version=asset["version"], config=config,
-                                on_refresh=lambda current: self.admission.refreshed(scope, asset, ticket, current, oauth_lease["lease_id"]),
-                            )
-                            if config.auth_type == "oauth" and not allow_authorization and await storage.get_tokens() is None:
-                                raise AuthorizationRequired()
-                            auth = (DurableProvider(storage, config, allow_authorization=allow_authorization) if config.auth_type == "oauth"
-                                    else machine_provider(storage, config))
-                        def check_request():
-                            if storage and oauth_lease:
-                                storage.check()
-                            current, _ = self.asset(scope, asset_id)
-                            credential_version = storage.credential_version if storage else asset["credential_version"]
-                            if current["version"] != asset["version"] or (config.auth_type not in OAUTH_TYPES or oauth_lease is not None) and current["credential_version"] != credential_version:
-                                raise ExtensionConflict("发送请求前连接或凭据已变更")
-                            if cancelled and cancelled():
-                                raise ExtensionPermissionError("任务已取消")
-                            if guard:
-                                guard()
-
-                        async def before_request(_request):
-                            await anyio.to_thread.run_sync(check_request)
-                            await freeze_oauth(_request)
-
-                        async def freeze_oauth(request=None):
-                            nonlocal oauth_lease
-                            if not storage or not oauth_lease or http is None:
-                                return
-                            token = await storage.get_tokens()
-                            if not token or token.expires_in is not None and token.expires_in <= 0:
-                                return
-                            authorization = "Bearer " + token.access_token
-                            if request is not None and (
-                                request.url.copy_with(query=None) != httpx2.URL(config.url).copy_with(query=None)
-                                or request.headers.get("Authorization") != authorization
-                            ):
-                                return
-                            # Token acquisition is complete. Release before the
-                            # MCP handshake/RPC, retaining one fixed token and
-                            # never replaying a write after a late 401.
-                            http.auth = None
-                            http.headers["Authorization"] = authorization
-
-                            async def same_origin_only(request):
-                                if origin(str(request.url)) != origin(config.url):
-                                    raise ExtensionPermissionError("禁止向其他来源转发个人凭据")
-
-                            http.event_hooks["request"].append(same_origin_only)
-                            self.store.release_lease(scope, asset_id, "oauth", oauth_lease["lease_id"])
-                            oauth_lease = None
-
-                        # HTTP hooks run before DNS. Recheck at the actual send
-                        # boundary too, including static credentials and SSE.
-                        provider_auth, static_headers, http = auth, headers, None
-
-                        def factory(headers=None, timeout=None, auth=None):
-                            nonlocal http
-                            http = httpx2.AsyncClient(
-                                headers={**static_headers, **(headers or {})}, auth=auth if auth is not None else provider_auth,
-                                timeout=timeout if timeout is not None else httpx2.Timeout(config.stream_timeout, connect=config.connect_timeout),
-                                trust_env=False, follow_redirects=False,
-                                event_hooks={"response": [feedback.response], "request": [before_request]},
-                                transport=GuardedTransport(NetworkPolicy(scope=scope, database_path=self.store.path), resource_url=config.url,
-                                                           secret_headers=set(static_headers), request_guard=check_request),
-                            )
-                            return http
-
-                        if config.transport == "sse":
-                            # SDK owns the one client created by this factory.
-                            transport = sse_client(config.url, timeout=config.connect_timeout, sse_read_timeout=config.stream_timeout,
-                                                   httpx_client_factory=factory, auth=auth)
+            for attempt in (0, 1):
+                allow_optimistic_freeze = attempt == 0
+                used_optimistic_freeze = False
+                saw_init_401 = False
+                ready = False
+                try:
+                    async with AsyncExitStack() as stack:
+                        stack.enter_context(remote_deadline(budget))
+                        if config.transport == "stdio":
+                            transport = open_stdio(self.store, self.vault, scope, asset_id, config.stdio_template_id,
+                                                   artifact_id=config.build_artifact_id, operation_timeout=budget)
+                            http, storage = None, None
                         else:
-                            http = await stack.enter_async_context(factory())
-                            transport = streamable_http_client(config.url, http_client=http, max_sse_event_size=256 * 1024)
+                            headers = self._static_headers(scope, asset_id, config)
+                            auth, storage = None, None
+                            if config.auth_type in OAUTH_TYPES:
+                                if not self.vault or asset["visibility"] != "personal":
+                                    raise AuthorizationRequired("请先从模板创建个人连接并配置扩展主密钥")
+                                if attempt > 0:
+                                    current_asset, _ = self.asset(scope, asset_id)
+                                    if current_asset["version"] != asset["version"]:
+                                        raise ExtensionConflict("重试期间连接或凭据已变更")
+                                oauth_lease = self.store.acquire_lease(scope, asset_id, "oauth", ttl=budget + 30)
+                                if oauth_lease is None:
+                                    raise ExtensionConflict("此连接正在处理另一项授权或刷新")
+                                storage = TokenStorage(
+                                    self.store, self.vault, scope, asset_id, lease_id=oauth_lease["lease_id"], expected_version=asset["version"], config=config,
+                                    on_refresh=lambda current: self.admission.refreshed(scope, asset, ticket, current, oauth_lease["lease_id"]),
+                                )
+                                if config.auth_type == "oauth" and not allow_authorization and await storage.get_tokens() is None:
+                                    raise AuthorizationRequired()
+                                auth = (DurableProvider(storage, config, allow_authorization=allow_authorization, binding_nonce=binding_nonce) if config.auth_type == "oauth"
+                                        else machine_provider(storage, config))
+                            def check_request():
+                                with oauth_state_lock:
+                                    active_lease = oauth_lease
+                                    if storage and active_lease is not None:
+                                        storage.check()
+                                current, _ = self.asset(scope, asset_id)
+                                credential_version = storage.credential_version if storage else asset["credential_version"]
+                                if current["version"] != asset["version"] or (config.auth_type not in OAUTH_TYPES or active_lease is not None) and current["credential_version"] != credential_version:
+                                    raise ExtensionConflict("发送请求前连接或凭据已变更")
+                                if cancelled and cancelled():
+                                    raise ExtensionPermissionError("任务已取消")
+                                if guard:
+                                    guard()
+
+                            async def before_request(_request):
+                                await anyio.to_thread.run_sync(check_request)
+                                if allow_optimistic_freeze:
+                                    await freeze_oauth(_request)
+
+                            async def track_init_401(response):
+                                nonlocal saw_init_401
+                                if not ready and response.status_code == 401:
+                                    saw_init_401 = True
+
+                            async def freeze_oauth(request=None):
+                                nonlocal oauth_lease, used_optimistic_freeze
+                                with oauth_state_lock:
+                                    current_lease = oauth_lease
+                                if not storage or not current_lease or http is None:
+                                    return
+                                token = await storage.get_tokens()
+                                if not token or token.expires_in is not None and token.expires_in <= 0:
+                                    return
+                                authorization = "Bearer " + token.access_token
+                                if request is not None and (
+                                    request.url.copy_with(query=None) != httpx2.URL(config.url).copy_with(query=None)
+                                    or request.headers.get("Authorization") != authorization
+                                ):
+                                    return
+                                # Token acquisition is complete. Release before the
+                                # MCP handshake/RPC, retaining one fixed token and
+                                # never replaying a write after a late 401.
+                                http.auth = None
+                                http.headers["Authorization"] = authorization
+
+                                async def same_origin_only(request):
+                                    if origin(str(request.url)) != origin(config.url):
+                                        raise ExtensionPermissionError("禁止向其他来源转发个人凭据")
+
+                                http.event_hooks["request"].append(same_origin_only)
+                                if allow_optimistic_freeze and not ready:
+                                    used_optimistic_freeze = True
+                                await anyio.to_thread.run_sync(release_oauth_lease_locked)
+
+                            # HTTP hooks run before DNS. Recheck at the actual send
+                            # boundary too, including static credentials and SSE.
+                            provider_auth, static_headers, http = auth, headers, None
+
+                            def factory(headers=None, timeout=None, auth=None):
+                                nonlocal http
+                                http = httpx2.AsyncClient(
+                                    headers={**static_headers, **(headers or {})}, auth=auth if auth is not None else provider_auth,
+                                    timeout=timeout if timeout is not None else httpx2.Timeout(config.stream_timeout, connect=config.connect_timeout),
+                                    trust_env=False, follow_redirects=False,
+                                    event_hooks={"response": [track_init_401, feedback.response], "request": [before_request]},
+                                    transport=GuardedTransport(NetworkPolicy(scope=scope, database_path=self.store.path), resource_url=config.url,
+                                                               secret_headers=set(static_headers), request_guard=check_request),
+                                )
+                                return http
+
+                            if config.transport == "sse":
+                                # SDK owns the one client created by this factory.
+                                transport = sse_client(config.url, timeout=config.connect_timeout, sse_read_timeout=config.stream_timeout,
+                                                       httpx_client_factory=factory, auth=auth)
+                            else:
+                                http = await stack.enter_async_context(factory())
+                                transport = streamable_http_client(config.url, http_client=http, max_sse_event_size=256 * 1024)
+                                if allow_optimistic_freeze:
+                                    await freeze_oauth()
+                        # Some stdio MCP servers close the pipe when they receive
+                        # the SDK's auto-discovery probe. Keep HTTP auto-negotiation,
+                        # while using the stable initialize flow for an unspecified
+                        # stdio mode. An explicit 2026 mode remains authoritative.
+                        client_mode = (
+                            "legacy"
+                            if config.transport == "stdio" and config.mode == "auto"
+                            else config.mode
+                        )
+                        client = await stack.enter_async_context(Client(
+                            transport, mode=client_mode, cache=None, read_timeout_seconds=config.call_timeout,
+                            elicitation_callback=interaction.elicit if interaction else None,
+                            list_roots_callback=interaction.roots if interaction and config.roots_enabled else None,
+                            sampling_callback=interaction.sample if interaction and config.sampling_enabled and interaction.sampler_factory else None,
+                            message_handler=message_handler,
+                        ))
+                        if storage and http and oauth_lease:
+                            # OAuth had to refresh or re-authorize during init.
+                            # Freeze the resulting token before yielding so
+                            # concurrent calls do not wait on the refresh lease.
+                            token = await storage.get_tokens()
+                            if not token:
+                                raise AuthorizationRequired()
                             await freeze_oauth()
-                    # Some stdio MCP servers close the pipe when they receive
-                    # the SDK's auto-discovery probe. Keep HTTP auto-negotiation,
-                    # while using the stable initialize flow for an unspecified
-                    # stdio mode. An explicit 2026 mode remains authoritative.
-                    client_mode = (
-                        "legacy"
-                        if config.transport == "stdio" and config.mode == "auto"
-                        else config.mode
-                    )
-                    client = await stack.enter_async_context(Client(
-                        transport, mode=client_mode, cache=None, read_timeout_seconds=config.call_timeout,
-                        elicitation_callback=interaction.elicit if interaction else None,
-                        list_roots_callback=interaction.roots if interaction and config.roots_enabled else None,
-                        sampling_callback=interaction.sample if interaction and config.sampling_enabled and interaction.sampler_factory else None,
-                        message_handler=message_handler,
-                    ))
-                    if storage and http and oauth_lease:
-                        # OAuth is used only to establish the initial session.
-                        # Freeze the resulting token before yielding the
-                        # connection so ordinary concurrent calls do not
-                        # serialize behind the refresh lease and no later
-                        # write can be replayed by the SDK auth flow.
-                        token = await storage.get_tokens()
-                        if not token:
-                            raise AuthorizationRequired()
-                        await freeze_oauth()
-                        if oauth_lease:
-                            raise AuthorizationRequired("OAuth 令牌已到期，请重试连接")
-                    ready = True
-                    yield client, http, storage, asset, config
-            except (AuthorizationRequired, ExtensionConflict, ExtensionPermissionError, SecretConfigurationError, ExtensionQuotaExceeded, StdioUnavailable):
-                raise
-            except ExceptionGroup as group:
-                # Preserve SDK task-group wrapped domain errors; discard raw bodies.
-                def find(error):
-                    if isinstance(error, (AuthorizationRequired, ExtensionConflict, ExtensionPermissionError, SecretConfigurationError, ExtensionQuotaExceeded, StdioUnavailable)):
-                        return error
-                    if isinstance(error, BaseExceptionGroup):
-                        return next((item for child in error.exceptions if (item := find(child)) is not None), None)
-                    return None
-                domain = find(group)
-                if domain:
-                    raise domain from None
-                if interaction and interaction.resource_failed:
-                    raise ExtensionPermissionError("MCP 输入或资源权限请求已被拒绝、取消或失效") from None
-                if not _candidate_artifact_id:
-                    feedback.record(group, connecting=not ready)
-                raise UpstreamError(_network_failure_message(group) or "MCP 连接中断或服务响应无效，请检查连接并重试") from None
-            except Exception as exc:
-                if interaction and interaction.resource_failed:
-                    raise ExtensionPermissionError("MCP 输入或资源权限请求已被拒绝、取消或失效") from None
-                if not _candidate_artifact_id:
-                    feedback.record(exc, connecting=not ready)
-                raise UpstreamError(_network_failure_message(exc) or "MCP 连接失败或请求超时，请检查连接和个人授权") from None
-            finally:
-                if oauth_lease:
-                    self.store.release_lease(scope, asset_id, "oauth", oauth_lease["lease_id"])
+                            if oauth_lease:
+                                raise AuthorizationRequired("OAuth 令牌已到期，请重试连接")
+                        ready = True
+                        yield client, http, storage, asset, config
+                        return
+                except (AuthorizationRequired, ExtensionConflict, ExtensionPermissionError, SecretConfigurationError, ExtensionQuotaExceeded, StdioUnavailable):
+                    raise
+                except ExceptionGroup as group:
+                    # Preserve SDK task-group wrapped domain errors; discard raw bodies.
+                    def find(error):
+                        if isinstance(error, (AuthorizationRequired, ExtensionConflict, ExtensionPermissionError, SecretConfigurationError, ExtensionQuotaExceeded, StdioUnavailable)):
+                            return error
+                        if isinstance(error, BaseExceptionGroup):
+                            return next((item for child in error.exceptions if (item := find(child)) is not None), None)
+                        return None
+                    domain = find(group)
+                    if domain:
+                        raise domain from None
+                    if interaction and interaction.resource_failed:
+                        raise ExtensionPermissionError("MCP 输入或资源权限请求已被拒绝、取消或失效") from None
+                    if not ready and attempt == 0 and used_optimistic_freeze and saw_init_401:
+                        continue
+                    if not _candidate_artifact_id:
+                        feedback.record(group, connecting=not ready)
+                    raise UpstreamError(_network_failure_message(group) or "MCP 连接中断或服务响应无效，请检查连接并重试") from None
+                except Exception as exc:
+                    if interaction and interaction.resource_failed:
+                        raise ExtensionPermissionError("MCP 输入或资源权限请求已被拒绝、取消或失效") from None
+                    if not ready and attempt == 0 and used_optimistic_freeze and saw_init_401:
+                        continue
+                    if not _candidate_artifact_id:
+                        feedback.record(exc, connecting=not ready)
+                    raise UpstreamError(_network_failure_message(exc) or "MCP 连接失败或请求超时，请检查连接和个人授权") from None
+                finally:
+                    release_oauth_lease_locked()
 
     @staticmethod
     async def _pages(method, field: str, *, guard: Callable[[], None] | None = None) -> list[dict[str, Any]]:
@@ -430,11 +466,11 @@ class McpRuntime:
         raise ValueError("MCP 目录分页超过上限")
 
     async def discover(self, scope: AuthScope, asset_id: str, *, persist: bool = True, allow_authorization: bool = False,
-                       _candidate_artifact_id: str = "") -> dict[str, Any]:
+                       _candidate_artifact_id: str = "", binding_nonce: str | None = None) -> dict[str, Any]:
         if _candidate_artifact_id and persist:
             raise ValueError("候选版本目录不能覆盖当前连接目录")
         revision = await anyio.to_thread.run_sync(lambda: self.store.catalog_revision(scope, asset_id))
-        async with self.connect(scope, asset_id, allow_authorization=allow_authorization, **({"_candidate_artifact_id": _candidate_artifact_id} if _candidate_artifact_id else {})) as (client, _http, _storage, asset, config):
+        async with self.connect(scope, asset_id, allow_authorization=allow_authorization, binding_nonce=binding_nonce, **({"_candidate_artifact_id": _candidate_artifact_id} if _candidate_artifact_id else {})) as (client, _http, _storage, asset, config):
             with remote_deadline(config.call_timeout):
                 capabilities = client.server_capabilities
                 tools = await self._pages(client.list_tools, "tools") if capabilities.tools else []
@@ -568,7 +604,7 @@ class McpRuntime:
                     while True:
                         await anyio.sleep(0.25)
                         try:
-                            check_current()
+                            await anyio.to_thread.run_sync(check_current)
                             revoked = False
                         except (ExtensionConflict, ExtensionPermissionError, ValueError) as exc:
                             fenced_error = exc
@@ -728,7 +764,7 @@ class McpRuntime:
                         while True:
                             await anyio.sleep(0.25)
                             try:
-                                check_current()
+                                await anyio.to_thread.run_sync(check_current)
                             except (ValueError, PermissionError) as exc:
                                 fenced_error = exc
                                 tasks.cancel_scope.cancel()

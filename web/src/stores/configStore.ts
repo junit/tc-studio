@@ -1,4 +1,6 @@
 import { create } from 'zustand'
+import { extractApiError } from '@/lib/http'
+import { DEFAULT_TIM_DOMAIN } from '@/lib/defaults'
 
 export interface Environment {
   id: string
@@ -68,7 +70,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     sdkappid: 0,
     secret_key: '',
     admin_user: 'administrator',
-    domain: 'console.tim.qq.com',
+    domain: DEFAULT_TIM_DOMAIN,
     delay_sec: 0.05,
   },
   isLoading: false,
@@ -96,6 +98,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
             tc_secret_id: active_env.tc_secret_id,
             tc_secret_key: active_env.tc_secret_key,
             tc_region: active_env.tc_region,
+            tc_endpoint: active_env.tc_endpoint,
             live_push_domain: active_env.live_push_domain,
             live_play_domain: active_env.live_play_domain,
             live_push_key: active_env.live_push_key,
@@ -143,6 +146,11 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(envData),
       })
+      if (!res.ok) {
+        const message = await extractApiError(res, '保存失败')
+        set({ isSaving: false })
+        return { success: false, message }
+      }
       const json = await res.json()
       if (json.status === 'success') {
         await get().fetchEnvironments()
@@ -150,7 +158,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         return { success: true, data: json.data }
       } else {
         set({ isSaving: false })
-        return { success: false, message: json.message || '保存失败' }
+        return { success: false, message: json.detail || json.message || '保存失败' }
       }
     } catch (e: any) {
       console.error('Save environment failed', e)
@@ -164,12 +172,15 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       const res = await fetch(`/api/environments/${envId}`, {
         method: 'DELETE',
       })
+      if (!res.ok) {
+        return { success: false, message: await extractApiError(res, '删除失败') }
+      }
       const json = await res.json()
       if (json.status === 'success') {
         await get().fetchEnvironments()
         return { success: true }
       } else {
-        return { success: false, message: json.message || '删除失败' }
+        return { success: false, message: json.detail || json.message || '删除失败' }
       }
     } catch (e: any) {
       return { success: false, message: e.message || '网络请求异常' }
@@ -187,6 +198,14 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
           ...(service ? { service } : {}),
         }),
       })
+      if (!res.ok) {
+        const errMsg = await extractApiError(res, '连接或鉴权失败')
+        set({
+          isTesting: false,
+          testResult: { is_ok: false, message: errMsg },
+        })
+        return
+      }
       const json = await res.json()
       set({
         isTesting: false,

@@ -73,7 +73,7 @@ const ApiItem: React.FC<ApiItemProps> = ({
         </p>
       </div>
 
-      <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+      <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity">
         <button
           onClick={(e) => onSetBatchTarget(e, api)}
           title={

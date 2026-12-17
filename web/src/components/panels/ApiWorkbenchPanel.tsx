@@ -41,7 +41,10 @@ import { useApiStore, ApiMeta, ApiTab, ApiField, initializeFormData, smartMatchA
 import { useBatchStore } from '@/stores/batchStore'
 import { useConfigStore } from '@/stores/configStore'
 import { ApiDocsViewer } from '@/components/panels/ApiDocsViewer'
+import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { JsonCodeEditor } from '@/components/common/JsonCodeEditor'
+import { DEFAULT_SDK_APP_ID, DEFAULT_TC_REGION, DEFAULT_TIM_DOMAIN } from '@/lib/defaults'
+import { copyText } from '@/lib/clipboard'
 
 export type FieldTypeCategory = 'string' | 'number' | 'boolean' | 'list' | 'json'
 
@@ -1793,6 +1796,12 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
   const [copiedCurl, setCopiedCurl] = useState<boolean>(false)
   const [isResponseCollapsed, setIsResponseCollapsed] = useState<boolean>(false)
   const [isDocsModalOpen, setIsDocsModalOpen] = useState<boolean>(false)
+  const [pendingHighRiskConfirm, setPendingHighRiskConfirm] = useState<{
+    api: ApiMeta
+    payload: Record<string, any>
+    detail?: string
+  } | null>(null)
+  const [isConfirmingHighRisk, setIsConfirmingHighRisk] = useState<boolean>(false)
 
   // 动态融合预定义字段与当前 payload 中的所有字段，确保所有参数在表单模式下均清晰可视并可编辑
   const effectiveFields = useMemo(() => {
@@ -2055,6 +2064,25 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     }
   }
 
+  const executeSingleInvoke = async (
+    targetApi: ApiMeta,
+    payload: Record<string, any>,
+    options?: { confirmHighRisk?: boolean; approvedHighRiskPaths?: string[] }
+  ) => {
+    const res = await invokeSingleApi(targetApi.api_id, payload, isPreviewMode, options)
+    if (res?.requiresConfirmation && !options?.confirmHighRisk) {
+      setPendingHighRiskConfirm({
+        api: targetApi,
+        payload,
+        detail: typeof res.detail === 'string' ? res.detail : undefined,
+      })
+      return
+    }
+    if (currentTab && currentTab.apiId === targetApi.api_id) {
+      updateTab(currentTab.id, { invokeResponse: res })
+    }
+  }
+
   const handleSend = async () => {
     if (!activeApi || isInvoking) return
     if (isResponseCollapsed) {
@@ -2072,16 +2100,21 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     } else {
       payload = sanitizePayloadTypes(formData, effectiveFields)
     }
-    const res = await invokeSingleApi(activeApi.api_id, payload, isPreviewMode)
-    if (currentTab) {
-      updateTab(currentTab.id, { invokeResponse: res })
+    if (!isPreviewMode && activeApi.is_high_risk) {
+      setPendingHighRiskConfirm({ api: activeApi, payload })
+      return
     }
+    await executeSingleInvoke(activeApi, payload)
   }
 
-  const handleCopy = (content: string) => {
-    navigator.clipboard.writeText(content)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
+  const handleCopy = async (content: string) => {
+    const ok = await copyText(content)
+    if (ok) {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    } else {
+      showToast({ type: 'error', message: '复制失败，请检查剪贴板权限后重试' })
+    }
   }
 
   const handleSetBatch = () => {
@@ -2093,8 +2126,8 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
 
   const isApi3 = Boolean(activeApi?.service_type && activeApi.service_type !== 'im')
   const endpointHost = isApi3
-    ? (config.tc_endpoint || activeApi?.endpoint || `${activeApi?.service_name || 'live'}.tencentcloudapi.com`)
-    : (config.domain || 'console.tim.qq.com')
+    ? (config.tc_endpoint || activeApi?.endpoint || `${activeApi?.service_name || activeApi?.service_type || 'live'}.tencentcloudapi.com`)
+    : (config.domain || DEFAULT_TIM_DOMAIN)
 
   // 拼接完整的 URL
   const fullCommand = useMemo(() => {
@@ -2125,15 +2158,15 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
         : JSON.stringify(sanitizePayloadTypes(formData, activeApi?.fields), null, 2)
 
     if (isApi3) {
-      const endpoint = config.tc_endpoint || activeApi.endpoint || `${activeApi.service_name || 'live'}.tencentcloudapi.com`
+      const endpoint = config.tc_endpoint || activeApi.endpoint || `${activeApi.service_name || activeApi.service_type || 'live'}.tencentcloudapi.com`
       const action = activeApi.action || activeApi.command
-      const version = activeApi.version || '2018-08-01'
-      const region = config.tc_region || 'ap-guangzhou'
+      const version = activeApi.version || ''
+      const region = config.tc_region || DEFAULT_TC_REGION
       const secId = config.tc_secret_id || 'YOUR_SECRET_ID'
       return `curl -X POST "https://${endpoint}" \\\n  -H "Content-Type: application/json; charset=utf-8" \\\n  -H "X-TC-Action: ${action}" \\\n  -H "X-TC-Version: ${version}" \\\n  -H "X-TC-Region: ${region}" \\\n  -H "X-TC-Timestamp: $(date +%s)" \\\n  -H "Authorization: TC3-HMAC-SHA256 Credential=${secId}/..." \\\n  -d '${currentPayload}'`
     }
 
-    const sdkappid = config.sdkappid || 1400000000
+    const sdkappid = config.sdkappid || DEFAULT_SDK_APP_ID
     const admin = config.admin_user || 'administrator'
     const queryUrl = `${fullUrl}?sdkappid=${sdkappid}&identifier=${admin}&usersig=USER_SIG_HERE&random=99999999&contenttype=json`
     return `curl -X POST "${queryUrl}" \\\n  -H "Content-Type: application/json;charset=utf-8" \\\n  -d '${currentPayload}'`
@@ -2195,8 +2228,12 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
   }, [effectiveCurlCommand])
 
   // 复制可执行的真实命令（含实时签名，用于终端脱机运行）
-  const handleCopyExecutableCurl = () => {
-    navigator.clipboard.writeText(effectiveCurlCommand)
+  const handleCopyExecutableCurl = async () => {
+    const ok = await copyText(effectiveCurlCommand)
+    if (!ok) {
+      showToast({ type: 'error', message: '复制失败，请检查剪贴板权限后重试' })
+      return
+    }
     setCopiedCurl(true)
     setTimeout(() => setCopiedCurl(false), 2000)
 
@@ -2219,8 +2256,12 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
   }
 
   // 复制脱敏命令模板（用于分享、工单提交与归档）
-  const handleCopyMaskedCurl = () => {
-    navigator.clipboard.writeText(maskedCurlCommand)
+  const handleCopyMaskedCurl = async () => {
+    const ok = await copyText(maskedCurlCommand)
+    if (!ok) {
+      showToast({ type: 'error', message: '复制失败，请检查剪贴板权限后重试' })
+      return
+    }
     setCopiedCurl(true)
     setTimeout(() => setCopiedCurl(false), 2000)
     showToast({
@@ -2247,10 +2288,10 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
   // 根据当前 API 服务协议类型（腾讯云 API 3.0 vs 即时通信 IM REST）动态生成请求头表 (Headers)
   const effectiveHeaders = useMemo(() => {
     if (isApi3 && activeApi) {
-      const endpoint = config.tc_endpoint || activeApi.endpoint || `${activeApi.service_name || 'live'}.tencentcloudapi.com`
+      const endpoint = config.tc_endpoint || activeApi.endpoint || `${activeApi.service_name || activeApi.service_type || 'live'}.tencentcloudapi.com`
       const action = activeApi.action || activeApi.command
-      const version = activeApi.version || '2018-08-01'
-      const region = config.tc_region || 'ap-guangzhou'
+      const version = activeApi.version || ''
+      const region = config.tc_region || DEFAULT_TC_REGION
       const secId = config.tc_secret_id
         ? `${config.tc_secret_id.slice(0, 8)}...${config.tc_secret_id.slice(-4)}`
         : '未配置 (请在环境配置中填写)'
@@ -2335,7 +2376,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     return [
       {
         key: 'sdkappid',
-        value: String(config.sdkappid || 1400000000),
+        value: String(config.sdkappid || DEFAULT_SDK_APP_ID),
         desc: '腾讯云 IM 应用 SDKAppID',
         required: true,
       },
@@ -2704,11 +2745,11 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
             {activeApi.doc_id && (
               <button
                 type="button"
-                onClick={() => {
-                  navigator.clipboard.writeText(String(activeApi.doc_id))
+                onClick={async () => {
+                  const ok = await copyText(String(activeApi.doc_id))
                   showToast({
-                    type: 'success',
-                    message: `已复制文档 ID: ${activeApi.doc_id}`,
+                    type: ok ? 'success' : 'error',
+                    message: ok ? `已复制文档 ID: ${activeApi.doc_id}` : '复制失败，请检查剪贴板权限后重试',
                   })
                 }}
                 className="font-mono text-[10px] text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 px-1.5 py-0.5 rounded border border-slate-200/70 dark:border-slate-750 cursor-pointer flex items-center gap-1 transition-colors shrink-0"
@@ -2798,11 +2839,11 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
             {/* 快速复制接口完整 URL */}
             <button
               type="button"
-              onClick={() => {
-                navigator.clipboard.writeText(fullUrl)
+              onClick={async () => {
+                const ok = await copyText(fullUrl)
                 showToast({
-                  type: 'success',
-                  message: `已复制接口 URL: ${fullUrl}`,
+                  type: ok ? 'success' : 'error',
+                  message: ok ? `已复制接口 URL: ${fullUrl}` : '复制失败，请检查剪贴板权限后重试',
                 })
               }}
               className="mr-1.5 p-1 rounded-md text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
@@ -4018,11 +4059,12 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
 
             <button
               type="button"
-              onClick={() => {
-                navigator.clipboard.writeText(contextMenu.tab!.api.command)
+              onClick={async () => {
+                const cmd = contextMenu.tab!.api.command
+                const ok = await copyText(cmd)
                 showToast({
-                  type: 'success',
-                  message: `已复制命令: ${contextMenu.tab!.api.command}`,
+                  type: ok ? 'success' : 'error',
+                  message: ok ? `已复制命令: ${cmd}` : '复制失败，请检查剪贴板权限后重试',
                 })
                 setContextMenu((prev) => ({ ...prev, visible: false }))
               }}
@@ -4036,7 +4078,10 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  window.open(contextMenu.tab!.api.doc_url, '_blank')
+                  const docUrl = contextMenu.tab!.api.doc_url
+                  if (/^https?:\/\//i.test(docUrl)) {
+                    window.open(docUrl, '_blank', 'noopener,noreferrer')
+                  }
                   setContextMenu((prev) => ({ ...prev, visible: false }))
                 }}
                 className="flex w-full items-center gap-2 px-2.5 py-1.5 rounded-lg text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white cursor-pointer"
@@ -4094,6 +4139,35 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {pendingHighRiskConfirm && (
+        <ConfirmationDialog
+          title={`确认执行高危接口「${pendingHighRiskConfirm.api.name}」？`}
+          description={
+            pendingHighRiskConfirm.detail ||
+            `即将对线上环境发起真实调用：${pendingHighRiskConfirm.api.api_id}（${pendingHighRiskConfirm.api.command}）。高危操作可能造成不可逆的数据变更或删除，请核对参数后确认执行。`
+          }
+          confirmLabel="确认执行"
+          destructive
+          busy={isConfirmingHighRisk}
+          onCancel={() => {
+            if (!isConfirmingHighRisk) setPendingHighRiskConfirm(null)
+          }}
+          onConfirm={async () => {
+            const target = pendingHighRiskConfirm
+            if (!target || isConfirmingHighRisk) return
+            setIsConfirmingHighRisk(true)
+            try {
+              setPendingHighRiskConfirm(null)
+              await executeSingleInvoke(target.api, target.payload, {
+                confirmHighRisk: true,
+                approvedHighRiskPaths: [target.api.api_id],
+              })
+            } finally {
+              setIsConfirmingHighRisk(false)
+            }
+          }}
+        />
       )}
     </div>
   )

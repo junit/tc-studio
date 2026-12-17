@@ -11,6 +11,9 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:scripts": "node scripts/run-all-tests.mjs",
+    "test:all": "node --experimental-strip-types --test tests/*.test.ts && node scripts/run-all-tests.mjs",
     "test:sse": "node --experimental-strip-types --test tests/sse.test.ts",
     "test:agent-stream": "node --experimental-strip-types scripts/test-agent-stream.mjs",
     "test:settings": "node --experimental-strip-types --test tests/agent-settings.test.ts",

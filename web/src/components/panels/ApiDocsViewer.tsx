@@ -31,6 +31,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { JsonCodeEditor } from '@/components/common/JsonCodeEditor'
 import { ApiMeta, useApiStore, getCleanApiName } from '@/stores/apiStore'
+import { copyText } from '@/lib/clipboard'
 
 export interface UrlParamItem {
   name: string
@@ -159,9 +160,13 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
   const [summary, setSummary] = useState<DocSummary | null>(null)
   const pollTimerRef = useRef<any>(null)
 
-  const handleCopyText = (text: string, label: string) => {
+  const handleCopyText = async (text: string, label: string) => {
     if (!text) return
-    navigator.clipboard.writeText(text)
+    const ok = await copyText(text)
+    if (!ok) {
+      showToast({ type: 'error', message: '复制失败，请检查剪贴板权限后重试' })
+      return
+    }
     setCopiedKey(text)
     showToast({
       type: 'success',
@@ -192,6 +197,7 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
   )
 
   const activeApiIdRef = useRef(api.api_id)
+  const syncEpochRef = useRef(0)
   const mountedRef = useRef(true)
 
   // 1. 获取当前接口的结构化文档
@@ -257,11 +263,14 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
   useEffect(() => {
     mountedRef.current = true
     activeApiIdRef.current = api.api_id
+    syncEpochRef.current += 1
+    setIsSyncingSingle(false)
     const controller = new AbortController()
     void fetchDoc(true, controller.signal)
     void fetchSummary(controller.signal)
     return () => {
       mountedRef.current = false
+      syncEpochRef.current += 1
       controller.abort()
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
     }
@@ -269,17 +278,21 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
 
   // 单接口即时同步 (支持指定数据源模式)
   const handleSingleSync = async (modeToUse: 'auto' | 'html' | 'api' = syncMode) => {
+    const requestedApiId = api.api_id
+    const requestedName = api.name
+    const at = syncEpochRef.current
     setIsSyncingSingle(true)
     try {
-      const res = await fetch(`/api/docs/sync/${api.api_id}?mode=${modeToUse}`, { method: 'POST' })
+      const res = await fetch(`/api/docs/sync/${requestedApiId}?mode=${modeToUse}`, { method: 'POST' })
       const data = await res.json()
+      if (!mountedRef.current || activeApiIdRef.current !== requestedApiId || syncEpochRef.current !== at) return
       if (data.status === 'success') {
         setDoc(data.data)
         fetchSummary()
         const srcText = data.data.source_mode === 'html' ? '静态网页 HTML' : '动态接口 API'
         showToast({
           type: 'success',
-          message: `接口「${api.name}」官方文档已通过【${srcText}】同步成功！`,
+          message: `接口「${requestedName}」官方文档已通过【${srcText}】同步成功！`,
         })
       } else {
         showToast({
@@ -288,12 +301,15 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
         })
       }
     } catch (e: any) {
+      if (!mountedRef.current || activeApiIdRef.current !== requestedApiId || syncEpochRef.current !== at) return
       showToast({
         type: 'warning',
         message: `同步异常: ${e.message}`,
       })
     } finally {
-      setIsSyncingSingle(false)
+      if (mountedRef.current && activeApiIdRef.current === requestedApiId && syncEpochRef.current === at) {
+        setIsSyncingSingle(false)
+      }
     }
   }
 
@@ -336,8 +352,12 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
   }
 
   // 复制内容
-  const handleCopy = (text: string, key: string) => {
-    navigator.clipboard.writeText(text)
+  const handleCopy = async (text: string, key: string) => {
+    const ok = await copyText(text)
+    if (!ok) {
+      showToast({ type: 'error', message: '复制失败，请检查剪贴板权限后重试' })
+      return
+    }
     setCopiedKey(key)
     setTimeout(() => setCopiedKey(null), 1800)
     showToast({ type: 'info', message: '已复制到剪贴板' })

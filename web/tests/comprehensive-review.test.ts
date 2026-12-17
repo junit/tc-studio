@@ -15,6 +15,8 @@ import xml from 'highlight.js/lib/languages/xml'
 import yaml from 'highlight.js/lib/languages/yaml'
 import { compileComponent } from '../scripts/test-mcp-observation.mjs'
 import { commandInvocation, type SlashCommand } from '../src/lib/slash-commands.ts'
+import { extractApiError } from '../src/lib/http.ts'
+import { copyText } from '../src/lib/clipboard.ts'
 
 test('commandInvocation ignores Object.prototype properties for declared parameter names', () => {
   const command: SlashCommand = {
@@ -41,6 +43,7 @@ test('MarkdownView blocks protocol-relative slash/backslash hrefs at render time
     useRef: (initial: unknown) => ({ current: initial }),
     useMemo: (factory: () => unknown) => factory(),
     useEffect: () => {},
+    memo: (component: unknown) => component,
   }
   const modules: Record<string, unknown> = {
     react: { default: react, ...react },
@@ -54,6 +57,8 @@ test('MarkdownView blocks protocol-relative slash/backslash hrefs at render time
     'highlight.js/styles/atom-one-dark.css': {},
     'lucide-react': new Proxy({}, { get: (_t, name) => String(name) }),
     '@/components/agent/EChartsViewer': { EChartsViewer: 'EChartsViewer' },
+    '@/components/common/LazyBoundary': { LazyBoundary: 'LazyBoundary', lazyComponent: () => () => null },
+    '@/lib/clipboard': { copyText: async () => true },
     '@/lib/auth': { fetchAuthenticatedBlob: async () => new Blob() },
   }
   const mod = { exports: {} as Record<string, (...args: unknown[]) => unknown> }
@@ -137,4 +142,58 @@ test('AgentMessageCards treats self-healed code parsing retries as non-fatal and
     executionLogs: [{ step: 1, output: friendlyRaw, status: 'error', kind: 'format_retry' }],
   })
   assert.equal(failedRun.status, 'failed')
+})
+
+test('EChartsViewer strips unsafe title links, sublinks, targets, formatter and extraCssText', async () => {
+  const source = await readFile(new URL('../src/components/agent/EChartsViewer.tsx', import.meta.url), 'utf8')
+  const match = source.match(/const _UNSAFE_ECHARTS_KEYS[\s\S]*?return clean\n\}/)
+  assert.ok(match, 'stripUnsafeEchartsContent helper must exist')
+  const fn = new Function(`${match[0].replace('export const ', 'const ').replace(/: any/g, '').replace(/: Record<string, any>/g, '')}; return stripUnsafeEchartsContent`)()
+  const sanitized = fn({
+    title: [
+      { text: 'ok', link: 'javascript:alert(1)', sublink: 'javascript:alert(2)', target: 'self', subtarget: 'self' },
+    ],
+    tooltip: { formatter: '<b>x</b>', extraCssText: 'background:url(x)' },
+    series: [{ type: 'bar', data: [1, 2], tooltip: { content: '<img onerror=1>' } }],
+  })
+  assert.equal(sanitized.title[0].text, 'ok')
+  assert.equal('link' in sanitized.title[0], false)
+  assert.equal('sublink' in sanitized.title[0], false)
+  assert.equal('target' in sanitized.title[0], false)
+  assert.equal('subtarget' in sanitized.title[0], false)
+  assert.equal('formatter' in sanitized.tooltip, false)
+  assert.equal('extraCssText' in sanitized.tooltip, false)
+  assert.equal('content' in sanitized.series[0].tooltip, false)
+})
+
+test('extractApiError handles string, list, object FastAPI details and plain text', async () => {
+  const stringRes = new Response(JSON.stringify({ detail: '高危确认失败' }), {
+    status: 428,
+    headers: { 'Content-Type': 'application/json' },
+  })
+  assert.equal(await extractApiError(stringRes, 'fallback'), '高危确认失败')
+
+  const listRes = new Response(
+    JSON.stringify({ detail: [{ loc: ['body', 'max_steps'], msg: 'must be <= 50' }] }),
+    { status: 422, headers: { 'Content-Type': 'application/json' } }
+  )
+  assert.equal(await extractApiError(listRes, 'fallback'), 'body.max_steps: must be <= 50')
+
+  const textRes = new Response('Service Unavailable', { status: 503 })
+  assert.equal(await extractApiError(textRes, 'fallback'), 'Service Unavailable')
+})
+
+test('copyText returns false cleanly without throwing when clipboard API is absent', async () => {
+  assert.equal(await copyText(''), false)
+  assert.equal(await copyText('hello'), false)
+})
+
+test('AgentChatMessages renders system topic boundary rows as isolated separators', async () => {
+  const source = await readFile(
+    new URL('../src/components/panels/agent/AgentChatMessages.tsx', import.meta.url),
+    'utf8'
+  )
+  assert.ok(source.includes("msg.role === 'system'"), 'must explicitly handle system topic boundary role')
+  assert.ok(source.includes('data-topic-boundary="true"'), 'must emit accessible topic boundary attribute')
+  assert.ok(source.includes('role="separator"'), 'must use separator landmark for topic divider')
 })

@@ -12,6 +12,12 @@ from typing import Dict, List, Optional, Type
 
 from apis.base import BaseTimApi, Field
 from core.runtime_paths import runtime_catalog_dir
+from core.service_registry import (
+    SERVICE_DESCRIPTORS,
+    default_version_for_service,
+    get_service_descriptor,
+    service_id_for_catalog_filename,
+)
 
 
 class DynamicTimApi(BaseTimApi):
@@ -27,10 +33,12 @@ class DynamicTimApi(BaseTimApi):
         self.command = data.get("command", "")
         self.full_command = data.get("full_command", "")
         self.action = data.get("action", data.get("command", ""))
-        self.version = data.get("version", "2018-08-01")
+        self.version = data.get("version") or default_version_for_service(self.service_type)
         self.endpoint = data.get("endpoint", "")
         self.doc_url = data.get("doc_url", "")
         self.description = data.get("description", "")
+        self.risk_level = data.get("risk_level")
+        self.is_destructive = data.get("is_destructive")
         self.sample_payload = data.get("sample_payload", {})
         self.fields = [
             Field(
@@ -162,22 +170,16 @@ class ApiRegistry:
             except Exception as e:
                 print(f"[WARN] Failed to load module {full_module_name}: {e}")
 
-        # 2. 动态扫描并读取所有云产品 API 目录 (支持 IM 166 个 API、云直播 CSS 261 项 API 3.0 及未来任意 *_full_catalog.json 插件)
+        # 2. 动态扫描并读取所有云产品 API 目录 (任意 *_full_catalog.json 插件)
         sources = self._catalog_sources()
-        preferred = ["tim_full_catalog.json", "live_full_catalog.json"]
+        preferred = [d.catalog_filename for d in SERVICE_DESCRIPTORS if d.catalog_filename]
         catalog_files = [
-            (
-                "im" if filename == "tim_full_catalog.json" else filename.removesuffix("_full_catalog.json"),
-                sources[filename],
-            )
+            (service_id_for_catalog_filename(filename), sources[filename])
             for filename in preferred
             if filename in sources
         ]
         catalog_files.extend(
-            (
-                filename.removesuffix("_full_catalog.json"),
-                sources[filename],
-            )
+            (service_id_for_catalog_filename(filename), sources[filename])
             for filename in sorted(sources)
             if filename not in preferred
         )
@@ -317,40 +319,16 @@ class ApiRegistry:
             st = getattr(api, "service_type", "im") or "im"
             service_counts[st] = service_counts.get(st, 0) + 1
 
-        known_defs = {
-            "im": {
-                "id": "im",
-                "name": "即时通信 IM",
-                "tag": "TIM",
-                "description": "单聊/群聊/全员推送/会话与资料管理等全量 REST API",
-                "doc_url": "https://cloud.tencent.com/document/product/269/1520"
-            },
-            "live": {
-                "id": "live",
-                "name": "云直播 (CSS)",
-                "tag": "CSS",
-                "description": "流状态查询/在线流管理/禁推流/断流/转码与录制规则/防盗链鉴权",
-                "doc_url": "https://cloud.tencent.com/document/product/267/20455"
-            }
-        }
-
         service_defs = []
-        for known_id in ("im", "live"):
-            if known_id in service_counts:
-                item = dict(known_defs[known_id])
-                item["api_count"] = service_counts[known_id]
-                service_defs.append(item)
+        seen_services: set[str] = set()
+        for desc in SERVICE_DESCRIPTORS:
+            if desc.id in service_counts:
+                seen_services.add(desc.id)
+                service_defs.append(desc.to_service_dict(api_count=service_counts[desc.id]))
 
         for st, count in service_counts.items():
-            if st not in ("im", "live"):
-                service_defs.append({
-                    "id": st,
-                    "name": f"腾讯云 {st.upper()}",
-                    "tag": st.upper(),
-                    "description": f"腾讯云 {st.upper()} 标准 API 3.0 云产品接口",
-                    "api_count": count,
-                    "doc_url": f"https://cloud.tencent.com/document/product/{st}"
-                })
+            if st not in seen_services:
+                service_defs.append(get_service_descriptor(st).to_service_dict(api_count=count))
 
         return service_defs
 

@@ -785,3 +785,126 @@ async def test_only_exact_oauth_callback_skips_login_and_access_logs_redact_quer
     for path, method in (("/api/extensions/oauth/callback/", "GET"), ("/api/extensions/oauth/callback", "POST"), ("/api/extensions", "GET")):
         await middleware(make_scope(path, method), receive, send)
         assert messages[-2]["status"] == 401
+
+
+def test_oauth_callback_requires_browser_binding_cookie(client, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    from core.extensions.oauth import AuthorizationRequired
+
+    http, actor, _manager, extensions = client
+    scope = actor[0].auth_scope
+    asset = extensions.save_mcp(
+        scope,
+        name="oauth csrf test",
+        config={"url": "https://mcp.example.com/mcp", "auth_type": "oauth"},
+    )
+    state_value = "s" * 32
+
+    async def fake_discover(_scope, _asset_id, *, allow_authorization=False, binding_nonce=None, **_kwargs):
+        assert allow_authorization is True
+        assert binding_nonce
+        import hashlib, json, time
+        from core.extensions.store import scope_values
+
+        payload = {
+            "attempt": "a1",
+            "code_verifier": "v1",
+            "client_metadata": {"redirect_uris": ["http://localhost:8000/api/extensions/oauth/callback"]},
+            "client_info": {"client_id": "cid"},
+            "oauth_metadata": None,
+            "protected_resource_metadata": None,
+            "protocol_version": None,
+            "auth_server_url": "https://auth.example.com",
+            "binding_hash": hashlib.sha256(binding_nonce.encode()).hexdigest(),
+        }
+        key_id, ciphertext = extensions.vault.seal(scope, asset["id"], "oauth.state", json.dumps(payload))
+        with extensions.store.connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO extension_oauth_states(state_hash,issuer,tenant_id,owner_subject,asset_id,asset_version,key_id,ciphertext,expires_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (hashlib.sha256(state_value.encode()).hexdigest(), *scope_values(scope), asset["id"], asset["version"], key_id, ciphertext, time.time() + 600),
+            )
+        raise AuthorizationRequired(authorization_url=f"https://auth.example.com/authorize?state={state_value}", attempt="a1")
+
+    monkeypatch.setattr(extensions.mcp, "discover", fake_discover)
+    auth_resp = http.post(f"/api/extensions/mcp/{asset['id']}/oauth/authorize")
+    assert auth_resp.status_code == 200
+    assert "tc_studio_oauth_bind" in auth_resp.cookies
+    cookie_val = auth_resp.cookies["tc_studio_oauth_bind"]
+    parsed_state = parse_qs(urlsplit(auth_resp.json()["authorization_url"]).query)["state"][0]
+
+    # Victim / cross-browser request without matching cookie must fail and must NOT consume state.
+    http.cookies.clear()
+    csrf_resp = http.get(
+        f"/api/extensions/oauth/callback?state={parsed_state}&code=victim-code",
+        follow_redirects=False,
+    )
+    assert csrf_resp.status_code == 303
+    assert csrf_resp.headers["location"].endswith("extension_oauth=failed")
+    with extensions.store.connection() as conn:
+        row = conn.execute("SELECT consumed_at FROM extension_oauth_states").fetchone()
+        assert row["consumed_at"] is None
+
+    # Legitimate browser with matching cookie reaches token exchange (mock complete_authorization).
+    seen = {}
+
+    async def fake_complete(_store, _vault, **kwargs):
+        seen.update(kwargs)
+        return asset["id"]
+
+    monkeypatch.setattr(api, "complete_authorization", fake_complete)
+    http.cookies.set("tc_studio_oauth_bind", cookie_val)
+    try:
+        ok_resp = http.get(
+            f"/api/extensions/oauth/callback?state={parsed_state}&code=legit-code",
+            follow_redirects=False,
+        )
+    finally:
+        http.cookies.clear()
+    assert ok_resp.status_code == 303
+    assert ok_resp.headers["location"].endswith("extension_oauth=success")
+    assert seen["binding_nonce"] == cookie_val
+    assert seen["require_binding"] is True
+
+
+def test_disabled_mcp_capability_blocks_direct_mcp_routes_and_zip_preflight_bounds(client):
+    import struct
+    from core.agent.capabilities import CAPABILITY_CATALOG, update_capability_policy
+    from core.extensions.bundles import inspect_zip
+
+    http, actor, manager, extensions = client
+    scope = actor[0].auth_scope
+    asset = extensions.save_mcp(scope, name="cap test", config={"url": "https://mcp.example.com/mcp"})
+
+    # Disable mcp capability for the tenant.
+    from core.runtime_context import runtime_auth_scope
+
+    token = runtime_auth_scope.set(scope)
+    try:
+        update_capability_policy(
+            manager,
+            ["mcp"],
+            expected_version=0,
+            catalog_version=CAPABILITY_CATALOG.version,
+        )
+        assert http.post(f"/api/extensions/mcp/{asset['id']}/test").status_code == 403
+        assert http.post(
+            f"/api/extensions/mcp/{asset['id']}/tools/ping/call",
+            json={"arguments": {}, "schema_digest": "d"},
+        ).status_code == 403
+        assert http.post(
+            f"/api/extensions/mcp/{asset['id']}/read",
+            json={"kind": "resource", "name": "res://a"},
+        ).status_code == 403
+        assert http.post(f"/api/extensions/mcp/{asset['id']}/oauth/authorize").status_code == 403
+        assert http.post(
+            "/api/extensions/mcp/installations",
+            json={"name": "pkg", "package": {"ecosystem": "npm", "name": "demo", "version": "1.0.0"}},
+        ).status_code == 403
+    finally:
+        runtime_auth_scope.reset(token)
+
+    # ZIP central directory preflight rejects > 512 entries before ZipFile instantiation.
+    eocd = struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, 600, 600, 0, 0, 0)
+    with pytest.raises(ValueError, match="512"):
+        inspect_zip(eocd)

@@ -1,5 +1,7 @@
 import { create } from 'zustand'
 import { authHeaders } from '../lib/auth'
+import { extractApiError } from '../lib/http'
+import { readSSEEvents } from '../lib/sse'
 
 export interface LogItem {
   id: string
@@ -62,8 +64,10 @@ interface BatchState {
   highRiskConfirmed: boolean
   idempotencyKey: string | null
   failedItems: any[]
+  errorMessage: string | null
 
   setApiId: (id: string) => void
+  clearError: () => void
   setDelaySec: (sec: number) => void
   setDryRun: (dry: boolean) => void
   setHighRiskConfirmed: (confirmed: boolean) => void
@@ -86,11 +90,42 @@ interface BatchState {
 
 let eventSource: { close: () => void } | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+let guidanceController: AbortController | null = null
+let guidanceEpoch = 0
 // 每个 taskId 已处理过的事件键：后端重连时会重放全部历史事件，
 // 以此避免失败项与日志被重复追加
 const processedEventKeys = new Map<string, Set<string>>()
 // 重试仅用于瞬时网络/服务端错误；认证、权限、任务不存在等终态不再重试
 const SSE_NON_RETRYABLE_STATUS = new Set([401, 403, 404])
+const SSE_TERMINAL_TASK_STATUSES = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'UNKNOWN'])
+const SSE_MAX_RECONNECT_ATTEMPTS = 8
+
+function extractBatchTargetLabel(item: Record<string, any> | null | undefined): string {
+  if (!item || typeof item !== 'object') return ''
+  const preferredKeys = [
+    'StreamName',
+    'DomainName',
+    'AppName',
+    'to_account',
+    'To_Account',
+    'GroupId',
+    'UserID',
+    'Account',
+  ]
+  for (const key of preferredKeys) {
+    const val = item[key]
+    if (val !== undefined && val !== null && val !== '' && typeof val !== 'object') {
+      return String(val)
+    }
+  }
+  for (const [key, val] of Object.entries(item)) {
+    if (key.startsWith('_')) continue
+    if (val !== undefined && val !== null && val !== '' && typeof val !== 'object') {
+      return String(val)
+    }
+  }
+  return ''
+}
 
 export const useBatchStore = create<BatchState>((set, get) => ({
   apiId: 'c2c_msg_withdraw',
@@ -115,9 +150,11 @@ export const useBatchStore = create<BatchState>((set, get) => ({
   highRiskConfirmed: false,
   idempotencyKey: null,
   failedItems: [],
+  errorMessage: null,
 
+  clearError: () => set({ errorMessage: null }),
   setApiId: (id: string) => {
-    set({ apiId: id, activePresetId: null, highRiskConfirmed: false, idempotencyKey: null })
+    set({ apiId: id, activePresetId: null, highRiskConfirmed: false, idempotencyKey: null, errorMessage: null })
     get().fetchGuidance(id)
   },
   setDelaySec: (sec: number) => set({ delaySec: sec, idempotencyKey: null }),
@@ -166,6 +203,9 @@ export const useBatchStore = create<BatchState>((set, get) => ({
       apiId: preset.api_id,
       activePresetId: preset.id,
       delaySec: preset.recommended_delay,
+      highRiskConfirmed: false,
+      idempotencyKey: null,
+      errorMessage: null,
     })
     get().fetchGuidance(preset.api_id)
 
@@ -179,9 +219,15 @@ export const useBatchStore = create<BatchState>((set, get) => ({
   },
 
   fetchGuidance: async (apiId: string) => {
+    guidanceController?.abort()
+    const controller = new AbortController()
+    guidanceController = controller
+    const epoch = ++guidanceEpoch
     try {
-      const res = await fetch(`/api/batch/guidance/${apiId}`)
+      const res = await fetch(`/api/batch/guidance/${apiId}`, { signal: controller.signal })
+      if (!res.ok) return
       const json = await res.json()
+      if (controller.signal.aborted || epoch !== guidanceEpoch || get().apiId !== apiId) return
       if (json.status === 'success') {
         const g: BatchGuidance = json.data
         set({ guidance: g })
@@ -194,7 +240,9 @@ export const useBatchStore = create<BatchState>((set, get) => ({
         }
       }
     } catch (e: any) {
-      console.warn('Failed to load guidance:', e)
+      if (e?.name !== 'AbortError') console.warn('Failed to load guidance:', e)
+    } finally {
+      if (guidanceController === controller) guidanceController = null
     }
   },
 
@@ -238,11 +286,13 @@ export const useBatchStore = create<BatchState>((set, get) => ({
   },
 
   startBatch: async () => {
-    const { items, apiId, delaySec, isDryRun, guidance, highRiskConfirmed } = get()
-    if (items.length === 0) return
+    const { items, apiId, delaySec, isDryRun, guidance, highRiskConfirmed, isRunning } = get()
+    if (isRunning || items.length === 0) return
     const isHighRisk = !isDryRun && guidance?.risk_level === 'HIGH_RISK'
     if (isHighRisk && !highRiskConfirmed) {
-      alert('该接口属于高危操作，请先勾选确认框并核对目标范围。')
+      const msg = '该接口属于高危操作，请先勾选确认框并核对目标范围。'
+      set({ errorMessage: msg })
+      get().addLog('WARN', msg)
       return
     }
 
@@ -254,6 +304,7 @@ export const useBatchStore = create<BatchState>((set, get) => ({
     set({
       isRunning: true,
       isPaused: false,
+      errorMessage: null,
       idempotencyKey,
       failedItems: [],
       progress: { current: 0, total: items.length, percent: 0, success: 0, failed: 0 },
@@ -276,119 +327,184 @@ export const useBatchStore = create<BatchState>((set, get) => ({
           approved_high_risk_paths: isHighRisk && highRiskConfirmed ? [apiId] : [],
         }),
       })
+      if (!res.ok) {
+        const msg = await extractApiError(res, '创建批处理任务失败')
+        set({ isRunning: false, errorMessage: msg })
+        get().addLog('FAILED', msg)
+        return
+      }
       const json = await res.json()
       if (json.status === 'success') {
-        set({ activeTaskId: json.task_id, idempotencyKey: null })
+        set({ activeTaskId: json.task_id, idempotencyKey: null, errorMessage: null })
         get().connectSSE(json.task_id)
       } else {
-        alert(json.detail || '创建批处理任务失败')
-        set({ isRunning: false })
+        const msg = json.detail || json.message || '创建批处理任务失败'
+        set({ isRunning: false, errorMessage: msg })
+        get().addLog('FAILED', msg)
       }
     } catch (e: any) {
-      alert('请求失败: ' + e.message)
-      set({ isRunning: false })
+      const msg = '请求失败: ' + (e?.message || '网络连接失败')
+      set({ isRunning: false, errorMessage: msg })
+      get().addLog('FAILED', msg)
     }
   },
 
   connectSSE: (taskId: string) => {
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer)
-      reconnectTimer = null
-    }
-    if (eventSource) eventSource.close()
-    const controller = new AbortController()
-    const source = { close: () => {
-      controller.abort()
+    const startStream = (attempt: number) => {
       if (reconnectTimer) {
         clearTimeout(reconnectTimer)
         reconnectTimer = null
       }
-    } }
-    eventSource = source
-    let buffer = ''
-    let terminal = false
-    const isCurrentSource = () => eventSource === source && get().activeTaskId === taskId
-    const handleEvent = (block: string) => {
-      const dataLines = block
-        .split(/\r?\n/)
-        .filter((item) => item.startsWith('data:'))
-        .map((item) => item.slice(5).trimStart())
-      if (!isCurrentSource() || dataLines.length === 0) return
-      const seen = processedEventKeys.get(taskId) ?? new Set<string>()
-      processedEventKeys.set(taskId, seen)
-      try {
-        const { type, data } = JSON.parse(dataLines.join('\n'))
-        if (type === 'start') {
-          if (!seen.has('start')) {
-            seen.add('start')
-            get().addLog('INFO', `批次 [${data.task_id}] 正式开始执行...`)
+      if (eventSource) eventSource.close()
+      const controller = new AbortController()
+      const source = {
+        close: () => {
+          controller.abort()
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
           }
-        } else if (type === 'progress') {
-          set({ progress: { current: data.current, total: data.total, percent: data.percent, success: data.success, failed: data.failed } })
-          const eventKey = `progress:${data.current}:${data.is_ok ? 1 : 0}`
-          if (!seen.has(eventKey)) {
-            seen.add(eventKey)
-            if (!data.is_ok && data.item) set((state) => ({ failedItems: [...state.failedItems, { ...data.item, _status: undefined, _err_code: undefined, _err_info: undefined, _cost_ms: undefined }] }))
-            const target = data.item?.to_account || data.item?.To_Account || data.item?.GroupId || ''
-            get().addLog(data.is_ok ? 'SUCCESS' : 'FAILED', `[${data.current}/${data.total}] Target: ${target} | Code: ${data.err_code}`, data.cost_ms)
-          }
-        } else if (type === 'complete' || type === 'error') {
-          terminal = true
-          set({ isRunning: false })
-          get().addLog(type === 'complete' ? 'INFO' : 'FAILED', type === 'complete' ? `🎉 批量完成！成功: ${data.success} | 失败: ${data.failed}` : `任务错误: ${data.message}`)
-          source.close()
-          eventSource = null
-          processedEventKeys.delete(taskId)
-        }
-      } catch (error) { console.warn('Invalid batch SSE payload', error) }
-    }
-    fetch(`/api/batch/${taskId}/events`, { headers: authHeaders(), signal: controller.signal })
-      .then(async (response) => {
-        if (!response.ok || !response.body) {
-          if (SSE_NON_RETRYABLE_STATUS.has(response.status)) {
-            set({ isRunning: false })
-            get().addLog('FAILED', `SSE 连接失败 (${response.status})，已停止自动重试`)
-            source.close()
-            eventSource = null
-            processedEventKeys.delete(taskId)
-            return
-          }
-          throw new Error(`SSE 连接失败 (${response.status})`)
-        }
-        const reader = response.body.getReader()
-        const decoder = new TextDecoder()
-        while (isCurrentSource()) {
-          const { value, done } = await reader.read()
-          if (done) {
-            if (!terminal && isCurrentSource()) {
-              reconnectTimer = setTimeout(() => {
-                reconnectTimer = null
-                if (get().activeTaskId === taskId && get().isRunning) get().connectSSE(taskId)
-              }, 2000)
+        },
+      }
+      eventSource = source
+      let terminal = false
+      const isCurrentSource = () => eventSource === source && get().activeTaskId === taskId
+      const stopStream = () => {
+        source.close()
+        if (eventSource === source) eventSource = null
+        processedEventKeys.delete(taskId)
+      }
+      const scheduleReconnectOrSync = async () => {
+        if (!isCurrentSource() || terminal) return
+        try {
+          const statusRes = await fetch(`/api/batch/${taskId}`, {
+            headers: authHeaders(),
+            signal: controller.signal,
+          })
+          if (statusRes.ok) {
+            const statusJson = await statusRes.json()
+            const taskStatus = String(statusJson?.data?.status || statusJson?.status || '').toUpperCase()
+            if (SSE_TERMINAL_TASK_STATUSES.has(taskStatus)) {
+              terminal = true
+              set({ isRunning: false, isPaused: false })
+              get().addLog(
+                taskStatus === 'COMPLETED' ? 'INFO' : 'WARN',
+                `任务已同步为终态: ${taskStatus}`
+              )
+              stopStream()
+              return
             }
-            break
           }
-          buffer += decoder.decode(value, { stream: true })
-          const blocks = buffer.split(/\r?\n\r?\n/)
-          buffer = blocks.pop() || ''
-          blocks.forEach(handleEvent)
+        } catch (err: any) {
+          if (err?.name === 'AbortError' || !isCurrentSource()) return
         }
-      })
-      .catch((error: any) => {
-        if (error?.name === 'AbortError' || !isCurrentSource() || terminal) return
+        if (attempt >= SSE_MAX_RECONNECT_ATTEMPTS) {
+          set({
+            isRunning: false,
+            errorMessage: '实时状态流多次重连失败，请在历史台账中核查最终执行结果',
+          })
+          get().addLog('FAILED', 'SSE 重连次数已达上限，请刷新或在历史台账核对任务状态')
+          stopStream()
+          return
+        }
+        const delayMs = Math.min(1000 * 2 ** attempt, 10_000)
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null
-          if (get().activeTaskId === taskId && get().isRunning) get().connectSSE(taskId)
-        }, 2000)
-      })
+          if (eventSource === source && get().activeTaskId === taskId && get().isRunning) {
+            startStream(attempt + 1)
+          }
+        }, delayMs)
+      }
+
+      fetch(`/api/batch/${taskId}/events`, { headers: authHeaders(), signal: controller.signal })
+        .then(async (response) => {
+          if (!response.ok || !response.body) {
+            if (SSE_NON_RETRYABLE_STATUS.has(response.status)) {
+              set({ isRunning: false, errorMessage: `SSE 连接失败 (${response.status})，已停止自动重试` })
+              get().addLog('FAILED', `SSE 连接失败 (${response.status})，已停止自动重试`)
+              stopStream()
+              return
+            }
+            throw new Error(`SSE 连接失败 (${response.status})`)
+          }
+          for await (const { data: rawData } of readSSEEvents(response.body)) {
+            if (!isCurrentSource()) break
+            if (!rawData) continue
+            const seen = processedEventKeys.get(taskId) ?? new Set<string>()
+            processedEventKeys.set(taskId, seen)
+            try {
+              const { type, data } = JSON.parse(rawData)
+              if (type === 'start') {
+                if (!seen.has('start')) {
+                  seen.add('start')
+                  get().addLog('INFO', `批次 [${data.task_id}] 正式开始执行...`)
+                }
+              } else if (type === 'progress') {
+                set({
+                  progress: {
+                    current: data.current,
+                    total: data.total,
+                    percent: data.percent,
+                    success: data.success,
+                    failed: data.failed,
+                  },
+                })
+                const eventKey = `progress:${data.current}:${data.is_ok ? 1 : 0}`
+                if (!seen.has(eventKey)) {
+                  seen.add(eventKey)
+                  if (!data.is_ok && data.item) {
+                    set((state) => ({
+                      failedItems: [
+                        ...state.failedItems,
+                        { ...data.item, _status: undefined, _err_code: undefined, _err_info: undefined, _cost_ms: undefined },
+                      ],
+                    }))
+                  }
+                  const target = extractBatchTargetLabel(data.item)
+                  get().addLog(
+                    data.is_ok ? 'SUCCESS' : 'FAILED',
+                    `[${data.current}/${data.total}] Target: ${target} | Code: ${data.err_code}`,
+                    data.cost_ms
+                  )
+                }
+              } else if (type === 'complete' || type === 'error') {
+                terminal = true
+                set({ isRunning: false })
+                get().addLog(
+                  type === 'complete' ? 'INFO' : 'FAILED',
+                  type === 'complete'
+                    ? `🎉 批量完成！成功: ${data.success} | 失败: ${data.failed}`
+                    : `任务错误: ${data.message}`
+                )
+                stopStream()
+                break
+              }
+            } catch (error) {
+              console.warn('Invalid batch SSE payload', error)
+            }
+          }
+          if (!terminal && isCurrentSource()) {
+            await scheduleReconnectOrSync()
+          }
+        })
+        .catch((error: any) => {
+          if (error?.name === 'AbortError' || !isCurrentSource() || terminal) return
+          void scheduleReconnectOrSync()
+        })
+    }
+
+    startStream(0)
   },
 
   pauseBatch: async () => {
     const { activeTaskId } = get()
     if (!activeTaskId) return
     const response = await fetch(`/api/batch/${activeTaskId}/pause`, { method: 'POST', headers: authHeaders() })
+    if (!response.ok) {
+      throw new Error(await extractApiError(response, `暂停任务失败 (${response.status})`))
+    }
     const result = await response.json().catch(() => ({}))
-    if (!response.ok || result.status !== 'success') {
+    if (result.status !== 'success') {
       throw new Error(result.detail || `暂停任务失败 (${response.status})`)
     }
     set({ isPaused: true })
@@ -399,8 +515,11 @@ export const useBatchStore = create<BatchState>((set, get) => ({
     const { activeTaskId } = get()
     if (!activeTaskId) return
     const response = await fetch(`/api/batch/${activeTaskId}/resume`, { method: 'POST', headers: authHeaders() })
+    if (!response.ok) {
+      throw new Error(await extractApiError(response, `继续任务失败 (${response.status})`))
+    }
     const result = await response.json().catch(() => ({}))
-    if (!response.ok || result.status !== 'success') {
+    if (result.status !== 'success') {
       throw new Error(result.detail || `继续任务失败 (${response.status})`)
     }
     set({ isPaused: false })
@@ -412,9 +531,12 @@ export const useBatchStore = create<BatchState>((set, get) => ({
     if (!activeTaskId) return
     if (!confirm('确定要终止当前批处理任务吗？')) return
     try {
-      const response = await fetch(`/api/batch/${activeTaskId}/stop`, { method: 'POST' })
+      const response = await fetch(`/api/batch/${activeTaskId}/stop`, { method: 'POST', headers: authHeaders() })
+      if (!response.ok) {
+        throw new Error(await extractApiError(response, '后端未确认任务终止'))
+      }
       const result = await response.json()
-      if (!response.ok || !['CANCELLED', 'COMPLETED', 'FAILED'].includes(result.task_status)) {
+      if (!['CANCELLED', 'COMPLETED', 'FAILED'].includes(result.task_status)) {
         throw new Error(result.detail || '后端未确认任务终止')
       }
       set({ isRunning: result.task_status === 'RUNNING' })
@@ -425,6 +547,7 @@ export const useBatchStore = create<BatchState>((set, get) => ({
       processedEventKeys.delete(activeTaskId)
       get().addLog('WARN', '批量任务已被用户强制终止')
     } catch (error: any) {
+      set({ errorMessage: `终止任务失败: ${error.message}` })
       get().addLog('FAILED', `终止任务失败: ${error.message}`)
     }
   },

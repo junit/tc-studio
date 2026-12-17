@@ -71,9 +71,11 @@ class RuntimeVersions:
         return {"asset_version": asset["version"], "package": package, "resolved_version": resolved, "versions": versions}
 
     def credentials(self, scope, asset_id, version_id, expected_version, values):
-        from .secrets import SecretConfigurationError
+        from .secrets import SecretConfigurationError, validate_credential_entry
         if not self.service.vault:
             raise SecretConfigurationError("请先配置扩展主密钥")
+        for field, value in (values or {}).items():
+            validate_credential_entry(field, value)
         with self.store.connection(write=True) as connection:
             asset = self._asset(connection, scope, asset_id, expected_version)
             version = self._version(connection, scope, asset_id, version_id)

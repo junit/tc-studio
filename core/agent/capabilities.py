@@ -425,22 +425,61 @@ def _cloud_guard(c):
 
 
 def _cloud_tools(c):
-    from .tools import CloudCallTool, CloudGetDocTool, CloudSearchApisTool, _register_tool_deps
-    deps = dict(bot_manager=c.manager, cloud_client=c.cloud_client, approval_requester=c.approval_requester)
+    from .tools import (
+        CloudCallTool,
+        CloudCommonSpecsTool,
+        CloudGetDocTool,
+        CloudPreviewTool,
+        CloudSearchApisTool,
+        _register_tool_deps,
+    )
+    deps = dict(
+        bot_manager=c.manager,
+        cloud_client=c.cloud_client,
+        approval_requester=c.approval_requester,
+        cloud_policy=getattr(c, "cloud_policy", None),
+        allow_durable_approval=(c.kind == "agent"),
+    )
     guard = _cloud_guard(c)
     cloud_tool = CloudCallTool(tim_client=c.tim_client, **deps)
     _register_tool_deps(cloud_tool, execution_guard=guard)
-    return [cloud_tool, CloudSearchApisTool(), CloudGetDocTool()]
+    return [
+        cloud_tool,
+        CloudSearchApisTool(),
+        CloudGetDocTool(),
+        CloudPreviewTool(cloud_client=c.cloud_client),
+        CloudCommonSpecsTool(),
+    ]
 
 
 def _cloud_scope(c):
-    from .tools import CloudCallTool, CloudGetDocTool, CloudSearchApisTool, _register_tool_deps, build_sandbox_scope
+    from .tools import (
+        CloudCallTool,
+        CloudCommonSpecsTool,
+        CloudGetDocTool,
+        CloudPreviewTool,
+        CloudSearchApisTool,
+        _register_tool_deps,
+        build_sandbox_scope,
+    )
     caller = next((t for t in c.tools if isinstance(t, CloudCallTool)), None)
     if caller is None:
-        caller = CloudCallTool(bot_manager=c.manager, tim_client=c.tim_client,
-                               cloud_client=c.cloud_client, approval_requester=c.approval_requester)
+        caller = CloudCallTool(
+            bot_manager=c.manager,
+            tim_client=c.tim_client,
+            cloud_client=c.cloud_client,
+            approval_requester=c.approval_requester,
+            cloud_policy=getattr(c, "cloud_policy", None),
+        )
         _register_tool_deps(caller, execution_guard=_cloud_guard(c))
-    return build_sandbox_scope(caller, CloudSearchApisTool(), CloudGetDocTool(), include_live_urls=False)
+    return build_sandbox_scope(
+        caller,
+        CloudSearchApisTool(),
+        CloudGetDocTool(),
+        include_live_urls=False,
+        preview_tool=CloudPreviewTool(cloud_client=c.cloud_client),
+        common_specs_tool=CloudCommonSpecsTool(),
+    )
 
 
 def _live_scope(c):
@@ -507,7 +546,8 @@ def _knowledge_tools(c):
 
 def _creation_tools(c):
     from .tools import CreateBotTool
-    return [CreateBotTool(c.manager)] if c.bot_id == "default_assistant" else []
+    bot = c.manager.get_bot(c.bot_id)
+    return [CreateBotTool(c.manager)] if bool(bot and bot.can_create_bots) else []
 
 
 def _question_tools(c):
@@ -535,8 +575,19 @@ def _builtin_catalog():
     all_contexts = ("agent", "delegate", "script_skill", "skill_package_script")
     definitions = [
         CapabilityDefinition("cloud", "云 API", "统一云接口和文档检索；破坏性操作仍需审批。",
-                             ("cloud_call", "cloud_search_apis", "cloud_get_doc"),
-                             ("cloud_call", "search_apis", "get_doc"), all_contexts,
+                             ("cloud_call", "cloud_search_apis", "cloud_get_doc", "cloud_preview", "cloud_get_common_specs"),
+                             (
+                                 "cloud_call",
+                                 "search_apis",
+                                 "cloud_search_apis",
+                                 "get_doc",
+                                 "cloud_get_doc",
+                                 "preview_api",
+                                 "cloud_preview",
+                                 "get_common_specs",
+                                 "cloud_get_common_specs",
+                             ),
+                             all_contexts,
                              tools=_cloud_tools, scope=_cloud_scope),
         CapabilityDefinition("live_urls", "直播地址", "生成直播推拉流地址。", exports=("gen_live_push_url", "gen_live_play_url"),
                              contexts=all_contexts, scope=_live_scope),

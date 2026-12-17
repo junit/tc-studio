@@ -12,12 +12,76 @@ from urllib.parse import unquote
 
 from smolagents import Tool
 
+from ..cloud_policy import (
+    CloudAccessPolicy,
+    evaluate_api_access,
+    query_cloud_common_specs,
+    redact_cloud_preview,
+    resolve_cloud_api,
+)
 from ..runtime_context import runtime_capability_cancelled, runtime_is_operator
 from ..tim_client import TimClient, validate_tim_path
 from .bot_manager import BotManager
 from .constants import HIGH_RISK_API_KEYWORDS
 from .risk import api_identities, is_high_risk_api, resolve_api
 from .tool_runtime import _get_tool_dep, _register_tool_deps
+
+
+def _format_summary_value(label: str, value: Any) -> str:
+    if isinstance(value, list):
+        return f"{label}: {len(value)} 项 ({value[:3]})" if len(value) > 3 else f"{label}: {value}"
+    return f"{label}: {value}"
+
+
+def _build_target_summary(
+    payload: Any,
+    api_meta: Any | None,
+    explicit_service: str | None = None,
+) -> list[str]:
+    """Derive human-readable target summary from service descriptor and API field metadata."""
+    if not isinstance(payload, dict) or not payload:
+        return []
+    from ..service_registry import SERVICE_DESCRIPTORS, get_service_descriptor
+
+    service_type = (
+        getattr(api_meta, "service_type", None)
+        or explicit_service
+        or ""
+    ).strip().lower()
+    seen_keys: set[str] = set()
+    summary: list[str] = []
+
+    descriptors = (
+        [get_service_descriptor(service_type)]
+        if service_type
+        else list(SERVICE_DESCRIPTORS)
+    )
+    for desc in descriptors:
+        for key, label in desc.summary_fields:
+            if key in payload and key not in seen_keys and payload[key] not in (None, ""):
+                seen_keys.add(key)
+                val = payload[key]
+                if key == "GroupIdList" and isinstance(val, list):
+                    summary.append(f"{label}: {len(val)} 个群")
+                else:
+                    summary.append(_format_summary_value(label, val))
+
+    if api_meta is not None:
+        for field in getattr(api_meta, "fields", None) or ():
+            fname = getattr(field, "name", "")
+            if not fname or fname in seen_keys or fname not in payload:
+                continue
+            val = payload[fname]
+            if val in (None, "") or isinstance(val, dict):
+                continue
+            if getattr(field, "required", False) or fname.endswith(("Id", "ID", "Name", "Account")):
+                seen_keys.add(fname)
+                label = getattr(field, "label", "") or fname
+                summary.append(_format_summary_value(label, val))
+            if len(summary) >= 6:
+                break
+
+    return summary
 
 
 class CloudCallTool(Tool):
@@ -52,6 +116,8 @@ class CloudCallTool(Tool):
         tim_client: TimClient | None = None,
         cloud_client: Any | None = None,
         approval_wait_callback: Any | None = None,
+        cloud_policy: CloudAccessPolicy | Any | None = None,
+        allow_durable_approval: bool = True,
     ):
         super().__init__()
         _register_tool_deps(
@@ -61,6 +127,8 @@ class CloudCallTool(Tool):
             bot_manager=bot_manager,
             tim_client=tim_client,
             cloud_client=cloud_client,
+            cloud_policy=cloud_policy,
+            allow_durable_approval=bool(allow_durable_approval),
         )
 
     def forward(self, action_or_path: str, payload: Any, service: str | None = None) -> dict:
@@ -111,6 +179,42 @@ class CloudCallTool(Tool):
                 "ErrorInfo": "非法的未注册云 API 路径或 Action 名称，已拒绝执行。",
             }
 
+        raw_policy = _get_tool_dep(self, "cloud_policy")
+        if raw_policy is not None:
+            active_policy = raw_policy() if callable(raw_policy) else raw_policy
+            if active_policy is not None:
+                if not isinstance(active_policy, CloudAccessPolicy):
+                    active_policy = CloudAccessPolicy.model_validate(active_policy)
+                policy_decision = evaluate_api_access(
+                    active_policy,
+                    target_name,
+                    api_meta,
+                    service=service,
+                    confirm_high_risk=True,
+                )
+                if not policy_decision.allowed:
+                    return {
+                        "ActionStatus": "CANCELLED",
+                        "ErrorCode": -997,
+                        "PolicyBlocked": True,
+                        "MatchedRule": policy_decision.matched_rule,
+                        "RequiredApprovalPath": target_name,
+                        "ErrorInfo": policy_decision.reason,
+                    }
+                if active_policy.dry_run_only and api_meta is not None:
+                    from ..cloud_client import UniversalCloudClient
+
+                    preview_client = _get_tool_dep(self, "cloud_client") or UniversalCloudClient()
+                    built = api_meta.build_payload(clean_payload)
+                    return {
+                        "ActionStatus": "OK",
+                        "dry_run": True,
+                        "api_id": api_meta.api_id,
+                        "preview": redact_cloud_preview(
+                            preview_client.generate_preview(api_meta, built)
+                        ),
+                    }
+
         if is_high_risk and api_meta is None:
             return {
                 "ActionStatus": "CANCELLED",
@@ -127,29 +231,25 @@ class CloudCallTool(Tool):
                     "ErrorCode": -998,
                     "ErrorInfo": "高危操作缺少审批上下文，已按 fail-closed 策略拒绝执行。",
                 }
-            target_desc = []
-            if isinstance(clean_payload, dict):
-                if "StreamName" in clean_payload:
-                    target_desc.append(f"直播流: {clean_payload['StreamName']}")
-                if "DomainName" in clean_payload:
-                    target_desc.append(f"域名: {clean_payload['DomainName']}")
-                if "AppName" in clean_payload:
-                    target_desc.append(f"应用名: {clean_payload['AppName']}")
-                if "ResumeTime" in clean_payload:
-                    target_desc.append(f"解禁时间: {clean_payload['ResumeTime']}")
-                if "GroupId" in clean_payload:
-                    target_desc.append(f"群组 ID: {clean_payload['GroupId']}")
-                if "GroupIdList" in clean_payload:
-                    target_desc.append(f"群组列表: {len(clean_payload['GroupIdList'])} 个群")
-                if "Accounts" in clean_payload:
-                    target_desc.append(f"目标账号: {clean_payload['Accounts']}")
-                if "UserID" in clean_payload:
-                    target_desc.append(f"用户 ID: {clean_payload['UserID']}")
-                if "Account" in clean_payload:
-                    target_desc.append(f"账号: {clean_payload['Account']}")
-
+            target_desc = _build_target_summary(clean_payload, api_meta, service)
             summary_str = "，".join(target_desc) if target_desc else "未指定具体目标标识"
             approval_id = f"appr_{secrets.token_urlsafe(18)}"
+            resolved_service = str(
+                getattr(api_meta, "service_type", None) or service or "im"
+            )
+            bound_client = _get_tool_dep(self, "cloud_client")
+            locked_env_id = ""
+            if bound_client is not None and isinstance(getattr(bound_client, "config", None), dict):
+                locked_env_id = str(
+                    bound_client.config.get("active_env_id")
+                    or bound_client.config.get("id")
+                    or ""
+                )
+            else:
+                with suppress(Exception):
+                    from ..config import load_config
+
+                    locked_env_id = str(load_config().get("active_env_id") or "")
 
             approval_callback = _get_tool_dep(self, "approval_wait_callback")
             if approval_callback:
@@ -159,20 +259,36 @@ class CloudCallTool(Tool):
                 decision = approval_requester(
                     {
                         "approval_id": approval_id,
+                        "kind": "cloud_api",
+                        "durable_supported": _get_tool_dep(self, "allow_durable_approval") is not False,
                         "api_path": target_name,
                         "api_id": getattr(api_meta, "api_id", target_name),
                         "canonical_action": getattr(api_meta, "command", target_name),
+                        "service": resolved_service,
                         "api_paths": sorted(api_identities(target_name, api_meta)),
                         "payload": clean_payload,
+                        "environment_id": locked_env_id,
                         "warning": f"检测到不可逆破坏性操作：{target_name}",
                         "target_summary": summary_str,
-                        "timeout_seconds": 300,
                     }
                 )
             finally:
                 if approval_callback:
                     with suppress(Exception):
                         approval_callback(False)
+
+            if decision == "suspended":
+                return {
+                    "ActionStatus": "SUSPENDED",
+                    "ErrorCode": 0,
+                    "ApprovalId": approval_id,
+                    "DurablePending": True,
+                    "RequiredApprovalPath": target_name,
+                    "Message": (
+                        f"审批单 {approval_id} 已转入持久化异步等待状态（当前线程已安全挂起释放）。"
+                        "请告知用户可随时在卡片上点击批准并继续，系统将自动执行已锁定操作并唤醒智能体收尾；请勿重复调用该高危接口。"
+                    ),
+                }
 
             if decision != "approve":
                 return {
@@ -223,24 +339,22 @@ class CloudCallTool(Tool):
             if api_meta:
                 result = cloud_client.invoke_api(api_meta, clean_payload)
             else:
-                service_name = (service or "").lower().strip()
-                if (
-                    service_name == "live"
-                    or target_name.startswith("live_")
-                    or (len(target_name) > 0 and target_name[0].isupper())
-                ):
-                    live_action = target_name.removeprefix("live_")
-                    if not re.fullmatch(r"[A-Za-z0-9_]{1,128}", live_action):
+                from ..service_registry import infer_api3_service_from_target
+
+                api3_resolved = infer_api3_service_from_target(target_name, service)
+                if api3_resolved is not None:
+                    svc_desc, api3_action = api3_resolved
+                    if not re.fullmatch(r"[A-Za-z0-9_]{1,128}", api3_action):
                         return {
                             "ActionStatus": "CANCELLED",
                             "ErrorCode": -998,
                             "RequiredApprovalPath": target_name,
-                            "ErrorInfo": "非法的云直播 Action 名称，已拒绝执行。",
+                            "ErrorInfo": f"非法的 {svc_desc.short_name} Action 名称，已拒绝执行。",
                         }
                     result = cloud_client.tc3_client.invoke(
-                        service="live",
-                        action=live_action,
-                        version="2018-08-01",
+                        service=svc_desc.id,
+                        action=api3_action,
+                        version=svc_desc.default_version,
                         payload=clean_payload,
                     )
                 else:
@@ -336,11 +450,8 @@ class CloudGetDocTool(Tool):
     output_type = "object"
 
     def forward(self, api_identifier: str) -> dict:
-        from ..registry import registry
-
-        registry.discover()
         target = (api_identifier or "").strip()
-        api = registry.get_api(target)
+        api = resolve_cloud_api(target)
         if not api:
             return {
                 "error": f"未找到接口文档: '{api_identifier}'。请先使用 cloud_search_apis 搜索匹配的接口名。"
@@ -364,6 +475,126 @@ class CloudGetDocTool(Tool):
         }
 
 
+def _coerce_payload_dict(payload: Any) -> dict[str, Any]:
+    if payload is None:
+        return {}
+    if isinstance(payload, dict):
+        return dict(payload)
+    if isinstance(payload, str):
+        try:
+            parsed = json.loads(payload.strip())
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            try:
+                parsed = ast.literal_eval(payload.strip())
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                return {}
+    return {}
+
+
+class CloudPreviewTool(Tool):
+    name = "cloud_preview"
+    description = (
+        "在不发送真实网络请求的前提下，按官方目录组装签名参数并生成脱敏后的请求预览 URL 与 cURL 命令，"
+        "适用于写操作与高危操作前的演练确认。"
+    )
+    inputs = {
+        "action_or_path": {
+            "type": "string",
+            "description": "接口 Action 名称、路径或带服务前缀标识（如 'live/DescribeLiveStreamState' 或 'openim/sendmsg'）",
+        },
+        "payload": {
+            "type": "object",
+            "description": "可选请求参数 JSON 字典",
+            "nullable": True,
+        },
+        "service": {
+            "type": "string",
+            "description": "可选云服务标识（如 'live', 'im'）",
+            "nullable": True,
+        },
+    }
+    output_type = "object"
+
+    def __init__(self, cloud_client: Any | None = None):
+        super().__init__()
+        _register_tool_deps(self, cloud_client=cloud_client)
+
+    def forward(
+        self,
+        action_or_path: str,
+        payload: Any = None,
+        service: str | None = None,
+    ) -> dict[str, Any]:
+        target = (action_or_path or "").strip()
+        if not target:
+            return {"ok": False, "error": "action_or_path 不能为空"}
+        api_meta = resolve_cloud_api(target, service=service)
+        if api_meta is None:
+            return {
+                "ok": False,
+                "error": f"未在官方目录中找到 `{target}`，无法生成结构化预览。",
+            }
+
+        from ..cloud_client import UniversalCloudClient
+
+        client = _get_tool_dep(self, "cloud_client") or UniversalCloudClient()
+        built_payload = api_meta.build_payload(_coerce_payload_dict(payload))
+        return {
+            "ok": True,
+            "api_id": api_meta.api_id,
+            "service": getattr(api_meta, "service_type", service or "im"),
+            "preview": redact_cloud_preview(client.generate_preview(api_meta, built_payload)),
+        }
+
+
+class CloudCommonSpecsTool(Tool):
+    name = "cloud_get_common_specs"
+    description = (
+        "查询腾讯云产品的公共规范（公共请求结构 invocation、复杂数据结构 structs、官方错误码 errors 与附录 mappings）。"
+    )
+    inputs = {
+        "service": {
+            "type": "string",
+            "description": "云服务标识，如 'live' 或 'im'（默认 'live'）",
+            "nullable": True,
+        },
+        "section": {
+            "type": "string",
+            "description": "查询分段：summary | invocation | structs | errors | mappings（默认 summary）",
+            "nullable": True,
+        },
+        "query": {
+            "type": "string",
+            "description": "可选筛选关键词（用于检索 structs 结构体名或 errors 错误码/解决方案）",
+            "nullable": True,
+        },
+        "limit": {
+            "type": "integer",
+            "description": "返回条目上限（1-100，默认 30）",
+            "nullable": True,
+        },
+    }
+    output_type = "object"
+
+    def forward(
+        self,
+        service: str | None = "live",
+        section: str | None = "summary",
+        query: str | None = "",
+        limit: int | None = 30,
+    ) -> dict[str, Any]:
+        return query_cloud_common_specs(
+            service=service or "live",
+            section=section or "summary",
+            query=query or "",
+            limit=30 if limit is None else int(limit),
+        )
+
+
 def build_sandbox_scope(
     caller_tool: Any,
     search_tool: Any | None = None,
@@ -373,15 +604,28 @@ def build_sandbox_scope(
     extra_scope: dict[str, Any] | None = None,
     *,
     include_live_urls: bool = True,
+    preview_tool: Any | None = None,
+    common_specs_tool: Any | None = None,
 ) -> dict[str, Any]:
     """Build the RPC-backed scope exposed to a script skill."""
     from ..live_util import generate_live_play_urls, generate_live_push_url
     from ..registry import registry
 
+    search_fn = search_tool.forward if search_tool else None
+    doc_fn = doc_tool.forward if doc_tool else None
+    preview_fn = preview_tool.forward if preview_tool else None
+    specs_fn = common_specs_tool.forward if common_specs_tool else None
+
     scope: dict[str, Any] = {
         "cloud_call": caller_tool.forward,
-        "search_apis": search_tool.forward if search_tool else None,
-        "get_doc": doc_tool.forward if doc_tool else None,
+        "search_apis": search_fn,
+        "cloud_search_apis": search_fn,
+        "get_doc": doc_fn,
+        "cloud_get_doc": doc_fn,
+        "preview_api": preview_fn,
+        "cloud_preview": preview_fn,
+        "get_common_specs": specs_fn,
+        "cloud_get_common_specs": specs_fn,
     }
     if include_live_urls:
         scope.update(

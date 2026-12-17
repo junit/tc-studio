@@ -7,6 +7,21 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from .constants import (
+    DEFAULT_STREAM_MAX_STEPS,
+    DEFAULT_TOPIC_IDLE_TIMEOUT_MINUTES,
+    DEFAULT_WORKING_MEMORY_CHAR_BUDGET,
+    DEFAULT_WORKING_MEMORY_TURNS,
+    MAX_STREAM_MAX_STEPS,
+    MAX_TOPIC_IDLE_TIMEOUT_MINUTES,
+    MAX_WORKING_MEMORY_CHAR_BUDGET,
+    MAX_WORKING_MEMORY_TURNS,
+    MIN_STREAM_MAX_STEPS,
+    MIN_WORKING_MEMORY_CHAR_BUDGET,
+    MIN_WORKING_MEMORY_TURNS,
+)
+from .providers import DEFAULT_BASE_URL, DEFAULT_MODEL_NAME, DEFAULT_PROVIDER_ID
+
 
 def now_iso() -> str:
     return datetime.now(UTC).isoformat()
@@ -72,6 +87,12 @@ class BotConfig(BaseModel):
     issuer: str = Field(default="", description="资源所有者的 OIDC issuer")
     tenant_id: str = Field(default="", description="资源所属租户")
     visibility: str = Field(default="private", description="智能体可见性：public 或 private")
+    is_builtin: bool = Field(default=False, description="是否为系统内置智能体")
+    is_default: bool = Field(default=False, description="是否为系统默认主控智能体")
+    readonly_definition: bool = Field(default=False, description="基础设定与名称描述是否受系统只读保护")
+    can_create_bots: bool = Field(default=False, description="是否具备通过 create_bot 孵化新智能体的权限")
+    builtin_revision: int = Field(default=0, description="内置智能体人设模版修订版本号")
+    service_scope: str = Field(default="all", description="所属云服务域范围：all / im / live 等")
     name: str = Field(..., description="智能体名称")
     avatar: str = Field(default="🤖", description="头像 Emoji")
     description: str = Field(default="", description="简短功能描述")
@@ -108,22 +129,40 @@ class LLMConfig(BaseModel):
     """大模型提供商连接配置"""
 
     provider: str = Field(
-        default="deepseek", description="提供商：deepseek, qwen, ollama, openai, custom"
+        default=DEFAULT_PROVIDER_ID, description="提供商：deepseek, qwen, ollama, openai, custom 等"
     )
-    model_name: str = Field(default="deepseek-chat", description="模型名称")
+    model_name: str = Field(default=DEFAULT_MODEL_NAME, description="模型名称")
     base_url: str = Field(
-        default="https://api.deepseek.com", description="OpenAI 兼容 Base URL"
+        default=DEFAULT_BASE_URL, description="OpenAI 兼容 Base URL"
     )
     api_key: str = Field(default="", description="API 秘钥（支持前端脱敏展示）")
     temperature: float = Field(
-        default=0.2, description="采样温度（CodeAgent 推荐低温 0.1~0.3）"
+        default=0.2, ge=0.0, le=2.0, description="采样温度（CodeAgent 推荐低温 0.1~0.3）"
     )
     max_steps: int = Field(
-        default=30, description="单次任务最大执行步数（推荐 20~50 轮）"
+        default=DEFAULT_STREAM_MAX_STEPS,
+        ge=MIN_STREAM_MAX_STEPS,
+        le=MAX_STREAM_MAX_STEPS,
+        description="单次任务最大执行步数（推荐 20~50 轮）",
     )
     context_budget: int = Field(
-        default=32000, description="即时工作记忆总字符预算 (如 16000~128000)"
+        default=DEFAULT_WORKING_MEMORY_CHAR_BUDGET,
+        ge=MIN_WORKING_MEMORY_CHAR_BUDGET,
+        le=MAX_WORKING_MEMORY_CHAR_BUDGET,
+        description="即时工作记忆总字符预算 (如 16000~128000)",
     )
     max_context_turns: int = Field(
-        default=25, description="即时高保真工作区保留的最大对话轮数"
+        default=DEFAULT_WORKING_MEMORY_TURNS,
+        ge=MIN_WORKING_MEMORY_TURNS,
+        le=MAX_WORKING_MEMORY_TURNS,
+        description="即时高保真工作区保留的最大对话轮数",
+    )
+    summary_model_name: str = Field(
+        default="", description="可选：用于后台语义压缩的轻量模型标识，留空则复用主模型"
+    )
+    topic_idle_timeout_minutes: int = Field(
+        default=DEFAULT_TOPIC_IDLE_TIMEOUT_MINUTES,
+        ge=0,
+        le=MAX_TOPIC_IDLE_TIMEOUT_MINUTES,
+        description="话题静默自动切段超时（分钟），0 表示关闭",
     )

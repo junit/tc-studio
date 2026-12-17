@@ -4,6 +4,7 @@ import { motion } from 'framer-motion'
 import { Upload, FileSpreadsheet, Sparkles, CheckCircle2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useBatchStore } from '@/stores/batchStore'
+import { extractApiError } from '@/lib/http'
 
 interface DropzoneProps {
   onFileUploaded?: (data: any) => void
@@ -31,6 +32,11 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onFileUploaded }) => {
         method: 'POST',
         body: formData,
       })
+      if (!res.ok) {
+        const msg = await extractApiError(res, '上传文件解析失败')
+        addLog('FAILED', '解析失败: ' + msg)
+        return
+      }
       const json = await res.json()
       if (json.status === 'success') {
         setItems(json.rows, json.filename)
@@ -42,12 +48,11 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onFileUploaded }) => {
         )
         if (onFileUploaded) onFileUploaded(json)
       } else {
-        alert(json.message || '上传文件解析失败')
-        addLog('FAILED', '解析失败: ' + (json.message || '未知错误'))
+        const msg = json.detail || json.message || '上传文件解析失败'
+        addLog('FAILED', '解析失败: ' + msg)
       }
     } catch (e: any) {
-      alert('上传请求异常: ' + e.message)
-      addLog('FAILED', '上传异常: ' + e.message)
+      addLog('FAILED', '上传异常: ' + (e?.message || '网络连接失败'))
     } finally {
       setIsUploading(false)
     }
@@ -86,8 +91,10 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onFileUploaded }) => {
           accept=".xlsx,.xls,.csv,.json"
           className="hidden"
           onChange={(e) => {
-            if (e.target.files && e.target.files.length > 0) {
-              uploadFile(e.target.files[0])
+            const file = e.target.files?.[0]
+            e.target.value = ''
+            if (file) {
+              uploadFile(file)
             }
           }}
         />

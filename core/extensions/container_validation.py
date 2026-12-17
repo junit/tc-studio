@@ -6,6 +6,7 @@ Only bounded summaries are returned; cases, output and errors remain ephemeral.
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 from pathlib import Path
 import platform
@@ -22,13 +23,19 @@ RESULT_BYTES = 32 * 1024
 SANDBOX = "controlled-container-synthetic-v1"
 
 
-def runtime_fingerprint(script: str) -> dict:
-    profile = script_runtime.profile_for(script)
+@lru_cache(maxsize=1)
+def _container_source_digest() -> bytes:
     policy = hashlib.sha256()
     for name in ("container_validation.py", "validation_runner.py", "script_runtime.py", "script_worker.py",
                  "validations.py", "skill_review.py", "bundles.py", "work_limits.py", "stdio.py"):
         data = Path(__file__).with_name(name).read_bytes()
         policy.update(name.encode() + b"\0" + str(len(data)).encode() + b"\0" + data)
+    return policy.digest()
+
+
+def runtime_fingerprint(script: str) -> dict:
+    profile = script_runtime.profile_for(script)
+    policy = hashlib.sha256(_container_source_digest())
     limits = [CASE_TIMEOUT, TOTAL_TIMEOUT, RESULT_BYTES, script_runtime.MAX_PACKAGE, script_runtime.MAX_WIRE]
     policy.update(_json_bytes([profile.fingerprint(), limits], 4096))
     return {"sandbox": SANDBOX, "python": platform.python_version(), "implementation": platform.python_implementation(),

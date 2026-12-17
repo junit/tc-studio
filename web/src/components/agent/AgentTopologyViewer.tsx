@@ -284,7 +284,7 @@ export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
     if (nodes.length === 0) return map
 
     // 默认助手置于中央
-    const defaultNode = nodes.find((n) => n.id === 'default_assistant') || nodes[0]
+    const defaultNode = nodes.find((n) => Boolean(n.is_default)) || nodes[0]
     map.set(defaultNode.id, { x: centerX, y: centerY, node: defaultNode })
 
     const otherNodes = nodes.filter((n) => n.id !== defaultNode.id)
@@ -317,7 +317,7 @@ export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
               </Badge>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              全息展现 TIM 智能体团队的拓扑协同架构与任务调度流向
+              全息展现 TC Studio 智能体团队的拓扑协同架构与任务调度流向
             </p>
           </div>
         </div>
@@ -438,7 +438,7 @@ export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
 
               {/* 绘制智能体节点 */}
               {Array.from(nodePositions.values()).map(({ x, y, node }) => {
-                const isCenter = node.id === 'default_assistant'
+                const isCenter = Boolean(node.is_default)
                 const isSelected = selectedNode?.id === node.id || activeBotId === node.id
 
                 return (

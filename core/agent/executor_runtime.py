@@ -35,7 +35,7 @@ from ..runtime_context import capability_cancellation, runtime_capability_cancel
 from .capabilities import CapabilitySession
 from .executor_transport import decode_message, encode_message
 from .file_capabilities import FILE_OPERATION, FileCapabilityBroker, RemoteFile
-from .sandbox_policy import create_local_evaluator
+from .sandbox_policy import create_local_evaluator, harden_static_tools
 
 MAX_EXECUTOR_IPC_BYTES = 8 * 1024 * 1024
 MAX_EXECUTOR_STATE_BYTES = 512 * 1024
@@ -497,11 +497,11 @@ def _spawn_executor_worker(
             timeout_seconds=None,
         )
         base_tools = getattr(local_python_executor, "BASE_PYTHON_TOOLS", {})
-        local.static_tools = {
+        local.static_tools = harden_static_tools({
             **{name: _ChildRpcProxy(conn, name) for name in tool_names},
             **dict(base_tools),
             **{name: _ChildRpcProxy(conn, name) for name in function_names},
-        }
+        })
         with suppress(Exception):
             _executor_send(
                 conn,
@@ -1278,8 +1278,10 @@ class NsJailPythonExecutor(PythonExecutor):
             self.seccomp_policy,
             "--chroot",
             self.rootfs,
+            "--tmpfsmount",
+            "/app",
             "--bindmount_ro",
-            f"{repo_root}:/app",
+            f"{os.path.join(repo_root, 'core', 'agent')}:/app/core/agent",
             "--cwd",
             "/app",
             "--env",

@@ -234,3 +234,137 @@ def test_official_model_hosts_support_transparent_proxy_fake_ip_out_of_the_box(m
     )
     with pytest.raises(UnsafeModelUrlError):
         validate_model_base_url("https://api.deepseek.com/v1")
+
+
+def test_model_url_guard_blocks_cgnat_azure_wire_and_disables_redirects(monkeypatch):
+    import pytest
+
+    from core.agent.engine import agent_engine
+    from core.agent.model_url_guard import (
+        UnsafeModelUrlError,
+        is_official_model_base_url,
+        validate_model_base_url,
+    )
+    from core.agent.models import LLMConfig
+
+    assert is_official_model_base_url("deepseek", "https://api.openai.com/v1") is False
+    assert is_official_model_base_url("openai", "https://api.openai.com/v1") is True
+
+    with pytest.raises(UnsafeModelUrlError):
+        validate_model_base_url("http://100.64.0.1:8080/v1")
+    with pytest.raises(UnsafeModelUrlError):
+        validate_model_base_url("http://168.63.129.16/v1")
+
+    monkeypatch.setattr("core.agent.model_url_guard.socket.getaddrinfo", _fake_public_getaddrinfo)
+    model = agent_engine.create_model(
+        LLMConfig(
+            provider="custom",
+            model_name="test",
+            base_url="https://model.example.com/v1",
+            api_key="test-key",
+        )
+    )
+    try:
+        assert model.client._client.follow_redirects is False
+    finally:
+        model.client.close()
+
+
+def test_non_admin_cannot_forward_global_api_key_via_models_probe_or_bot_override(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from apis import agent_dependencies
+    from apis.agent_runtime_routes import fetch_available_models
+    from apis.agent_schemas import FetchModelsPayload
+    from core.agent.bot_manager import BotManager
+    from core.agent.engine import AgentEngine
+    from core.agent.models import LLMConfig
+    from core.auth import CurrentUser
+
+    manager = BotManager(data_dir=str(tmp_path / "data"))
+    manager.save_llm_config(
+        LLMConfig(
+            provider="deepseek",
+            model_name="deepseek-chat",
+            base_url="https://api.deepseek.com",
+            api_key="sk-global-admin-secret-key",
+        )
+    )
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
+
+    captured_headers = {}
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"id": "local-model"}]}
+
+    def fake_get(url, headers=None, **_kwargs):
+        captured_headers[url] = dict(headers or {})
+        return _Resp()
+
+    with patch("apis.agent_runtime_routes.requests.get", side_effect=fake_get):
+        fetch_available_models(
+            FetchModelsPayload(provider="deepseek", base_url="http://127.0.0.1:8080/v1"),
+            CurrentUser("user-1", frozenset({"operator"})),
+        )
+    assert captured_headers
+    assert all("Authorization" not in hdrs for hdrs in captured_headers.values())
+
+    engine = AgentEngine(manager=manager)
+    bot = manager.create_bot(
+        bot_id="custom_local_bot",
+        name="Local Bot",
+        description="D" * 1000,
+        base_prompt="P" * 2000,
+        model_override={
+            "provider": "deepseek",
+            "base_url": "http://127.0.0.1:8080/v1",
+            "model_name": "local",
+        },
+        owner_id="user-1",
+    )
+    reloaded = manager.get_bot("custom_local_bot")
+    assert reloaded is not None
+    assert reloaded.base_prompt == "P" * 2000
+    assert reloaded.description == "D" * 1000
+    assert engine.get_effective_llm_config(reloaded).api_key == ""
+
+
+def test_bot_model_override_api_key_is_stored_outside_sqlite_and_masked_on_read(tmp_path, monkeypatch):
+    from apis import agent_bot_routes, agent_dependencies
+    from core.agent.bot_manager import BotManager
+    from core.agent.engine import AgentEngine
+
+    manager = BotManager(data_dir=str(tmp_path / "data"))
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
+    engine = AgentEngine(manager=manager)
+    monkeypatch.setattr(agent_dependencies, "agent_engine", engine)
+
+    bot = manager.create_bot(
+        bot_id="secret_override_bot",
+        name="Secret Bot",
+        model_override={
+            "provider": "custom",
+            "base_url": "https://relay.example.com/v1",
+            "model_name": "m1",
+            "api_key": "sk-user-owned-secret-9999",
+        },
+        owner_id="user-1",
+    )
+    # SQLite definition_json must not retain raw api_key.
+    db_row = manager.metadata_store.get_bot("secret_override_bot")
+    assert db_row is not None
+    assert "sk-user-owned-secret-9999" not in str(db_row.get("model_override") or {})
+
+    # API response must mask api_key.
+    formatted = agent_bot_routes._format_bot_response(bot)
+    assert formatted["model_override"]["api_key"] == ""
+    assert formatted["model_override"]["has_api_key"] is True
+    assert "sk-user-owned-secret-9999" not in str(formatted)
+
+    # Runtime execution resolves the saved per-bot key.
+    reloaded = manager.get_bot("secret_override_bot")
+    assert reloaded is not None
+    assert engine.get_effective_llm_config(reloaded).api_key == "sk-user-owned-secret-9999"

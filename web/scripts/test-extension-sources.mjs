@@ -102,6 +102,7 @@ test('container script consent uses its own action and does not claim cloud dest
   const panel = mountComponent(t, consent, 'ConsentGateCard', { approval: { approval_id: 'appr-a', kind: 'extension_script', api_path: 'skill:a/scripts/report.sh', target_summary: 'Synthetic · Bash', warning: '运行此固定版本脚本', payload: { version_id: 'v1', script: 'scripts/report.sh', arguments: { value: 7 } } }, onDecide: value => decisions.push(value) }, [
     ['lucide-react', Object.fromEntries(['ShieldAlert', 'CheckCircle2', 'XCircle', 'Clock', 'ChevronDown', 'ChevronUp', 'Copy', 'Check', 'AlertTriangle', 'Loader2'].map(key => [key, key]))],
     ['@/components/ui/badge', { Badge: 'Badge' }],
+    ['@/lib/clipboard', { copyText: async () => true }],
   ])
   assert.ok(panel.text().includes('确认运行技能脚本') && panel.text().includes('report.sh'))
   assert.ok(!panel.text().includes('腾讯云') && !panel.text().includes('不可逆破坏'))

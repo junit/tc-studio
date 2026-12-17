@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import struct
 import threading
 import time
 import unicodedata
@@ -97,11 +98,23 @@ def parse_skill(data: bytes, *, directory_name: str | None = None) -> dict[str, 
     for key in ("license", "allowed-tools"):
         if key in metadata and not isinstance(metadata[key], str):
             raise ValueError(f"技能 {key} 必须是字符串")
+    interaction_mode: str | None = None
+    if "interaction_mode" in metadata:
+        raw_mode = metadata["interaction_mode"]
+        if not isinstance(raw_mode, str) or raw_mode not in {"standard", "interview"}:
+            raise ValueError("技能 interaction_mode 必须为 standard 或 interview")
+        interaction_mode = raw_mode
     if "metadata" in metadata and (
         not isinstance(metadata["metadata"], dict) or any(not isinstance(value, str) for value in metadata["metadata"].values())
     ):
         raise ValueError("技能 metadata 必须是字符串映射")
-    return {"name": name, "description": description.strip(), "frontmatter": metadata, "instructions": body.strip()}
+    return {
+        "name": name,
+        "description": description.strip(),
+        "interaction_mode": interaction_mode,
+        "frontmatter": metadata,
+        "instructions": body.strip(),
+    }
 
 
 def package_name_from(value: str, *, fallback: str = "script-skill") -> str:
@@ -205,9 +218,41 @@ def inspect_files(entries: Iterable[tuple[str, bytes]]) -> tuple[dict[str, Any],
     return _inspect_entries(checked_entries())
 
 
+def _preflight_zip_directory(data: bytes) -> None:
+    """Bound ZIP central-directory allocations before zipfile constructs ZipInfo objects."""
+    end = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
+    if end < 0 or len(data) - end < 22:
+        raise ValueError("技能包必须是有效的 ZIP 文件")
+    _, disk, start_disk, on_disk, entries, directory_size, offset, comment = (
+        struct.unpack_from("<4s4H2IH", data, end)
+    )
+    if (
+        disk
+        or start_disk
+        or on_disk != entries
+        or entries > MAX_MEMBERS
+        or directory_size > 2 * 1024 * 1024
+        or offset + directory_size != end
+        or end + 22 + comment != len(data)
+    ):
+        raise ValueError("技能 ZIP 成员数量超过 512 或使用不支持的格式")
+    position, actual = offset, 0
+    while position < end:
+        if data[position : position + 4] != b"PK\x01\x02" or position + 46 > end:
+            raise ValueError("技能包必须是有效的 ZIP 文件")
+        name_size, extra_size, comment_size = struct.unpack_from("<3H", data, position + 28)
+        position += 46 + name_size + extra_size + comment_size
+        actual += 1
+        if actual > MAX_MEMBERS or position > end:
+            raise ValueError("技能 ZIP 成员数量超过 512")
+    if actual != entries:
+        raise ValueError("技能包必须是有效的 ZIP 文件")
+
+
 def inspect_zip(data: bytes) -> tuple[dict[str, Any], dict[str, bytes]]:
     if not data or len(data) > MAX_ARCHIVE:
         raise ValueError("技能 ZIP 必须小于 16 MiB")
+    _preflight_zip_directory(data)
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             members = archive.infolist()

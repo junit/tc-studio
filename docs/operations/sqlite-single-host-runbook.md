@@ -130,6 +130,8 @@ systemctl status tc-studio-api@8100.service tc-studio-api@8101.service
 `TC_STUDIO_STORAGE_DIR` 和 `TC_STUDIO_RESULTS_DIR`；不同数据根目录会让共享状态和
 幂等验收失去意义。
 
+> **重要运行期限制（AI 智能体工作负载）**：当前 AI 智能体的实时运行态、高危审批（Consent Gate）、交互提问与停止控制由进程内的 `AgentRunManager` 持有。因此，在多实例 systemd 拓扑中若启用 AI 智能体功能，反向代理必须配置按用户/会话的粘滞路由（sticky session），或为智能体工作负载单独固定为单实例，以免审批/提问/停止请求落到另一个进程返回 404。
+
 systemd 模板提供进程生命周期契约，但它不会替代发布前的 SQLite 检查和强故障验收。
 启用服务后，必须在目标主机重新执行本手册的启动检查、强杀探针和 HTTP 双实例探针。
 

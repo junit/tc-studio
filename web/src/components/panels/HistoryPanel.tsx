@@ -23,8 +23,9 @@ import { Badge } from '@/components/ui/badge'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { useHistoryStore, HistoryItem } from '@/stores/historyStore'
 import { useBatchStore } from '@/stores/batchStore'
-import { useApiStore } from '@/stores/apiStore'
+import { useApiStore, CLOUD_SERVICES } from '@/stores/apiStore'
 import { downloadWithAuth } from '@/lib/auth'
+import { getServiceBadgeClasses, getServiceMeta } from '@/lib/defaults'
 
 interface HistoryPanelProps {
   onSwitchToBatch?: () => void
@@ -41,6 +42,8 @@ const ExportDropdown: React.FC<ExportDropdownProps> = ({ taskId, total, failed }
   const [isOpen, setIsOpen] = useState(false)
   const dropdownRef = useRef<HTMLDivElement>(null)
   const showToast = useApiStore((state) => state.showToast)
+  const cloudServices = useApiStore((state) => state.cloudServices)
+  const availableServices = cloudServices.length > 0 ? cloudServices : CLOUD_SERVICES
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -118,10 +121,14 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   } = useHistoryStore()
 
   const showToast = useApiStore((state) => state.showToast)
+  const cloudServices = useApiStore((state) => state.cloudServices)
+  const availableServices = cloudServices.length > 0 ? cloudServices : CLOUD_SERVICES
 
-  // 详情弹窗内的筛选状态
+  // 详情弹窗内的筛选状态与分页
   const [filterStatus, setFilterStatus] = useState<'ALL' | 'FAILED' | 'SUCCESS'>('ALL')
   const [searchTerm, setSearchTerm] = useState<string>('')
+  const [detailPage, setDetailPage] = useState<number>(1)
+  const DETAIL_PAGE_SIZE = 100
 
   useEffect(() => {
     fetchHistory()
@@ -135,25 +142,35 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     ).catch((error) => showToast({ type: 'error', message: error.message || '导出失败' }))
   }
 
+  useEffect(() => {
+    setDetailPage(1)
+  }, [selectedTask?.task_id, filterStatus, searchTerm])
+
   // 删除单条历史记录
   const handleDeleteTask = async (e: React.MouseEvent, taskId: string) => {
     e.stopPropagation()
     if (!confirm(`确定要删除历史记录 [${taskId}] 吗？`)) return
-    await deleteHistory(taskId)
+    const ok = await deleteHistory(taskId)
+    if (!ok) {
+      showToast({ type: 'error', message: `删除历史记录 [${taskId}] 失败` })
+    }
   }
 
   // 清空全部历史
   const handleClearAll = async () => {
     if (historyList.length === 0) return
     if (!confirm('确定要清空所有历史归档台账吗？此操作不可恢复。')) return
-    await clearAllHistory()
+    const ok = await clearAllHistory()
+    if (!ok) {
+      showToast({ type: 'error', message: '清空历史记录失败，请稍后重试' })
+    }
   }
 
   // 一键重载到 Runner 批量调用测试中
   const handleLoadIntoRunner = async (task: HistoryItem) => {
     let taskToLoad = task
-    // 如果列表中的摘要没有 results，先拉取完整详情
-    if (!task.results || task.results.length === 0) {
+    // 如果列表中的摘要没有 results 或仅包含部分分页数据，先拉取完整详情
+    if (!task.results || task.results.length === 0 || task.result_has_more) {
       await fetchDetail(task.task_id, true)
       const currentSelected = useHistoryStore.getState().selectedTask
       if (currentSelected && currentSelected.task_id === task.task_id && currentSelected.results) {
@@ -373,20 +390,13 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                           </span>
                           {(() => {
                             const svcType = item.service_type || (item.api_id.startsWith('live_') ? 'live' : 'im')
-                            const svcTag = svcType === 'live' ? 'CSS' : (svcType === 'im' ? 'TIM' : svcType.toUpperCase())
-                            const isLive = svcType === 'live'
-                            const isIm = svcType === 'im'
-                            const colorClass = isLive
-                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800'
-                              : isIm
-                              ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 border-blue-200 dark:border-blue-800'
-                              : 'bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-400 border-purple-200 dark:border-purple-800'
+                            const svcMeta = getServiceMeta(availableServices, svcType)
                             return (
                               <Badge
                                 variant="outline"
-                                className={`font-mono text-[9px] px-1 py-0 shrink-0 ${colorClass}`}
+                                className={`font-mono text-[9px] px-1 py-0 shrink-0 ${getServiceBadgeClasses(svcMeta.badgeColor)}`}
                               >
-                                {svcTag}
+                                {svcMeta.tag}
                               </Badge>
                             )
                           })()}
@@ -645,8 +655,11 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
-                      {filteredResults.map((row: any, idx: number) => {
+                      {filteredResults
+                        .slice((detailPage - 1) * DETAIL_PAGE_SIZE, detailPage * DETAIL_PAGE_SIZE)
+                        .map((row: any, idx: number) => {
                         // 精准字段对齐（修复下划线映射）
+                        const rowNumber = (detailPage - 1) * DETAIL_PAGE_SIZE + idx + 1
                         const status = row._status || row.status || 'OK'
                         const errCode =
                           row._err_code !== undefined
@@ -660,10 +673,10 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
 
                         return (
                           <tr
-                            key={idx}
+                            key={rowNumber}
                             className="hover:bg-slate-50/70 dark:hover:bg-slate-800/60 transition-colors"
                           >
-                            <td className="py-2 px-3 text-slate-400 dark:text-slate-500">{idx + 1}</td>
+                            <td className="py-2 px-3 text-slate-400 dark:text-slate-500">{rowNumber}</td>
                             <td className="py-2 px-3">
                               <Badge
                                 variant={isOk ? 'success' : 'destructive'}
@@ -686,15 +699,22 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                             </td>
 
                             {/* 动态入参值 */}
-                            {dynamicParamColumns.map((col) => (
-                              <td
-                                key={col}
-                                className="py-2 px-3 text-slate-800 dark:text-slate-200 truncate max-w-xs"
-                                title={String(row[col] ?? '')}
-                              >
-                                {String(row[col] ?? '') || '-'}
-                              </td>
-                            ))}
+                            {dynamicParamColumns.map((col) => {
+                              const rawVal = row[col]
+                              const formatted =
+                                rawVal !== null && typeof rawVal === 'object'
+                                  ? JSON.stringify(rawVal)
+                                  : String(rawVal ?? '')
+                              return (
+                                <td
+                                  key={col}
+                                  className="py-2 px-3 text-slate-800 dark:text-slate-200 truncate max-w-xs"
+                                  title={formatted}
+                                >
+                                  {formatted || '-'}
+                                </td>
+                              )
+                            })}
 
                             <td
                               className={`py-2 px-3 break-all ${
@@ -710,6 +730,37 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                       })}
                     </tbody>
                   </table>
+                  {filteredResults.length > DETAIL_PAGE_SIZE && (
+                    <div className="flex items-center justify-between px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 text-xs text-slate-600 dark:text-slate-300">
+                      <span>
+                        共 {filteredResults.length} 条记录 · 第 {detailPage} / {Math.ceil(filteredResults.length / DETAIL_PAGE_SIZE)} 页
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={detailPage <= 1}
+                          onClick={() => setDetailPage((p) => Math.max(1, p - 1))}
+                          className="h-7 px-2.5 text-xs"
+                        >
+                          上一页
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={detailPage >= Math.ceil(filteredResults.length / DETAIL_PAGE_SIZE)}
+                          onClick={() =>
+                            setDetailPage((p) =>
+                              Math.min(Math.ceil(filteredResults.length / DETAIL_PAGE_SIZE), p + 1)
+                            )
+                          }
+                          className="h-7 px-2.5 text-xs"
+                        >
+                          下一页
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="p-12 text-center text-xs text-slate-400 dark:text-slate-500">

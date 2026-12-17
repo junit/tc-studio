@@ -62,8 +62,29 @@ def script_skill_version(manager, bot_id: str, name: str, revision: int) -> tupl
     if version is None:
         raise ExtensionNotFound("技能历史版本不存在")
     path = Path(manager._script_skill_source_path(bot_id, version))
-    if any(component.is_symlink() for component in (path, *path.parents)):
-        raise ValueError("技能源码不能是链接")
+    skills_dir_fn = getattr(manager, "_script_skills_dir", None)
+    if callable(skills_dir_fn):
+        skills_root = Path(skills_dir_fn(bot_id)).resolve()
+        # Check symlink components only relative to the resolved script-skills root
+        # so macOS system prefixes like /var -> /private/var remain valid.
+        current = path
+        while True:
+            if current.is_symlink():
+                raise ValueError("技能源码不能是链接")
+            try:
+                if current.resolve() == skills_root:
+                    break
+            except OSError:
+                pass
+            if current.parent == current:
+                raise ValueError("技能源码必须位于脚本技能目录内")
+            current = current.parent
+    else:
+        for component in (path, *path.parents):
+            if component in {Path("/var"), Path("/tmp"), Path("/etc")}:
+                continue
+            if component.is_symlink():
+                raise ValueError("技能源码不能是链接")
     metadata = path.lstat()
     if not stat.S_ISREG(metadata.st_mode):
         raise ValueError("技能源码不能是特殊文件")

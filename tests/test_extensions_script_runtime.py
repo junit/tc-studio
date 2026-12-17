@@ -13,6 +13,8 @@ import time
 import anyio
 import pytest
 
+pytestmark = pytest.mark.slow
+
 from core.extensions.bundles import BundleStore
 from core.extensions.script_runtime import ScriptProfile, _decode_result, execute_script, profile_for, profiles, runtime_catalog
 from core.extensions.service import ExtensionService

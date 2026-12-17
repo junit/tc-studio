@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { extractApiError } from '@/lib/http'
 
 const HISTORY_DETAIL_PAGE_SIZE = 5000
 const HISTORY_DETAIL_MAX_PAGES = 20
@@ -108,6 +109,10 @@ export const useHistoryStore = create<HistoryState>((set, get) => {
   deleteHistory: async (taskId: string) => {
     try {
       const res = await fetch(`/api/history/${taskId}`, { method: 'DELETE' })
+      if (!res.ok) {
+        console.error('Delete history failed:', await extractApiError(res, `HTTP ${res.status}`))
+        return false
+      }
       const json = await res.json()
       if (json.status === 'success') {
         set((state) => ({
@@ -125,9 +130,14 @@ export const useHistoryStore = create<HistoryState>((set, get) => {
   clearAllHistory: async () => {
     try {
       const res = await fetch('/api/history', { method: 'DELETE' })
+      if (!res.ok) {
+        console.error('Clear all history failed:', await extractApiError(res, `HTTP ${res.status}`))
+        return false
+      }
       const json = await res.json()
       if (json.status === 'success') {
         set({ historyList: [], selectedTask: null })
+        await get().fetchHistory()
         return true
       }
     } catch (e) {
@@ -136,6 +146,10 @@ export const useHistoryStore = create<HistoryState>((set, get) => {
     return false
   },
 
-    clearSelected: () => set({ selectedTask: null }),
+    clearSelected: () => {
+      detailAbortController?.abort()
+      detailAbortController = null
+      set({ selectedTask: null, isDetailLoading: false })
+    },
   }
 })

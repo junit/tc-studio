@@ -23,6 +23,12 @@ interface UseAgentInteractionsOptions {
   approvalSubmissionRef: MutableRefObject<AbortController | null>
   activeRunsMap: ActiveRunsMap
   setMessages: Dispatch<SetStateAction<ChatMessage[]>>
+  attachResumedRun?: (botId: string, resumedRunId: string) => void
+  onDurableDecisionSettled?: (
+    botId: string,
+    approvalId: string,
+    decision?: 'approve' | 'reject' | 'expired',
+  ) => void
   showToast: (
     toast: { type: 'success' | 'error' | 'info'; message: string },
     duration?: number,
@@ -39,6 +45,8 @@ export function useAgentInteractions({
   approvalSubmissionRef,
   activeRunsMap,
   setMessages,
+  attachResumedRun,
+  onDurableDecisionSettled,
   showToast,
 }: UseAgentInteractionsOptions) {
   const [isResolvingApproval, setIsResolvingApproval] = useState<string | null>(null)
@@ -79,12 +87,29 @@ export function useAgentInteractions({
       )
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}))
+        if (response.status === 410 && isCurrentSubmission()) {
+          setMessages((previous) =>
+            previous.map((message) =>
+              message.pendingApproval?.approval_id === approvalId
+                ? { ...message, pendingApproval: { ...message.pendingApproval, decision: 'expired' } }
+                : message,
+            ),
+          )
+          onDurableDecisionSettled?.(botId, approvalId, 'expired')
+        } else if (response.status === 409 && isCurrentSubmission()) {
+          onDurableDecisionSettled?.(botId, approvalId, undefined)
+        }
         throw new Error(errorData.detail || '提交授权决议失败')
       }
+      const resultData = await response.json().catch(() => ({}))
       if (!isCurrentSubmission()) return
       showToast({
         type: decision === 'approve' ? 'success' : 'info',
-        message: decision === 'approve' ? '已授权高危操作执行' : '已拒绝此高危操作',
+        message: resultData?.resumed_run_id
+          ? '已批准，正在自动执行并唤醒智能体继续收尾'
+          : decision === 'approve'
+            ? '已授权高危操作执行'
+            : '已拒绝此高危操作',
       })
       setMessages((previous) =>
         previous.map((message) => {
@@ -96,6 +121,10 @@ export function useAgentInteractions({
           }
         })
       )
+      onDurableDecisionSettled?.(botId, approvalId, decision)
+      if (decision === 'approve' && typeof resultData?.resumed_run_id === 'string' && resultData.resumed_run_id) {
+        attachResumedRun?.(botId, resultData.resumed_run_id)
+      }
     } catch (error: any) {
       if (isCurrentSubmission() && error.name !== 'AbortError') {
         showToast({ type: 'error', message: error.message || '操作失败' })

@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover - Windows falls back to the thread lock
 
 _thread_locks: dict[str, threading.RLock] = {}
 _thread_locks_guard = threading.Lock()
+_thread_lock_state = threading.local()
 
 
 def _lock_for(path: Path) -> threading.RLock:
@@ -41,6 +42,12 @@ def file_write_lock(path: str | os.PathLike[str]) -> Iterator[None]:
 
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    lock_key = str(target.resolve())
+    held: set[str] = getattr(_thread_lock_state, "held", set())
+    if lock_key in held:
+        yield
+        return
+
     thread_lock = _lock_for(target)
     with thread_lock:
         lock_path = target.with_name(f".{target.name}.lock")
@@ -51,9 +58,11 @@ def file_write_lock(path: str | os.PathLike[str]) -> Iterator[None]:
                 pass
             if fcntl is not None:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            _thread_lock_state.held = held | {lock_key}
             try:
                 yield
             finally:
+                _thread_lock_state.held = held
                 if fcntl is not None:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 

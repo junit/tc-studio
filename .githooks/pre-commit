@@ -21,4 +21,4 @@ if [ ! -x web/node_modules/.bin/tsc ]; then
     exit 1
 fi
 
-pnpm --dir web run typecheck
+(cd web && ./node_modules/.bin/tsc --noEmit && node --experimental-strip-types --test tests/*.test.ts)

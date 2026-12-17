@@ -6,7 +6,9 @@ interface AuthenticatedImageProps extends React.ImgHTMLAttributes<HTMLImageEleme
 }
 
 export const AuthenticatedImage: React.FC<AuthenticatedImageProps> = ({ src, ...props }) => {
-  const [resolvedSrc, setResolvedSrc] = useState(src)
+  const [resolvedSrc, setResolvedSrc] = useState<string | undefined>(() =>
+    !src || src.startsWith('data:') || !src.startsWith('/api/') ? src : undefined
+  )
 
   useEffect(() => {
     let cancelled = false

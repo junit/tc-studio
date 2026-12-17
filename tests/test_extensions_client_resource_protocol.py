@@ -10,6 +10,8 @@ from mcp.server.mcpserver import ListRoots, Resolve, Sample
 import pytest
 import pytest_asyncio
 
+pytestmark = pytest.mark.slow
+
 from core.extensions.mcp_runtime import definition_digest
 from core.extensions.store import ExtensionPermissionError
 from core.extensions.inputs import McpInputs

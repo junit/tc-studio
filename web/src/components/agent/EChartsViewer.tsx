@@ -20,6 +20,8 @@ import {
   RefreshCw,
   AlertCircle
 } from 'lucide-react'
+import { copyText } from '@/lib/clipboard'
+import { useThemeStore } from '@/stores/themeStore'
 
 echarts.use([
   BarChart,
@@ -39,15 +41,25 @@ interface EChartsViewerProps {
   className?: string
 }
 
-// ECharts HTML tooltips assign literal formatter/content strings to innerHTML.
-// Chart JSON is model/user controlled, so remove every custom HTML-producing
-// hook before handing the option to ECharts.
-const stripUnsafeEchartsContent = (value: any): any => {
+const _UNSAFE_ECHARTS_KEYS = new Set([
+  'formatter',
+  'content',
+  'link',
+  'sublink',
+  'target',
+  'subtarget',
+  'extraCssText',
+])
+
+// ECharts HTML tooltips and title links assign literal strings to innerHTML or
+// call window.open(link, '_' + target) on click. Remove every unsafe hook
+// recursively before handing the option to ECharts.
+export const stripUnsafeEchartsContent = (value: any): any => {
   if (Array.isArray(value)) return value.map(stripUnsafeEchartsContent)
   if (!value || typeof value !== 'object') return value
   const clean: Record<string, any> = {}
   for (const [key, child] of Object.entries(value)) {
-    if (key === 'formatter' || key === 'content') continue
+    if (_UNSAFE_ECHARTS_KEYS.has(key)) continue
     clean[key] = stripUnsafeEchartsContent(child)
   }
   return clean
@@ -58,11 +70,12 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
   const chartInstance = useRef<echarts.ECharts | null>(null)
   const [viewMode, setViewMode] = useState<'chart' | 'json'>('chart')
   const [hasCopied, setHasCopied] = useState<boolean>(false)
-  const [parseError, setParseError] = useState<string | null>(null)
+  const [renderError, setRenderError] = useState<string | null>(null)
   const [chartTypeOverride, setChartTypeOverride] = useState<'default' | 'line' | 'bar' | 'pie'>('default')
+  const isDark = useThemeStore((state) => state.isDark)
 
   // 解析并标准化 ECharts 配置选项
-  const { option, isSimple, rawTitle } = useMemo(() => {
+  const { option, rawTitle, parseError } = useMemo(() => {
     try {
       const trimmed = code.trim()
       const parsed = JSON.parse(trimmed)
@@ -81,7 +94,7 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
         if (typeof opt.title === 'string') {
           opt.title = { text: opt.title, left: 'center' }
         }
-        return { option: opt, isSimple: false, rawTitle: title }
+        return { option: opt, rawTitle: title, parseError: null }
       }
 
       // 兼容极简或灵活数据格式
@@ -151,9 +164,9 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
         series: normalizedSeries,
       }
 
-      return { option: generatedOption, isSimple: true, rawTitle: title }
+      return { option: generatedOption, rawTitle: title, parseError: null }
     } catch (e: any) {
-      return { option: null, isSimple: false, rawTitle: '' }
+      return { option: null, rawTitle: '', parseError: e?.message || '无效的图表 JSON 配置' }
     }
   }, [code])
 
@@ -166,8 +179,7 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
     }
     if (!chartRef.current || !option) return
 
-    setParseError(null)
-    const isDark = document.documentElement.classList.contains('dark')
+    setRenderError(null)
 
     // 复制配置并根据图表类型切换与主题调整
     const finalOption = stripUnsafeEchartsContent(JSON.parse(JSON.stringify(option)))
@@ -244,16 +256,18 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
       finalOption.color = ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#06b6d4', '#6366f1']
     }
 
-    if (!chartInstance.current) {
-      chartInstance.current = echarts.init(chartRef.current, isDark ? 'dark' : undefined, {
-        renderer: 'canvas',
-      })
+    if (chartInstance.current) {
+      chartInstance.current.dispose()
+      chartInstance.current = null
     }
+    chartInstance.current = echarts.init(chartRef.current, isDark ? 'dark' : undefined, {
+      renderer: 'canvas',
+    })
 
     try {
       chartInstance.current.setOption(finalOption, true)
     } catch (err: any) {
-      setParseError(err.message || 'ECharts 配置渲染失败')
+      setRenderError(err.message || 'ECharts 配置渲染失败')
     }
 
     // 响应式监听容器尺寸变化
@@ -265,7 +279,7 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
     return () => {
       resizeObserver.disconnect()
     }
-  }, [option, chartTypeOverride, viewMode])
+  }, [option, chartTypeOverride, viewMode, isDark])
 
   // 组件卸载时释放图表实例
   useEffect(() => {
@@ -281,7 +295,7 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
     const url = chartInstance.current.getDataURL({
       type: 'png',
       pixelRatio: 2,
-      backgroundColor: document.documentElement.classList.contains('dark') ? '#0f172a' : '#ffffff',
+      backgroundColor: isDark ? '#0f172a' : '#ffffff',
     })
     const a = document.createElement('a')
     a.href = url
@@ -291,11 +305,11 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
 
   // 复制代码
   const handleCopyCode = async () => {
-    try {
-      await navigator.clipboard.writeText(code)
+    const ok = await copyText(code)
+    if (ok) {
       setHasCopied(true)
       setTimeout(() => setHasCopied(false), 2000)
-    } catch (_) {}
+    }
   }
 
   return (
@@ -395,11 +409,11 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
 
       {/* 主体渲染区 */}
       <div className="relative min-h-[300px] w-full p-2 bg-white dark:bg-slate-900">
-        {parseError && (
+        {(parseError || renderError) && (
           <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-4 bg-white/90 dark:bg-slate-900/90 text-rose-500 text-xs gap-1.5">
             <AlertCircle className="w-5 h-5 text-rose-500" />
             <span className="font-semibold">图表配置解析错误</span>
-            <span className="text-[11px] text-slate-400 font-mono text-center max-w-md">{parseError}</span>
+            <span className="text-[11px] text-slate-400 font-mono text-center max-w-md">{parseError || renderError}</span>
           </div>
         )}
 

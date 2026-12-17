@@ -9,17 +9,32 @@ import re
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from .config import load_config
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler)
+
+from .config import (
+    DEFAULT_ADMIN_USER,
+    DEFAULT_TIM_DOMAIN,
+    load_config,
+)
 from .sig_util import gen_user_sig
 
 _SAFE_TIM_SEGMENT = re.compile(r"^[A-Za-z0-9_.-]+$")
-_SAFE_TIM_DOMAIN = re.compile(r"^[A-Za-z0-9.-]+(?::\d{1,5})?$")
+_SAFE_TIM_DOMAIN = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:tim\.qq\.com|im\.qcloud\.com)(?::443)?$",
+    re.IGNORECASE,
+)
 
 
 def clean_tim_domain(domain: str | None) -> str:
-    value = str(domain or "console.tim.qq.com").strip()
+    value = str(domain or DEFAULT_TIM_DOMAIN).strip()
     for prefix in ("https://", "http://"):
         if value.lower().startswith(prefix):
             value = value[len(prefix):]
@@ -64,7 +79,7 @@ class TimClient:
     def get_usersig(self) -> str:
         sdkappid = self.config.get("sdkappid")
         secret_key = self.config.get("secret_key")
-        admin_user = self.config.get("admin_user", "administrator")
+        admin_user = self.config.get("admin_user", DEFAULT_ADMIN_USER)
         if not sdkappid or not secret_key:
             raise ValueError("SDKAppID 或 SecretKey 未配置，请先完善配置信息")
         return gen_user_sig(int(sdkappid), secret_key, admin_user)
@@ -75,8 +90,8 @@ class TimClient:
         URL: https://{domain}/v4/{service_name}/{command}?sdkappid=...&identifier=...&usersig=...&random=...&contenttype=json
         """
         sdkappid = self.config.get("sdkappid")
-        admin_user = self.config.get("admin_user", "administrator")
-        domain = clean_tim_domain(self.config.get("domain", "console.tim.qq.com"))
+        admin_user = self.config.get("admin_user", DEFAULT_ADMIN_USER)
+        domain = clean_tim_domain(self.config.get("domain", DEFAULT_TIM_DOMAIN))
         usersig = self.get_usersig()
         rand = random.randint(0, 4294967295)
 
@@ -98,7 +113,7 @@ class TimClient:
         )
         t_start = time.time()
         try:
-            with urlopen(req, timeout=timeout) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8")
                 elapsed_ms = int((time.time() - t_start) * 1000)
                 parsed = json.loads(body)

@@ -1,4 +1,5 @@
 import { readTcStorage } from './storage'
+import { extractApiError } from './http'
 
 export function getAccessToken(): string {
   const sessionToken = readTcStorage(sessionStorage, 'access_token') || ''
@@ -50,19 +51,37 @@ function requireSameOriginApiUrl(url: string): string {
   return parsed.href
 }
 
-export async function downloadWithAuth(url: string, filename?: string): Promise<void> {
+function filenameFromContentDisposition(disposition: string | null): string | undefined {
+  if (!disposition) return undefined
+  const utf8Match = disposition.match(/filename\*=utf-8''([^;]+)/i)
+  if (utf8Match && utf8Match[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1])
+    } catch {
+      return utf8Match[1]
+    }
+  }
+  const standardMatch = disposition.match(/filename="?([^";]+)"?/i)
+  return standardMatch?.[1] || undefined
+}
+
+export async function downloadWithAuth(url: string, filename?: string): Promise<string> {
   const safeUrl = requireSameOriginApiUrl(url)
   const response = await fetch(safeUrl, { headers: authHeaders() })
-  if (!response.ok) throw new Error(`下载失败 (${response.status})`)
+  if (!response.ok) {
+    throw new Error(await extractApiError(response, `下载失败 (${response.status})`))
+  }
+  const resolvedName = filename || filenameFromContentDisposition(response.headers.get('Content-Disposition')) || ''
   const blob = await response.blob()
   const objectUrl = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = objectUrl
-  anchor.download = filename || ''
+  anchor.download = resolvedName
   document.body.appendChild(anchor)
   anchor.click()
   anchor.remove()
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000)
+  return resolvedName
 }
 
 export async function openWithAuth(url: string): Promise<void> {

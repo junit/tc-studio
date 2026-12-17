@@ -8,6 +8,8 @@ from mcp import types
 from mcp.shared.exceptions import MCPError
 import pytest
 
+pytestmark = pytest.mark.slow
+
 from core.extensions import mcp_failures as module
 from core.extensions.mcp_failures import McpFeedback, remote_failure, retry_seconds
 

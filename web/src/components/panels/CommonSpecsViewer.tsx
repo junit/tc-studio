@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react'
+import React, { useState, useEffect, useMemo, useRef } from 'react'
 import {
   Layers,
   Search,
@@ -23,6 +23,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { JsonCodeEditor } from '@/components/common/JsonCodeEditor'
 import { useApiStore } from '@/stores/apiStore'
+import { copyText } from '@/lib/clipboard'
 
 export const CommonSpecsViewer: React.FC = () => {
   const { showToast, activeServiceId } = useApiStore()
@@ -35,7 +36,7 @@ export const CommonSpecsViewer: React.FC = () => {
 
   // 数据结构检索状态
   const [structSearch, setStructSearch] = useState<string>('')
-  const [selectedStructName, setSelectedStructName] = useState<string>('CommonMixOutputParams')
+  const [selectedStructName, setSelectedStructName] = useState<string>('')
 
   // 错误码检索状态
   const [errorSearch, setErrorSearch] = useState<string>('')
@@ -56,6 +57,12 @@ export const CommonSpecsViewer: React.FC = () => {
       if (signal?.aborted) return
       if (json.status === 'success') {
         setSpecs(json.data)
+        const structKeys = Object.keys(json.data?.structs?.structs || {})
+        if (structKeys.length > 0) {
+          setSelectedStructName((prev) => (prev && structKeys.includes(prev) ? prev : structKeys[0]))
+        } else {
+          setSelectedStructName('')
+        }
       }
     } catch (e: any) {
       if (e?.name === 'AbortError') return
@@ -66,34 +73,109 @@ export const CommonSpecsViewer: React.FC = () => {
     }
   }
 
+  const syncAbortRef = useRef<AbortController | null>(null)
+
+  const sleepWithSignal = (ms: number, signal: AbortSignal) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+        return
+      }
+      const onAbort = () => {
+        clearTimeout(timer)
+        reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+      }
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+
   useEffect(() => {
     const controller = new AbortController()
+    syncAbortRef.current?.abort()
+    syncAbortRef.current = null
+    setIsSyncing(false)
     void fetchSpecs(controller.signal)
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      syncAbortRef.current?.abort()
+    }
   }, [activeServiceId])
 
-  const handleCopy = (text: string, key: string) => {
-    navigator.clipboard.writeText(text)
+  const handleCopy = async (text: string, key: string) => {
+    const ok = await copyText(text)
+    if (!ok) {
+      showToast({ type: 'error', message: '复制失败，请检查剪贴板权限后重试' })
+      return
+    }
     setCopiedKey(key)
     showToast({ type: 'success', message: '已复制到剪贴板' })
     setTimeout(() => setCopiedKey(null), 1500)
   }
 
   const handleSyncSpecs = async () => {
+    syncAbortRef.current?.abort()
+    const controller = new AbortController()
+    syncAbortRef.current = controller
     try {
       setIsSyncing(true)
-      const res = await fetch(`/api/common-specs/sync?service=${activeServiceId}`, { method: 'POST' })
-      const json = await res.json()
+      const res = await fetch(`/api/common-specs/sync?service=${encodeURIComponent(activeServiceId)}`, {
+        method: 'POST',
+        signal: controller.signal,
+      })
+      const json = await res.json().catch(() => ({}))
+      if (controller.signal.aborted) return
+      if (!res.ok) {
+        showToast({ type: 'error', message: json.detail || '同步失败' })
+        return
+      }
+      const taskId = json?.task_id || json?.data?.task_id
+      let taskStatus = String(json?.data?.status || '').toLowerCase()
+      if (taskId && (taskStatus === 'queued' || taskStatus === 'running')) {
+        for (let attempt = 0; attempt < 120; attempt++) {
+          await sleepWithSignal(1000, controller.signal)
+          const pollRes = await fetch(
+            `/api/common-specs/sync/status?service=${encodeURIComponent(activeServiceId)}&task_id=${encodeURIComponent(taskId)}`,
+            { signal: controller.signal },
+          )
+          const pollJson = await pollRes.json().catch(() => ({}))
+          if (controller.signal.aborted) return
+          if (!pollRes.ok) {
+            showToast({ type: 'error', message: pollJson.detail || '查询同步进度失败' })
+            return
+          }
+          taskStatus = String(pollJson?.data?.status || '').toLowerCase()
+          if (taskStatus === 'completed') {
+            showToast({ type: 'success', message: '公共规范与数据结构同步成功！' })
+            void fetchSpecs()
+            return
+          }
+          if (taskStatus === 'failed' || taskStatus === 'cancelled') {
+            showToast({ type: 'error', message: pollJson?.data?.error || '公共规范同步失败' })
+            return
+          }
+        }
+        if (!controller.signal.aborted) {
+          showToast({ type: 'info', message: '同步任务仍在后台执行，稍后可刷新查看结果' })
+        }
+        return
+      }
       if (json.status === 'success') {
         showToast({ type: 'success', message: '公共规范与数据结构同步成功！' })
-        fetchSpecs()
+        void fetchSpecs()
       } else {
         showToast({ type: 'error', message: json.detail || '同步失败' })
       }
     } catch (e: any) {
+      if (e?.name === 'AbortError' || controller.signal.aborted) return
       showToast({ type: 'error', message: `同步异常: ${e.message}` })
     } finally {
-      setIsSyncing(false)
+      if (syncAbortRef.current === controller) {
+        syncAbortRef.current = null
+        setIsSyncing(false)
+      }
     }
   }
 
@@ -184,10 +266,12 @@ export const CommonSpecsViewer: React.FC = () => {
             }`}
           >
             <Database className="h-3.5 w-3.5" />
-            <span>数据结构 (138 个)</span>
-            <span className="text-[10px] bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 px-1.5 py-0.2 rounded-full font-mono">
-              20474
-            </span>
+            <span>数据结构 ({Object.keys(specs?.structs?.structs || {}).length} 个)</span>
+            {specs?.structs?.doc_id && (
+              <span className="text-[10px] bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 px-1.5 py-0.2 rounded-full font-mono">
+                {specs.structs.doc_id}
+              </span>
+            )}
           </button>
 
           <button
@@ -200,9 +284,11 @@ export const CommonSpecsViewer: React.FC = () => {
           >
             <ShieldAlert className="h-3.5 w-3.5" />
             <span>错误码检索库</span>
-            <span className="text-[10px] bg-rose-100 dark:bg-rose-900/60 text-rose-700 dark:text-rose-300 px-1.5 py-0.2 rounded-full font-mono">
-              30427
-            </span>
+            {specs?.errors?.doc_id && (
+              <span className="text-[10px] bg-rose-100 dark:bg-rose-900/60 text-rose-700 dark:text-rose-300 px-1.5 py-0.2 rounded-full font-mono">
+                {specs.errors.doc_id}
+              </span>
+            )}
           </button>
 
           <button
@@ -215,9 +301,11 @@ export const CommonSpecsViewer: React.FC = () => {
           >
             <Globe className="h-3.5 w-3.5" />
             <span>附录与映射表</span>
-            <span className="text-[10px] bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300 px-1.5 py-0.2 rounded-full font-mono">
-              34019
-            </span>
+            {specs?.mappings?.doc_id && (
+              <span className="text-[10px] bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300 px-1.5 py-0.2 rounded-full font-mono">
+                {specs.mappings.doc_id}
+              </span>
+            )}
           </button>
         </div>
 

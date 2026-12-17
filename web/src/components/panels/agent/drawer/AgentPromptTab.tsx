@@ -23,8 +23,12 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import {
+  DEFAULT_MODEL_NAME,
+} from '@/lib/defaults'
 import { MarkdownView } from '@/components/common/MarkdownView'
 import { useApiStore } from '@/stores/apiStore'
+import { copyText } from '@/lib/clipboard'
 import { LLMConfigData } from './types'
 
 interface AgentPromptTabProps {
@@ -97,9 +101,25 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
     setExpandedBlueprintCards(nextState)
   }
 
-  const handleCopyBotId = () => {
+  const copyPromptText = async (text: string | undefined, key: string, message: string) => {
+    if (!text) return
+    const ok = await copyText(text)
+    if (!ok) {
+      showToast({ type: 'error', message: '复制失败，请检查剪贴板权限后重试' })
+      return
+    }
+    setCopiedPromptId(key)
+    setTimeout(() => setCopiedPromptId(null), 2000)
+    showToast({ type: 'success', message })
+  }
+
+  const handleCopyBotId = async () => {
     if (activeBot?.id) {
-      navigator.clipboard.writeText(activeBot.id)
+      const ok = await copyText(activeBot.id)
+      if (!ok) {
+        showToast({ type: 'error', message: '复制失败，请检查剪贴板权限后重试' })
+        return
+      }
       setHasCopiedBotId(true)
       setTimeout(() => setHasCopiedBotId(false), 2000)
       showToast({ type: 'success', message: '已复制智能体 ID' })
@@ -118,7 +138,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
             <div>
               <div className="font-bold text-slate-900 dark:text-slate-100 text-xs flex items-center gap-2">
                 <span>{activeBot?.name || '默认助手'}</span>
-                {activeBot?.id === 'default_assistant' ? (
+                {activeBot?.readonly_definition ? (
                   <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-amber-300 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 font-semibold flex items-center gap-1 shrink-0">
                     <Lock className="h-2.5 w-2.5" />
                     <span>系统内置 · 只读保护</span>
@@ -145,7 +165,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {activeBot?.id !== 'default_assistant' && canEditDefinition && (
+            {!activeBot?.readonly_definition && canEditDefinition && (
               <button
                 type="button"
                 onClick={onOpenEditProfileModal}
@@ -174,7 +194,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
             {activeBot.description}
           </p>
         ) : (
-          activeBot?.id !== 'default_assistant' && canEditDefinition && (
+          !activeBot?.readonly_definition && canEditDefinition && (
             <div
               onClick={onOpenEditProfileModal}
               className="text-[11px] text-slate-400 dark:text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 p-2 rounded-xl text-center cursor-pointer hover:border-blue-400 hover:text-blue-500 transition-colors"
@@ -189,7 +209,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
           <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-100 dark:border-slate-800/60">
             <span className="text-slate-400">底层模型</span>
             <span className="font-semibold text-slate-700 dark:text-slate-300 truncate max-w-[110px]" title={activeBot?.model_override?.model_name || llmConfig.model_name}>
-              {activeBot?.model_override?.model_name || llmConfig.model_name || 'deepseek-chat'}
+              {activeBot?.model_override?.model_name || llmConfig.model_name || DEFAULT_MODEL_NAME}
             </span>
           </div>
           <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-100 dark:border-slate-800/60">
@@ -340,7 +360,11 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                       {activeBot.hierarchical_memory.compacted_history_count > 0 ? `已折叠 ${activeBot.hierarchical_memory.compacted_history_count} 轮` : '暂未触发折叠'}
                     </div>
                     <div className="text-[10px] text-slate-400 mt-0.5">
-                      {activeBot.hierarchical_memory.running_summary ? '业务主线常驻生效中' : '全量在即时工作区'}
+                      {activeBot.hierarchical_memory.compaction_mode === 'llm'
+                        ? '大模型语义压缩生效中'
+                        : activeBot.hierarchical_memory.running_summary
+                          ? '确定性结构化摘要生效中'
+                          : '当前话题全量在即时区'}
                     </div>
                   </div>
 
@@ -424,14 +448,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                           </div>
                           <button
                             type="button"
-                            onClick={() => {
-                              if (activeBot?.base_prompt) {
-                                navigator.clipboard.writeText(activeBot.base_prompt)
-                                setCopiedPromptId('mod1')
-                                setTimeout(() => setCopiedPromptId(null), 2000)
-                                showToast({ type: 'success', message: '已复制人设基底' })
-                              }
-                            }}
+                            onClick={() => void copyPromptText(activeBot?.base_prompt, 'mod1', '已复制人设基底')}
                             className="flex items-center gap-1 px-2 py-0.5 rounded-md hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors cursor-pointer text-[10px]"
                             title="复制代码/文本"
                           >
@@ -451,6 +468,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                         <div className="p-3.5 max-h-80 overflow-y-auto font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-200">
                           <MarkdownView
                             content={activeBot?.base_prompt || '暂无基础人设设定'}
+                            passive
                             className="text-slate-800 dark:text-slate-200 text-xs leading-relaxed"
                           />
                         </div>
@@ -820,6 +838,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                         <div className="mt-2.5 rounded-xl border border-purple-200/70 dark:border-purple-900/50 bg-purple-50/30 dark:bg-purple-950/20 p-3 text-xs leading-relaxed font-mono">
                           <MarkdownView
                             content={activeBot.hierarchical_memory.running_summary}
+                            passive
                             className="text-xs text-slate-700 dark:text-slate-300"
                           />
                         </div>
@@ -1048,12 +1067,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                           rawSubMode === 'task'
                             ? activeBot?.hierarchical_memory?.assembled_task_prompt || activeBot?.assembled_prompt
                             : activeBot?.assembled_prompt
-                        if (targetText) {
-                          navigator.clipboard.writeText(targetText)
-                          setCopiedPromptId('assembled-raw')
-                          setTimeout(() => setCopiedPromptId(null), 2000)
-                          showToast({ type: 'success', message: '已复制提示词原文' })
-                        }
+                        void copyPromptText(targetText, 'assembled-raw', '已复制提示词原文')
                       }}
                       className="flex items-center gap-1 px-2.5 py-1 rounded-md hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors cursor-pointer text-xs shrink-0"
                       title="复制完整提示词"
@@ -1079,6 +1093,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                         ? activeBot?.hierarchical_memory?.assembled_task_prompt || activeBot?.assembled_prompt
                         : activeBot?.assembled_prompt) || '暂无装配提示词'
                     }
+                    passive
                     className="text-slate-800 dark:text-slate-200 text-xs"
                   />
                 </div>
@@ -1090,7 +1105,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
         {/* 视图 2: 基础设定 (Base Persona) */}
         {promptViewMode === 'base' && (
           <div className="space-y-2.5">
-            {activeBot?.id === 'default_assistant' || !canEditDefinition ? (
+            {activeBot?.readonly_definition || !canEditDefinition ? (
               /* 内置智能体：受保护，严禁修改 */
               <div className="space-y-2.5">
                 <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed flex items-start gap-2.5">
@@ -1116,14 +1131,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => {
-                        if (activeBot?.base_prompt) {
-                          navigator.clipboard.writeText(activeBot.base_prompt)
-                          setCopiedPromptId('base-persona')
-                          setTimeout(() => setCopiedPromptId(null), 2000)
-                          showToast({ type: 'success', message: '已复制基础人设设定' })
-                        }
-                      }}
+                      onClick={() => void copyPromptText(activeBot?.base_prompt, 'base-persona', '已复制基础人设设定')}
                       className="flex items-center gap-1 px-2.5 py-1 rounded-md hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors cursor-pointer text-xs"
                       title="复制内容"
                     >
@@ -1143,6 +1151,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                   <div className="p-3.5 max-h-[440px] overflow-y-auto font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-200">
                     <MarkdownView
                       content={activeBot?.base_prompt || '暂无基础设定'}
+                      passive
                       className="text-slate-800 dark:text-slate-200 text-xs leading-relaxed"
                     />
                   </div>
@@ -1205,14 +1214,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => {
-                            if (activeBot?.base_prompt) {
-                              navigator.clipboard.writeText(activeBot.base_prompt)
-                              setCopiedPromptId('base-custom')
-                              setTimeout(() => setCopiedPromptId(null), 2000)
-                              showToast({ type: 'success', message: '已复制基础人设设定' })
-                            }
-                          }}
+                          onClick={() => void copyPromptText(activeBot?.base_prompt, 'base-custom', '已复制基础人设设定')}
                           className="flex items-center gap-1 px-2.5 py-1 rounded-md hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors cursor-pointer text-xs"
                           title="复制内容"
                         >
@@ -1244,6 +1246,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                     <div className="p-3.5 max-h-[440px] overflow-y-auto font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-200">
                       <MarkdownView
                         content={activeBot?.base_prompt || '暂无基础设定'}
+                        passive
                         className="text-slate-800 dark:text-slate-200 text-xs leading-relaxed"
                       />
                     </div>
@@ -1264,12 +1267,12 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
               <span>删除当前智能体</span>
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-              {activeBot?.id === 'default_assistant'
+              {activeBot?.is_default || activeBot?.readonly_definition
                 ? '默认助手受系统内置保护，不可删除。'
                 : `永久移除「${activeBot?.name}」，清理其所有记忆、技能与历史会话。`}
             </div>
           </div>
-          {activeBot?.id !== 'default_assistant' && canEditDefinition ? (
+          {!(activeBot?.is_default || activeBot?.readonly_definition) && canEditDefinition ? (
             <Button
               variant="destructive"
               size="sm"

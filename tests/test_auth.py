@@ -283,6 +283,8 @@ def test_archived_task_access_falls_back_to_history(monkeypatch):
 def test_archived_task_denies_wrong_owner(monkeypatch):
     monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "true")
     auth.reload_auth_settings()
+    monkeypatch.undo()
+    auth.reload_auth_settings()
 
 
 def test_history_detail_paginates_result_rows(monkeypatch):
@@ -488,3 +490,57 @@ def test_unknown_kid_cache_is_bounded_and_evicts_oldest(monkeypatch):
     assert len(auth._unknown_kid_cache) == auth._UNKNOWN_KID_CACHE_MAX_ENTRIES
     assert "kid-0" not in auth._unknown_kid_cache
     assert auth._unknown_kid_cache["new-kid"] == now
+
+
+def test_delete_all_history_is_scoped_to_caller_tenant(tmp_path, monkeypatch):
+    import app as app_module
+    import core.task_runner as task_runner_module
+
+    database = tmp_path / "tim.sqlite3"
+    storage = tmp_path / "storage"
+    results = storage / "batch_results"
+    results.mkdir(parents=True)
+    monkeypatch.setattr(task_runner_module, "IDEMPOTENCY_DB_PATH", str(database))
+    monkeypatch.setattr(task_runner_module, "STORAGE_DIR", str(storage))
+    monkeypatch.setattr(task_runner_module, "RESULTS_DIR", str(results))
+    monkeypatch.setattr(app_module, "SqliteAuditStore", lambda: task_runner_module.SqliteAuditStore(str(database)))
+
+    store = task_runner_module.SqliteTaskStore(str(database))
+    store.create_batch_task(
+        {
+            "task_id": "tenant-a-done",
+            "issuer": "https://issuer.test",
+            "tenant_id": "tenant-a",
+            "owner_subject": "admin-a",
+            "api_id": "c2c_msg_send",
+            "status": "COMPLETED",
+            "total": 1,
+            "items_json": '[{"id":"1"}]',
+        }
+    )
+    store.create_batch_task(
+        {
+            "task_id": "tenant-b-done",
+            "issuer": "https://issuer.test",
+            "tenant_id": "tenant-b",
+            "owner_subject": "admin-b",
+            "api_id": "c2c_msg_send",
+            "status": "COMPLETED",
+            "total": 1,
+            "items_json": '[{"id":"2"}]',
+        }
+    )
+    (results / "task_tenant-a-done.jsonl").write_text("{}\n", encoding="utf-8")
+    (results / "task_tenant-b-done.jsonl").write_text("{}\n", encoding="utf-8")
+
+    admin_a = auth.CurrentUser(
+        "admin-a",
+        frozenset({"admin", "operator"}),
+        {"iss": "https://issuer.test", "tenant_id": "tenant-a"},
+    )
+    res = app_module.delete_all_history(user=admin_a)
+    assert res["status"] == "success"
+    assert store.get_batch_task("tenant-a-done") is None
+    assert not (results / "task_tenant-a-done.jsonl").exists()
+    assert store.get_batch_task("tenant-b-done") is not None
+    assert (results / "task_tenant-b-done.jsonl").exists()

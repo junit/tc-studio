@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { copyText } from '@/lib/clipboard'
 
 export interface ApprovalData {
   approval_id: string
@@ -21,8 +22,11 @@ export interface ApprovalData {
   warning?: string
   target_summary?: string
   timeout_seconds?: number
-  decision?: 'approve' | 'reject' | 'timeout'
-  kind?: 'mcp_oauth' | 'extension_script'
+  decision?: 'approve' | 'reject' | 'timeout' | 'suspended' | 'expired' | 'failed'
+  durable?: boolean
+  expires_at?: number | null
+  execution_result?: { ok?: boolean; error?: string } | null
+  kind?: 'mcp_oauth' | 'extension_script' | 'cloud_api'
   connection_id?: string
 }
 
@@ -83,13 +87,13 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
     const at = copyEpoch.current
     clearTimeout(copyTimer.current)
     setCopiedPayload(false); setCopyError('')
-    try {
-      await navigator.clipboard.writeText(payloadString)
-      if (at !== copyEpoch.current) return
+    const ok = await copyText(payloadString)
+    if (at !== copyEpoch.current) return
+    if (ok) {
       setCopiedPayload(true)
       copyTimer.current = setTimeout(() => setCopiedPayload(false), 2000)
-    } catch {
-      if (at === copyEpoch.current) setCopyError('复制失败，请检查剪贴板权限后重试')
+    } else {
+      setCopyError('复制失败，请检查剪贴板权限后重试')
     }
   }
 
@@ -133,27 +137,54 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
     )
   }
 
-  // 3. 超时状态
-  if (approval.decision === 'timeout') {
+  // 3. 超时状态 / 过期状态
+  if (approval.decision === 'timeout' || approval.decision === 'expired' || approval.decision === 'failed') {
+    const isExpired = approval.decision === 'expired'
+    const isFailed = approval.decision === 'failed'
+    const errText = approval.execution_result?.error
     return (
       <div className="w-full my-2.5 p-3.5 rounded-2xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs shadow-xs space-y-2">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300 font-semibold">
-            <Clock className="h-4 w-4 text-slate-500" />
-            <span>高危操作授权超时</span>
+            {isFailed ? (
+              <XCircle className="h-4 w-4 text-rose-500" />
+            ) : (
+              <Clock className="h-4 w-4 text-slate-500" />
+            )}
+            <span>
+              {isFailed
+                ? '已批准的持久化操作执行失败或中断'
+                : isExpired
+                  ? '持久审批单已过期失效'
+                  : '高危操作授权超时'}
+            </span>
           </div>
           <Badge variant="outline" className="text-[10px]">
-            超时自动拦截 (Timed Out)
+            {isFailed ? '执行失败 (Failed)' : isExpired ? '已过期 (Expired)' : '超时自动拦截 (Timed Out)'}
           </Badge>
         </div>
         <div className="text-[11px] text-slate-500 font-mono">
-          API: {approval.api_path} · 超过 5 分钟未人工授权，已自动取消调用
+          API: {approval.api_path} ·{' '}
+          {isFailed
+            ? errText || '操作执行异常或因服务重启中断，请核查后按需重新发起'
+            : isExpired
+              ? '超过有效期未人工授权，已自动失效'
+              : '未及时人工授权，已取消执行'}
         </div>
       </div>
     )
   }
 
-  // 4. 挂起等待人工授权确认 (Pending Approval)
+  // 4. 挂起等待人工授权确认 (Pending Approval 或已转为持久挂起 Suspended)
+  const isSuspended = approval.decision === 'suspended'
+  const expiryText = isSuspended
+    ? approval.expires_at
+      ? `有效期至 ${new Date(approval.expires_at * 1000).toLocaleString()}`
+      : '持久化挂起 · 永不过期'
+    : approval.durable
+      ? '短等内原地继续 · 超时后自动转为持久审批单'
+      : '挂起等待人工授权'
+
   return (
     <div className="w-full my-3 p-4 rounded-2xl border-2 border-amber-400/90 dark:border-amber-500/80 bg-gradient-to-b from-amber-50/80 to-amber-100/40 dark:from-amber-950/40 dark:to-slate-900/90 shadow-xl space-y-3.5 relative overflow-hidden animate-in fade-in zoom-in-95 duration-200">
       {/* 顶部标题与门禁脉冲指示器 */}
@@ -167,7 +198,10 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
               <span>⚠️ 高危操作人机协同安全门禁 (Consent Gate)</span>
             </div>
             <div className="text-[10px] text-amber-700 dark:text-amber-400/90">
-              沙箱拦截到不可逆破坏性接口调用，执行已挂起等待您的授权确认
+              {isSuspended
+                ? '已保存为持久化审批单并释放执行线程；随时点击批准后将自动执行并唤醒智能体续跑'
+                : '沙箱拦截到不可逆破坏性接口调用，等待您的授权确认'}
+              {expiryText ? ` · ${expiryText}` : ''}
             </div>
           </div>
         </div>
@@ -178,7 +212,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
             <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-500" />
           </span>
           <Badge className="bg-amber-500/20 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-700 text-[10px] font-semibold">
-            等待人工授权
+            {isSuspended ? '持久待审批 (可随时唤醒)' : '等待人工授权'}
           </Badge>
         </div>
       </div>

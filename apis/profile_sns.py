@@ -62,17 +62,6 @@ class PortraitSetApi(BaseTimApi):
         if "ProfileItem" in input_data:
             return input_data
         return super().build_payload(input_data)
-        items = []
-        if input_data.get("Nick"):
-            items.append({"Tag": "Tag_Profile_IM_Nick", "Value": input_data["Nick"]})
-        if input_data.get("FaceUrl"):
-            items.append({"Tag": "Tag_Profile_IM_Image", "Value": input_data["FaceUrl"]})
-        if input_data.get("SelfSignature"):
-            items.append({"Tag": "Tag_Profile_IM_SelfSignature", "Value": input_data["SelfSignature"]})
-        return {
-            "From_Account": input_data.get("From_Account"),
-            "ProfileItem": items
-        }
 
 
 class PortraitGetApi(BaseTimApi):

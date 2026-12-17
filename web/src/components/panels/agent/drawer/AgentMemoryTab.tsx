@@ -36,7 +36,7 @@ export const AgentMemoryTab: React.FC<AgentMemoryTabProps> = ({
               <button
                 type="button"
                 onClick={() => onDeleteMemory(m.key)}
-                className="text-slate-400 hover:text-rose-500 p-0.5 rounded cursor-pointer opacity-0 group-hover:opacity-100 transition-opacity"
+                className="text-slate-400 hover:text-rose-500 p-0.5 rounded cursor-pointer opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 transition-opacity"
                 title="删除记忆"
               >
                 <Trash2 className="h-3 w-3" />

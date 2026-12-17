@@ -36,21 +36,32 @@ import {
   Menu,
   Blocks,
   MessageCircleQuestion,
+  MessageSquarePlus,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { useApiStore } from '@/stores/apiStore'
+import {
+  DEFAULT_BASE_URL,
+  DEFAULT_MODEL_NAME,
+  DEFAULT_PROVIDER_ID,
+  getServiceActiveCardClasses,
+  getServiceBadgeClasses,
+  getServiceMeta,
+} from '@/lib/defaults'
+import { CLOUD_SERVICES, useApiStore } from '@/stores/apiStore'
 import { MarkdownView } from '@/components/common/MarkdownView'
+import { CodeEditor } from '@/components/common/CodeEditor'
 import { AuthenticatedImage } from '@/components/common/AuthenticatedImage'
 import { downloadWithAuth, getAccessToken, openWithAuth } from '@/lib/auth'
 import { SlashCommandMenu, SlashCommandSelection } from './agent/SlashCommandMenu'
 import { AgentChatMessages } from './agent/AgentChatMessages'
+import { ConsentGateCard, type ApprovalData } from './agent/ConsentGateCard'
 import { AgentAssetDrawer, type AgentAssetTab } from './agent/AgentAssetDrawer'
-import { AgentTopologyViewer } from '@/components/agent/AgentTopologyViewer'
 import { findPendingQuestion } from '@/lib/agent-questions'
-import { ScriptSkillEditor } from './agent/ScriptSkillEditor'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
-import { ScriptSkillReview } from './agent/SkillReviewPanel'
+import { LazyBoundary, lazyComponent } from '@/components/common/LazyBoundary'
+import { copyText } from '@/lib/clipboard'
+import { extractApiError } from '@/lib/http'
 import { McpInputInbox } from './agent/McpInputInbox'
 import type { ScriptSkillItem } from './agent/drawer/types'
 import type {
@@ -75,23 +86,20 @@ import {
 
 const AVATAR_PRESETS = ['🤖', '⚡', '🛡️', '🔍', '📊', '🚀', '💬', '👑', '🛠️', '🎯', '💡', '🐧', '🐱', '🦊', '🌐']
 
-const lazyComponent = (loader: () => Promise<{ default: React.ComponentType<any> }>) => {
-  if (typeof React.lazy === 'function') return React.lazy(loader)
-  return (() => null) as React.ComponentType<any>
-}
-
-const LazyBoundary = ({ children }: { children: React.ReactNode }) => {
-  if (typeof React.Suspense === 'function') {
-    return React.createElement(React.Suspense, { fallback: null }, children)
-  }
-  return children
-}
-
 const AgentSettingsDialog = lazyComponent(() =>
   import('./agent/AgentSettingsDialog').then(({ AgentSettingsDialog }) => ({ default: AgentSettingsDialog }))
 )
 const ExtensionManagerDialog = lazyComponent(() =>
   import('./agent/ExtensionManagerDialog').then(({ ExtensionManagerDialog }) => ({ default: ExtensionManagerDialog }))
+)
+const AgentTopologyViewer = lazyComponent(() =>
+  import('@/components/agent/AgentTopologyViewer').then(({ AgentTopologyViewer }) => ({ default: AgentTopologyViewer }))
+)
+const ScriptSkillEditor = lazyComponent(() =>
+  import('./agent/ScriptSkillEditor').then(({ ScriptSkillEditor }) => ({ default: ScriptSkillEditor }))
+)
+const ScriptSkillReview = lazyComponent(() =>
+  import('./agent/SkillReviewPanel').then(({ ScriptSkillReview }) => ({ default: ScriptSkillReview }))
 )
 
 function formatChatTime(timestamp?: string): string {
@@ -159,23 +167,26 @@ export const AgentPanel: React.FC = () => {
   const showToast = useApiStore((state) => state.showToast)
   const apis = useApiStore((state) => state.apis)
   const activeServiceId = useApiStore((state) => state.activeServiceId)
+  const cloudServices = useApiStore((state) => state.cloudServices)
+  const availableServices = cloudServices.length > 0 ? cloudServices : CLOUD_SERVICES
+  const activeServiceMeta = getServiceMeta(availableServices, activeServiceId)
   const totalApisCount = apis.length
 
   // 智能体列表与当前选中
   const [bots, setBots] = useState<BotSummary[]>([])
-  const [activeBotId, setActiveBotId] = useState<string>('default_assistant')
+  const [activeBotId, setActiveBotId] = useState<string>('')
   const [activeBot, setActiveBot] = useState<any>(null)
 
   // 智能体业务域筛选（全部 / 当前业务专属 / 通用）
   const [botDomainFilter, setBotDomainFilter] = useState<'all' | 'current' | 'general'>('all')
 
   const getBotDomain = (bot: BotSummary): 'live' | 'im' | 'general' => {
-    if (bot.id === 'default_assistant' || (bot as any).service_type === 'all' || (bot as any).service_type === 'general') {
+    const scope = (bot.service_scope || (bot as any).service_type || '').toLowerCase()
+    if (bot.is_default || scope === 'all' || scope === 'general') {
       return 'general'
     }
-    const svc = (bot as any).service_type
-    if (svc === 'live' || svc === 'css') return 'live'
-    if (svc === 'im' || svc === 'tim') return 'im'
+    if (scope === 'live' || scope === 'css') return 'live'
+    if (scope === 'im' || scope === 'tim') return 'im'
 
     const target = (bot.id + ' ' + bot.name + ' ' + (bot.description || '')).toLowerCase()
     const hasLive = target.includes('live') || target.includes('css') || target.includes('直播')
@@ -192,7 +203,7 @@ export const AgentPanel: React.FC = () => {
       const domain = getBotDomain(b)
       if (botDomainFilter === 'current') {
         const curSvc = activeServiceId || 'im'
-        return domain === curSvc || b.id === 'default_assistant'
+        return domain === curSvc || Boolean(b.is_default)
       }
       if (botDomainFilter === 'general') {
         return domain === 'general'
@@ -203,12 +214,18 @@ export const AgentPanel: React.FC = () => {
 
   // 会话状态
   const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [durableApprovals, setDurableApprovals] = useState<ApprovalData[]>([])
+  const [approvalHistory, setApprovalHistory] = useState<ApprovalData[]>([])
+  const [showApprovalHistory, setShowApprovalHistory] = useState(false)
+  const [loadingApprovalHistory, setLoadingApprovalHistory] = useState(false)
+  const approvalHistoryAbortRef = useRef<AbortController | null>(null)
   const [hasMoreHistory, setHasMoreHistory] = useState<boolean>(false)
   const [totalHistoryCount, setTotalHistoryCount] = useState<number>(0)
   const [inputMessage, setInputMessage] = useState<string>('')
   const [isGenerating, setIsGenerating] = useState<boolean>(false)
   const [isStopping, setIsStopping] = useState(false)
   const [isClearingHistory, setIsClearingHistory] = useState(false)
+  const [isStartingNewTopic, setIsStartingNewTopic] = useState(false)
   const historyDeleteControllerRef = useRef<AbortController | null>(null)
   const pendingQuestion = useMemo(() => {
     for (let index = messages.length - 1; index >= 0; index--) {
@@ -474,52 +491,10 @@ export const AgentPanel: React.FC = () => {
         message: `正在生成 ${format === 'markdown' ? 'Markdown' : 'HTML'} 格式排障报告...`,
       })
 
-      const res = await fetch(`/api/agent/bots/${activeBotId}/export?format=${format}`)
-      if (!res.ok) {
-        let errMsg = '导出失败'
-        try {
-          const errData = await res.json()
-          errMsg = errData.detail || errMsg
-        } catch {
-          // ignore
-        }
-        showToast({ type: 'error', message: errMsg })
-        return
-      }
-
-      // 获取服务端指定的规范文件名（支持中文字符与时间戳）
-      let filename = `${activeBotId}_report_${Date.now()}.${format === 'markdown' ? 'md' : 'html'}`
-      const disposition = res.headers.get('Content-Disposition')
-      if (disposition) {
-        const utf8Match = disposition.match(/filename\*=utf-8''([^;]+)/i)
-        if (utf8Match && utf8Match[1]) {
-          filename = decodeURIComponent(utf8Match[1])
-        } else {
-          const standardMatch = disposition.match(/filename="?([^";]+)"?/i)
-          if (standardMatch && standardMatch[1]) {
-            filename = standardMatch[1]
-          }
-        }
-      }
-
-      const blob = await res.blob()
-      const blobUrl = window.URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = blobUrl
-      link.setAttribute('download', filename)
-      document.body.appendChild(link)
-      link.click()
-
-      setTimeout(() => {
-        if (document.body.contains(link)) {
-          document.body.removeChild(link)
-        }
-        window.URL.revokeObjectURL(blobUrl)
-      }, 1000)
-
+      const filename = await downloadWithAuth(`/api/agent/bots/${activeBotId}/export?format=${format}`)
       showToast({
         type: 'success',
-        message: `报告「${filename}」已生成并开始下载`,
+        message: `报告「${filename || 'report'}」已生成并开始下载`,
       })
     } catch (err: any) {
       console.error('Export chat failed:', err)
@@ -572,6 +547,16 @@ export const AgentPanel: React.FC = () => {
   const [editingScriptSkill, setEditingScriptSkill] = useState<ScriptSkillItem | null>(null)
   const [deletingScriptSkill, setDeletingScriptSkill] = useState<string | null>(null)
   const [deletingScriptBusy, setDeletingScriptBusy] = useState(false)
+  const [deletingGuidelineId, setDeletingGuidelineId] = useState<string | null>(null)
+  const [deletingMemoryKey, setDeletingMemoryKey] = useState<string | null>(null)
+  const [deletingMetaBusy, setDeletingMetaBusy] = useState(false)
+  const createBotTimersRef = useRef<ReturnType<typeof setTimeout>[]>([])
+  useEffect(() => {
+    return () => {
+      createBotTimersRef.current.forEach((timer) => clearTimeout(timer))
+      createBotTimersRef.current = []
+    }
+  }, [])
   const [packagesRefresh, setPackagesRefresh] = useState(0)
 
   // 模型配置
@@ -616,13 +601,15 @@ export const AgentPanel: React.FC = () => {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const mentionDropdownRef = useRef<HTMLDivElement>(null)
   const [llmConfig, setLlmConfig] = useState<LLMConfigData>({
-    provider: 'deepseek',
-    model_name: 'deepseek-chat',
-    base_url: 'https://api.deepseek.com',
+    provider: DEFAULT_PROVIDER_ID,
+    model_name: DEFAULT_MODEL_NAME,
+    base_url: DEFAULT_BASE_URL,
     temperature: 0.2,
     max_steps: 30,
     context_budget: 32000,
     max_context_turns: 25,
+    summary_model_name: '',
+    topic_idle_timeout_minutes: 240,
   })
   const [isAdminUser, setIsAdminUser] = useState(false)
   const [currentIdentity, setCurrentIdentity] = useState({ subject: '', authMode: '' })
@@ -682,6 +669,12 @@ export const AgentPanel: React.FC = () => {
       setIsSavingBasePrompt(false)
       setIsSavingProfile(false)
       setMessages([])
+      setDurableApprovals([])
+      approvalHistoryAbortRef.current?.abort()
+      approvalHistoryAbortRef.current = null
+      setApprovalHistory([])
+      setShowApprovalHistory(false)
+      setLoadingApprovalHistory(false)
       setHasMoreHistory(false)
       setTotalHistoryCount(0)
       setInputMessage('')
@@ -756,12 +749,54 @@ export const AgentPanel: React.FC = () => {
       if (data.bots) {
         setBots(data.bots)
         if (!data.bots.some((b: BotSummary) => b.id === activeBotIdRef.current) && data.bots.length > 0) {
-          setActiveBotId(data.bots[0].id)
+          const fallbackBot = data.bots.find((b: BotSummary) => b.is_default) || data.bots[0]
+          setActiveBotId(fallbackBot.id)
         }
       }
       fetchActiveRuns()
     } catch (e) {
       console.error('Failed to fetch bots:', e)
+    }
+  }
+
+  const fetchApprovalHistory = async (botId: string, requestEpoch = botRequestEpochRef.current) => {
+    if (!isCurrentBotRequest(botId, requestEpoch)) return
+    approvalHistoryAbortRef.current?.abort()
+    const controller = new AbortController()
+    approvalHistoryAbortRef.current = controller
+    setLoadingApprovalHistory(true)
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${botId}/approvals?include_resolved=true&limit=20`,
+        { signal: controller.signal },
+      )
+      if (!res.ok) return
+      const data = await res.json().catch(() => ({}))
+      if (!isCurrentBotRequest(botId, requestEpoch) || controller.signal.aborted) return
+      const items = Array.isArray(data?.approvals) ? (data.approvals as ApprovalData[]) : []
+      setApprovalHistory(items.filter((item) => item.decision && item.decision !== 'suspended'))
+    } catch {
+      // Best-effort approval history fetch.
+    } finally {
+      if (approvalHistoryAbortRef.current === controller) {
+        approvalHistoryAbortRef.current = null
+      }
+      if (isCurrentBotRequest(botId, requestEpoch) && !controller.signal.aborted) {
+        setLoadingApprovalHistory(false)
+      }
+    }
+  }
+
+  const fetchDurableApprovals = async (botId: string, requestEpoch = botRequestEpochRef.current) => {
+    if (!isCurrentBotRequest(botId, requestEpoch)) return
+    try {
+      const res = await fetch(`/api/agent/bots/${botId}/approvals`)
+      if (!res.ok) return
+      const data = await res.json().catch(() => ({}))
+      if (!isCurrentBotRequest(botId, requestEpoch)) return
+      setDurableApprovals(Array.isArray(data?.approvals) ? data.approvals : [])
+    } catch {
+      // Best-effort durable approval hydration.
     }
   }
 
@@ -777,6 +812,7 @@ export const AgentPanel: React.FC = () => {
       if (isCurrentBotRequest(botId, requestEpoch)) {
         fetchBotFiles(botId, requestEpoch)
         fetchKnowledgeDocs(botId, requestEpoch)
+        void fetchDurableApprovals(botId, requestEpoch)
       }
     } catch (e) {
       console.error('Failed to load bot details:', e)
@@ -828,6 +864,7 @@ export const AgentPanel: React.FC = () => {
     activeBotId,
     requestEpochRef: botRequestEpochRef,
     isCurrentBotRequest,
+    showToast,
   })
 
   const {
@@ -876,6 +913,38 @@ export const AgentPanel: React.FC = () => {
     approvalSubmissionRef,
     activeRunsMap,
     setMessages,
+    attachResumedRun: (botId, resumedRunId) => {
+      if (!isCurrentBotRequest(botId, botRequestEpochRef.current)) return
+      const placeholderId = `ast-${Date.now()}`
+      setMessages((previous) => [
+        ...previous,
+        {
+          id: placeholderId,
+          role: 'assistant',
+          content: '',
+          isStreaming: true,
+          streamStatus: 'executing',
+          currentStep: 1,
+          startTime: Date.now(),
+        },
+      ])
+      setIsGenerating(true)
+      void fetchActiveRuns()
+      void attachToActiveRunStream(botId, placeholderId, resumedRunId)
+    },
+    onDurableDecisionSettled: (botId, approvalId, decision) => {
+      if (decision) {
+        setDurableApprovals((previous) =>
+          previous.map((item) =>
+            item.approval_id === approvalId ? { ...item, decision } : item,
+          ),
+        )
+      }
+      void fetchDurableApprovals(botId, botRequestEpochRef.current)
+      if (showApprovalHistory) {
+        void fetchApprovalHistory(botId, botRequestEpochRef.current)
+      }
+    },
     showToast,
   })
 
@@ -884,6 +953,7 @@ export const AgentPanel: React.FC = () => {
     handleSendMessage,
     handleStopGeneration,
     handleClearHistory,
+    handleNewTopic,
   } = useAgentChat({
     activeBotId,
     inputMessage,
@@ -895,6 +965,7 @@ export const AgentPanel: React.FC = () => {
     isBotBusy,
     isStopping,
     isClearingHistory,
+    isStartingNewTopic,
     lastAssistantMessageId,
     requestEpochRef: botRequestEpochRef,
     abortControllerRef,
@@ -909,6 +980,7 @@ export const AgentPanel: React.FC = () => {
     consumeSSEStream,
     fetchActiveRuns,
     scheduleStreamRecovery,
+    loadBotDetails,
     loadBotHistory,
     revokeDetachedPreviewUrls,
     setMessages,
@@ -920,6 +992,7 @@ export const AgentPanel: React.FC = () => {
     setActiveRunsMap,
     setIsStopping,
     setIsClearingHistory,
+    setIsStartingNewTopic,
     setShowScrollBottom,
     setHasMoreHistory,
     setTotalHistoryCount,
@@ -985,12 +1058,14 @@ export const AgentPanel: React.FC = () => {
     setCreateProgressStage(1)
 
     // 阶段进度展示，提供清晰的智能体构建进度感知
+    createBotTimersRef.current.forEach((timer) => clearTimeout(timer))
     const timer1 = setTimeout(() => {
       setCreateProgressStage(2)
     }, 700)
     const timer2 = setTimeout(() => {
       setCreateProgressStage(3)
     }, 1500)
+    createBotTimersRef.current = [timer1, timer2]
 
     try {
       const payload: any = {
@@ -1045,7 +1120,7 @@ export const AgentPanel: React.FC = () => {
 
   // 触发二次确认删除弹窗
   const handleDeleteActiveBot = () => {
-    if (!activeBot || activeBot.id === 'default_assistant') {
+    if (!activeBot || activeBot.is_default || activeBot.readonly_definition) {
       showToast({ type: 'warning', message: '默认助手受系统内置保护，不可删除' })
       return
     }
@@ -1055,7 +1130,7 @@ export const AgentPanel: React.FC = () => {
 
   // 二次确认执行彻底删除智能体并清理全部关联数据
   const handleConfirmDeleteActiveBot = async () => {
-    if (!activeBot || activeBot.id === 'default_assistant') return
+    if (!activeBot || activeBot.is_default || activeBot.readonly_definition) return
     if (deleteConfirmInput.trim() !== activeBot.name.trim()) {
       showToast({ type: 'warning', message: '输入的智能体名称不匹配' })
       return
@@ -1071,7 +1146,8 @@ export const AgentPanel: React.FC = () => {
         setDeleteConfirmInput('')
         setIsDrawerOpen(false)
         await fetchBots()
-        setActiveBotId('default_assistant')
+        const nextDefault = bots.find((b) => b.id !== activeBot.id && b.is_default) || bots.find((b) => b.id !== activeBot.id)
+        if (nextDefault) setActiveBotId(nextDefault.id)
       } else {
         showToast({ type: 'error', message: data.detail || '删除智能体失败' })
       }
@@ -1110,28 +1186,40 @@ export const AgentPanel: React.FC = () => {
   }
 
   const handleDeleteGuideline = async (gId: string) => {
+    setDeletingMetaBusy(true)
     try {
       const res = await fetch(`/api/agent/bots/${activeBotId}/guidelines/${gId}`, { method: 'DELETE' })
       if (res.ok) {
         showToast({ type: 'success', message: '准则已删除' })
+        setDeletingGuidelineId(null)
         loadBotDetails(activeBotId)
+      } else {
+        showToast({ type: 'error', message: await extractApiError(res, '删除准则失败') })
       }
     } catch {
       showToast({ type: 'error', message: '删除失败' })
+    } finally {
+      setDeletingMetaBusy(false)
     }
   }
 
   const handleDeleteMemory = async (key: string) => {
+    setDeletingMetaBusy(true)
     try {
       const res = await fetch(`/api/agent/bots/${activeBotId}/memory/${encodeURIComponent(key)}`, {
         method: 'DELETE',
       })
       if (res.ok) {
         showToast({ type: 'success', message: `记忆 [${key}] 已删除` })
+        setDeletingMemoryKey(null)
         loadBotDetails(activeBotId)
+      } else {
+        showToast({ type: 'error', message: await extractApiError(res, '删除记忆失败') })
       }
     } catch {
       showToast({ type: 'error', message: '删除失败' })
+    } finally {
+      setDeletingMetaBusy(false)
     }
   }
 
@@ -1139,7 +1227,7 @@ export const AgentPanel: React.FC = () => {
     if (!activeBotId) return
     const botId = activeBotId
     const requestEpoch = botRequestEpochRef.current
-    if (activeBotId === 'default_assistant') {
+    if (activeBot?.readonly_definition) {
       showToast({ type: 'warning', message: '内置智能体基础设定受系统保护，不可修改' })
       return
     }
@@ -1171,7 +1259,7 @@ export const AgentPanel: React.FC = () => {
   }
 
   const handleOpenEditProfileModal = () => {
-    if (!activeBot || activeBot.id === 'default_assistant') {
+    if (!activeBot || activeBot.readonly_definition) {
       showToast({ type: 'info', message: '内置智能体信息受保护，不可编辑' })
       return
     }
@@ -1184,7 +1272,7 @@ export const AgentPanel: React.FC = () => {
   }
 
   const handleSaveProfile = async () => {
-    if (!activeBotId || activeBotId === 'default_assistant') return
+    if (!activeBotId || activeBot?.readonly_definition) return
     const botId = activeBotId
     const requestEpoch = botRequestEpochRef.current
     if (!editProfileData.name.trim()) {
@@ -1254,13 +1342,13 @@ export const AgentPanel: React.FC = () => {
     const at = copyEpoch.current
     clearTimeout(copyTimer.current)
     setCopiedCodeId(null)
-    try {
-      await navigator.clipboard.writeText(text)
-      if (at !== copyEpoch.current) return
+    const ok = await copyText(text)
+    if (at !== copyEpoch.current) return
+    if (ok) {
       setCopiedCodeId(id)
       copyTimer.current = setTimeout(() => setCopiedCodeId(null), 2000)
-    } catch {
-      if (at === copyEpoch.current) showToast({ type: 'error', message: '复制失败，请检查剪贴板权限后重试' })
+    } else {
+      showToast({ type: 'error', message: '复制失败，请检查剪贴板权限后重试' })
     }
   }
   return (
@@ -1318,13 +1406,11 @@ export const AgentPanel: React.FC = () => {
             onClick={() => setBotDomainFilter('current')}
             className={`flex-1 py-1 rounded-lg text-[10px] font-semibold transition-all cursor-pointer text-center ${
               botDomainFilter === 'current'
-                ? activeServiceId === 'live'
-                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-bold shadow-2xs border border-emerald-200 dark:border-emerald-800'
-                  : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-bold shadow-2xs border border-blue-200 dark:border-blue-800'
+                ? `${getServiceActiveCardClasses(activeServiceMeta.badgeColor)} font-bold border`
                 : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
             }`}
           >
-            {activeServiceId === 'live' ? '云直播' : 'IM'}
+            {activeServiceMeta.shortName || activeServiceMeta.tag}
           </button>
           <button
             type="button"
@@ -1349,7 +1435,7 @@ export const AgentPanel: React.FC = () => {
             filteredBots.map((bot) => {
               const isActive = bot.id === activeBotId
               const timeStr = formatChatTime(bot.last_message?.timestamp || bot.updated_at || bot.created_at)
-              const isDefault = bot.id === 'default_assistant'
+              const isDefault = Boolean(bot.is_default)
               const activeRun = activeRunsMap[bot.id]
               const isRunning = Boolean(activeRun && activeRun.status === 'running')
               const streamStatus = activeRun?.stream_status || 'thinking'
@@ -1433,15 +1519,14 @@ export const AgentPanel: React.FC = () => {
                         >
                           {bot.name}
                         </span>
-                        {domain === 'live' ? (
-                          <span className="px-1 py-0.2 rounded text-[8px] font-mono font-bold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-200/80 dark:border-emerald-800 shrink-0">
-                            CSS
-                          </span>
-                        ) : domain === 'im' ? (
-                          <span className="px-1 py-0.2 rounded text-[8px] font-mono font-bold bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 border border-blue-200/80 dark:border-blue-800 shrink-0">
-                            IM
-                          </span>
-                        ) : (
+                        {domain !== 'general' ? (() => {
+                          const botSvcMeta = getServiceMeta(availableServices, domain)
+                          return (
+                            <span className={`px-1 py-0.2 rounded text-[8px] font-mono font-bold border shrink-0 ${getServiceBadgeClasses(botSvcMeta.badgeColor)}`}>
+                              {botSvcMeta.tag}
+                            </span>
+                          )
+                        })() : (
                           <span className="px-1 py-0.2 rounded text-[8px] font-mono font-semibold bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 shrink-0">
                             通用
                           </span>
@@ -1516,7 +1601,7 @@ export const AgentPanel: React.FC = () => {
           </div>
           <div className="flex items-center gap-2 text-xs font-mono text-slate-600 dark:text-slate-300">
             <span className={`h-2 w-2 rounded-full ${llmConfig.has_api_key ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-            <span className="truncate">{llmConfig.model_name || 'deepseek-chat'}</span>
+            <span className="truncate">{llmConfig.model_name || DEFAULT_MODEL_NAME}</span>
           </div>
         </div>
       </aside>
@@ -1547,7 +1632,7 @@ export const AgentPanel: React.FC = () => {
                   <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors truncate">
                     <span>{activeBot?.name || '加载中...'}</span>
                   </h2>
-                  {activeBot?.id === 'default_assistant' ? (
+                  {activeBot?.can_create_bots || activeBot?.is_default ? (
                     <Badge variant="secondary" className="font-mono text-[9px] px-1.5 py-0 bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold shrink-0">
                       孵化核心
                     </Badge>
@@ -1664,8 +1749,20 @@ export const AgentPanel: React.FC = () => {
             <Button
               variant="outline"
               size="sm"
+              onClick={handleNewTopic}
+              disabled={isStartingNewTopic || isClearingHistory}
+              className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400"
+              aria-label="开启新话题"
+              title="开启新话题（保留长期记忆与滚动历史，隔离上文与沙箱变量）"
+            >
+              <MessageSquarePlus className="h-3.5 w-3.5 sm:mr-1" />
+              <span className="hidden sm:inline">{isStartingNewTopic ? '切换中' : '新话题'}</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
               onClick={handleClearHistory}
-              disabled={isClearingHistory}
+              disabled={isClearingHistory || isStartingNewTopic}
               className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400"
               aria-label="清空聊天记录"
               title="清空聊天记录"
@@ -1810,6 +1907,64 @@ export const AgentPanel: React.FC = () => {
             </>
           )}
           {activeBotId && activeRunsMap[activeBotId]?.status === 'running' && <McpInputInbox key={activeBotId} botId={activeBotId} runId={activeRunsMap[activeBotId]?.run_id} />}
+          {durableApprovals
+            .filter(
+              (item) =>
+                (!item.decision || item.decision === 'suspended')
+                && !messages.some((msg) => msg.pendingApproval?.approval_id === item.approval_id),
+            )
+            .map((item) => (
+              <div key={item.approval_id} className="max-w-4xl mx-auto px-2 sm:px-4">
+                <ConsentGateCard
+                  approval={item}
+                  onDecide={(decision) => handleApprovalDecision(item.approval_id, decision)}
+                  isResolving={isStopping || isClearingHistory || isResolvingApproval === item.approval_id}
+                />
+              </div>
+            ))}
+          {activeBotId && (
+            <div className="max-w-4xl mx-auto px-2 sm:px-4 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !showApprovalHistory
+                  setShowApprovalHistory(next)
+                  if (next) {
+                    void fetchApprovalHistory(activeBotId, botRequestEpochRef.current)
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <History className="h-3 w-3" />
+                <span>
+                  {showApprovalHistory
+                    ? `收起历史审批记录${approvalHistory.length > 0 ? ` (${approvalHistory.length})` : ''}`
+                    : '查看历史审批记录'}
+                </span>
+              </button>
+              {showApprovalHistory && (
+                <div className="mt-2 space-y-2">
+                  {loadingApprovalHistory ? (
+                    <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>正在加载历史审批记录...</span>
+                    </div>
+                  ) : approvalHistory.length === 0 ? (
+                    <div className="text-[11px] text-slate-400">暂无已处理的持久审批记录</div>
+                  ) : (
+                    approvalHistory.map((item) => (
+                      <ConsentGateCard
+                        key={`hist-${item.approval_id}`}
+                        approval={item}
+                        onDecide={() => {}}
+                        isResolving={true}
+                      />
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           <div ref={messagesEndRef} />
 
           {/* 浮动“直达最新”气泡：瞬时直达底部，移除迟缓的滚动动画 */}
@@ -1863,7 +2018,7 @@ export const AgentPanel: React.FC = () => {
                       <div className="flex-1 min-w-0">
                         <div className="text-xs font-bold truncate flex items-center gap-1.5">
                           <span>{bot.name}</span>
-                          {bot.id === 'default_assistant' && (
+                          {(bot.can_create_bots || bot.is_default) && (
                             <span className="text-[9px] px-1.5 py-0.2 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 font-normal">
                               孵化核心
                             </span>
@@ -2061,8 +2216,8 @@ export const AgentPanel: React.FC = () => {
           onOpenEditProfileModal: handleOpenEditProfileModal,
           onOpenModelModal: () => setIsModelModalOpen(true),
           onDeleteActiveBot: handleDeleteActiveBot,
-          onDeleteGuideline: handleDeleteGuideline,
-          onDeleteMemory: handleDeleteMemory,
+          onDeleteGuideline: (gId) => setDeletingGuidelineId(gId),
+          onDeleteMemory: (key) => setDeletingMemoryKey(key),
           onInspectSkill: (skill) => {
             setInspectingSkill(skill)
             setIsSkillModalOpen(true)
@@ -2547,43 +2702,51 @@ export const AgentPanel: React.FC = () => {
               </button>
             </div>
 
-            <ScriptSkillReview
-              key={`${activeBotId}:${inspectingSkill.name}`}
-              botId={activeBotId}
-              name={inspectingSkill.name}
-              onChanged={() => { setIsSkillModalOpen(false); loadBotDetails(activeBotId); fetchBots() }}
-              sourceRevision={(inspectingSkill as ScriptSkillItem & { revision?: number }).revision}
-              source={
-                <div className="rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 text-xs font-mono text-slate-800 dark:text-slate-200 max-h-96 overflow-y-auto">
-                  <MarkdownView content={`\`\`\`python\n${inspectingSkill.code}\n\`\`\``} />
-                </div>
-              }
-              actions={
-                <div className="flex justify-between items-center pt-2">
-                  <div className="flex items-center gap-3">
-                    <span className="text-[11px] text-slate-400 font-mono">创建于: {inspectingSkill.created_at?.slice(0, 10)}</span>
-                    <button
-                      type="button"
-                      onClick={() => void copyToClipboard(inspectingSkill.code, 'skill-source')}
-                      className="text-[11px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
-                    >
-                      <Copy className="h-3 w-3" />
-                      <span>{copiedCodeId === 'skill-source' ? '已复制代码' : '复制代码'}</span>
-                    </button>
+            <LazyBoundary>
+              <ScriptSkillReview
+                key={`${activeBotId}:${inspectingSkill.name}`}
+                botId={activeBotId}
+                name={inspectingSkill.name}
+                onChanged={() => { setIsSkillModalOpen(false); loadBotDetails(activeBotId); fetchBots() }}
+                sourceRevision={(inspectingSkill as ScriptSkillItem & { revision?: number }).revision}
+                source={
+                  <div className="rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 overflow-hidden">
+                    <CodeEditor
+                      value={inspectingSkill.code}
+                      filename={`${inspectingSkill.name || 'skill'}.py`}
+                      label={inspectingSkill.name || '脚本源码'}
+                      readOnly
+                      height="22rem"
+                    />
                   </div>
-                  <Button
-                    size="sm"
-                    onClick={() => {
-                      setIsSkillModalOpen(false)
-                      handleSendMessage(`运行脚本技能 ${inspectingSkill.name}`)
-                    }}
-                    className="bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
-                  >
-                    在聊天中运行 ▶
-                  </Button>
-                </div>
-              }
-            />
+                }
+                actions={
+                  <div className="flex justify-between items-center pt-2">
+                    <div className="flex items-center gap-3">
+                      <span className="text-[11px] text-slate-400 font-mono">创建于: {inspectingSkill.created_at?.slice(0, 10)}</span>
+                      <button
+                        type="button"
+                        onClick={() => void copyToClipboard(inspectingSkill.code, 'skill-source')}
+                        className="text-[11px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>{copiedCodeId === 'skill-source' ? '已复制代码' : '复制代码'}</span>
+                      </button>
+                    </div>
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        setIsSkillModalOpen(false)
+                        handleSendMessage(`运行脚本技能 ${inspectingSkill.name}`)
+                      }}
+                      className="bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
+                    >
+                      在聊天中运行 ▶
+                    </Button>
+                  </div>
+                }
+              />
+            </LazyBoundary>
           </div>
         </div>
       )}
@@ -2699,13 +2862,19 @@ export const AgentPanel: React.FC = () => {
         </LazyBoundary>
       )}
 
-      {isSaveSkillModalOpen && <ScriptSkillEditor key={`${activeBotId}:${editingScriptSkill?.name || 'new'}`} botId={activeBotId} skill={editingScriptSkill} onClose={() => setIsSaveSkillModalOpen(false)} onSaved={async () => {
-        const botId = activeBotId, at = botRequestEpochRef.current
-        await loadBotDetails(botId, at)
-        if (!isCurrentBotRequest(botId, at)) return
-        setIsSaveSkillModalOpen(false); fetchBots(); setActiveTab('skills'); setIsDrawerOpen(true)
-      }} />}
+      {isSaveSkillModalOpen && (
+        <LazyBoundary>
+          <ScriptSkillEditor key={`${activeBotId}:${editingScriptSkill?.name || 'new'}`} botId={activeBotId} skill={editingScriptSkill} onClose={() => setIsSaveSkillModalOpen(false)} onSaved={async () => {
+            const botId = activeBotId, at = botRequestEpochRef.current
+            await loadBotDetails(botId, at)
+            if (!isCurrentBotRequest(botId, at)) return
+            setIsSaveSkillModalOpen(false); fetchBots(); setActiveTab('skills'); setIsDrawerOpen(true)
+          }} />
+        </LazyBoundary>
+      )}
       {deletingScriptSkill && <ConfirmationDialog title={`删除脚本技能“${deletingScriptSkill}”？`} description="删除当前用户在此智能体中的脚本技能及版本记录。" confirmLabel="删除脚本技能" destructive busy={deletingScriptBusy} onCancel={() => setDeletingScriptSkill(null)} onConfirm={() => void handleDeleteSkill(deletingScriptSkill)} />}
+      {deletingGuidelineId && <ConfirmationDialog title="删除行为准则？" description="将从当前智能体删除该条自适应准则，删除后不可恢复。" confirmLabel="删除准则" destructive busy={deletingMetaBusy} onCancel={() => { if (!deletingMetaBusy) setDeletingGuidelineId(null) }} onConfirm={() => void handleDeleteGuideline(deletingGuidelineId)} />}
+      {deletingMemoryKey && <ConfirmationDialog title={`删除记忆“${deletingMemoryKey}”？`} description="删除该条持久化键值记忆，删除后智能体将不再携带该上下文。" confirmLabel="删除记忆" destructive busy={deletingMetaBusy} onCancel={() => { if (!deletingMetaBusy) setDeletingMemoryKey(null) }} onConfirm={() => void handleDeleteMemory(deletingMemoryKey)} />}
 
       {/* 图片点击放大全屏灯箱预览 (Image Lightbox) */}
       {previewImage && (
@@ -2723,16 +2892,31 @@ export const AgentPanel: React.FC = () => {
                 {previewImage.name || '图片预览'}
               </span>
               <div className="flex items-center gap-2">
-                <a
-                  href={previewImage.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  download={previewImage.name || 'image.png'}
-                  className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
-                  title="在新标签页打开 / 下载原图"
-                >
-                  <ExternalLink className="h-4 w-4" />
-                </a>
+                {previewImage.url.startsWith('/api/') ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      downloadWithAuth(previewImage.url, previewImage.name || 'image.png').catch((error) =>
+                        showToast({ type: 'error', message: error?.message || '下载原图失败' })
+                      )
+                    }}
+                    className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
+                    title="下载原图"
+                  >
+                    <Download className="h-4 w-4" />
+                  </button>
+                ) : (
+                  <a
+                    href={previewImage.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    download={previewImage.name || 'image.png'}
+                    className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
+                    title="在新标签页打开 / 下载原图"
+                  >
+                    <ExternalLink className="h-4 w-4" />
+                  </a>
+                )}
                 <button
                   type="button"
                   onClick={() => setPreviewImage(null)}
@@ -2757,16 +2941,20 @@ export const AgentPanel: React.FC = () => {
       )}
 
       {/* 多智能体协同网络拓扑全息视图弹窗 */}
-      <AgentTopologyViewer
-        mode="modal"
-        isOpen={showTopologyModal}
-        onClose={() => setShowTopologyModal(false)}
-        onSelectBot={(botId) => {
-          setActiveBotId(botId)
-          setShowTopologyModal(false)
-        }}
-        activeBotId={activeBotId}
-      />
+      {showTopologyModal && (
+        <LazyBoundary>
+          <AgentTopologyViewer
+            mode="modal"
+            isOpen={showTopologyModal}
+            onClose={() => setShowTopologyModal(false)}
+            onSelectBot={(botId) => {
+              setActiveBotId(botId)
+              setShowTopologyModal(false)
+            }}
+            activeBotId={activeBotId}
+          />
+        </LazyBoundary>
+      )}
     </div>
   )
 }

@@ -7,6 +7,7 @@ import io
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import zipfile
 from typing import Any, Literal
@@ -30,7 +31,11 @@ from core.extensions.oauth import AuthorizationRequired, complete_authorization
 from core.extensions.config import OAUTH_TYPES
 from core.extensions.machine_auth import validate_private_key
 from core.extensions.revocation import OAuthRevocations
-from core.extensions.secrets import SecretConfigurationError, SecretVault
+from core.extensions.secrets import (
+    SecretConfigurationError,
+    SecretVault,
+    validate_credential_entry,
+)
 from core.extensions.service import ExtensionService
 from core.extensions.stdio import StdioTemplate, StdioUnavailable, resolve_stdio
 from core.extensions.build_specs import BuildRequest, available as package_builds_available
@@ -248,6 +253,13 @@ def mcp_usage_access(user: CurrentUser):
     return {"allowed": True, "reason": ""}
 
 
+def require_mcp_enabled(user: CurrentUser = Depends(require_operator)) -> CurrentUser:
+    access = mcp_usage_access(user)
+    if not access["allowed"]:
+        raise HTTPException(403, detail=access["reason"])
+    return user
+
+
 @router.get("")
 def list_extensions(response: Response, user: CurrentUser = Depends(current_user), extensions: ExtensionService = Depends(service)):
     with errors():
@@ -297,7 +309,7 @@ def package_installations(response: Response, user: CurrentUser = Depends(curren
 
 
 @router.post("/mcp/installations", status_code=202)
-def install_package(payload: BuildRequest, response: Response, user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
+def install_package(payload: BuildRequest, response: Response, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
         response.headers["Cache-Control"] = "no-store"
         return {"installation": PackageBuilds(extensions.store).submit(user.auth_scope, payload)}
@@ -323,7 +335,7 @@ def preview_mcp_import(payload: ImportPreviewPayload, response: Response, user: 
 
 
 @router.post("/mcp/import", status_code=202)
-def import_mcp_connection(payload: ImportConnectionPayload, response: Response, user: CurrentUser = Depends(require_operator),
+def import_mcp_connection(payload: ImportConnectionPayload, response: Response, user: CurrentUser = Depends(require_mcp_enabled),
                           extensions: ExtensionService = Depends(service)):
     with errors():
         from core.extensions.config_import import submit
@@ -347,7 +359,7 @@ def cancel_package_installation(intent_id: str, user: CurrentUser = Depends(requ
 
 
 @router.post("/mcp/installations/{intent_id}/retry", status_code=202)
-def retry_package_installation(intent_id: str, user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
+def retry_package_installation(intent_id: str, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
         return PackageBuilds(extensions.store).retry(user.auth_scope, intent_id)
 
@@ -375,7 +387,7 @@ def runtime_versions(asset_id: str, response: Response, user: CurrentUser = Depe
 
 
 @router.post("/mcp/{asset_id}/runtime-versions", status_code=202)
-def prepare_runtime(asset_id: str, payload: PrepareRuntimePayload, user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
+def prepare_runtime(asset_id: str, payload: PrepareRuntimePayload, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
         from core.extensions.runtime_versions import RuntimeVersions
         request = BuildRequest(name=payload.name, package=payload.package)
@@ -383,14 +395,14 @@ def prepare_runtime(asset_id: str, payload: PrepareRuntimePayload, user: Current
 
 
 @router.post("/mcp/{asset_id}/runtime-versions/{version_id}/validate")
-async def validate_runtime(asset_id: str, version_id: str, payload: RuntimeActionPayload, user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
+async def validate_runtime(asset_id: str, version_id: str, payload: RuntimeActionPayload, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
         from core.extensions.runtime_versions import RuntimeVersions
         return await RuntimeVersions(extensions).validate(user.auth_scope, asset_id, version_id, payload.expected_version)
 
 
 @router.post("/mcp/{asset_id}/runtime-versions/{version_id}/activate")
-def activate_runtime(asset_id: str, version_id: str, payload: RuntimeActionPayload, user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
+def activate_runtime(asset_id: str, version_id: str, payload: RuntimeActionPayload, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
         from core.extensions.runtime_versions import RuntimeVersions
         return RuntimeVersions(extensions).activate(user.auth_scope, asset_id, version_id, payload.expected_version)
@@ -448,8 +460,7 @@ def credentials(asset_id: str, payload: CredentialsPayload, user: CurrentUser = 
         for field, value in payload.values.items():
             if value is None:
                 continue
-            if "\0" in value or (field in {"token", "api_key"} or field.startswith("header.")) and any(not 32 <= ord(char) < 127 for char in value):
-                raise ValueError("请求头凭据必须是可见 ASCII，环境变量不能含 NUL")
+            validate_credential_entry(field, value)
             if field.endswith("client_secret") and (not value or len(value.encode()) > 8192):
                 raise ValueError("OAuth 客户端密钥必须为 1–8192 字节")
             if field == "idp.subject_token" and (not value or len(value.encode()) > 65536):
@@ -478,7 +489,7 @@ def mcp_capacity(asset_id: str, response: Response, user: CurrentUser = Depends(
 
 
 @router.post("/mcp/{asset_id}/test")
-async def test_mcp(asset_id: str, user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
+async def test_mcp(asset_id: str, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
         catalog = await extensions.mcp.discover(user.auth_scope, asset_id, persist=False)
         return {"connected": True, "protocol_version": catalog["protocol_version"], "tool_count": len(catalog["tools"])}
@@ -497,7 +508,7 @@ def get_catalog(asset_id: str, user: CurrentUser = Depends(current_user), extens
 
 
 @router.post("/mcp/{asset_id}/catalog/refresh")
-async def refresh_catalog(asset_id: str, user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
+async def refresh_catalog(asset_id: str, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
         await extensions.mcp.discover(user.auth_scope, asset_id)
         return get_catalog(asset_id, user, extensions)
@@ -521,7 +532,7 @@ def observation_status(asset_id: str, user: CurrentUser = Depends(require_operat
 
 
 @router.post("/mcp/{asset_id}/observation")
-def begin_observation(asset_id: str, payload: ObservationPayload, user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
+def begin_observation(asset_id: str, payload: ObservationPayload, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
         if os.getenv("TC_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true").lower() != "true":
             raise HTTPException(503, detail="此部署未启用 MCP 监听")
@@ -575,7 +586,7 @@ def tool_policy(asset_id: str, name: str, payload: PolicyPayload, user: CurrentU
 
 
 @router.post("/mcp/{asset_id}/tools/{name:path}/call")
-async def call_tool(asset_id: str, name: str, payload: CallPayload, user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
+async def call_tool(asset_id: str, name: str, payload: CallPayload, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
         return await extensions.mcp.call_tool(user.auth_scope, asset_id, name, payload.arguments, expected_digest=payload.schema_digest,
                                               approval_requester=lambda _request: "approve" if payload.confirm else "reject",
@@ -613,17 +624,34 @@ async def respond_input(input_id: str, request: Request, user: CurrentUser = Dep
 
 
 @router.post("/mcp/{asset_id}/oauth/authorize")
-async def authorize_mcp(asset_id: str, user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
+async def authorize_mcp(asset_id: str, request: Request, response: Response, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
         _asset, config = extensions.mcp.asset(user.auth_scope, asset_id)
         if config.auth_type != "oauth":
             raise ValueError("浏览器授权仅适用于个人 OAuth；机器与企业连接请保存凭据后测试")
+        binding_nonce = secrets.token_urlsafe(32)
         try:
-            await extensions.mcp.discover(user.auth_scope, asset_id, allow_authorization=True)
+            await extensions.mcp.discover(user.auth_scope, asset_id, allow_authorization=True, binding_nonce=binding_nonce)
             return {"authorized": True}
         except AuthorizationRequired as exc:
             if not exc.authorization_url:
                 raise
+            forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+            is_https = (
+                request.url.scheme == "https"
+                or forwarded_proto == "https"
+                or os.environ.get("TC_STUDIO_PUBLIC_URL", "").lower().startswith("https://")
+            )
+            response.set_cookie(
+                key="tc_studio_oauth_bind",
+                value=binding_nonce,
+                max_age=600,
+                httponly=True,
+                samesite="lax",
+                secure=is_https,
+                path="/api/extensions/oauth/callback",
+            )
+            response.headers["Cache-Control"] = "no-store"
             return {"authorized": False, "authorization_url": exc.authorization_url, "attempt": exc.attempt}
 
 
@@ -635,7 +663,7 @@ class ReadMcpPayload(Payload):
 
 
 @router.post("/mcp/{asset_id}/read")
-async def read_mcp(asset_id: str, payload: ReadMcpPayload, user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
+async def read_mcp(asset_id: str, payload: ReadMcpPayload, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
         return await extensions.mcp.read(user.auth_scope, asset_id, payload.kind, payload.name, payload.arguments,
                                          input_context={"run_id": payload.input_run_id, "bot_id": ""} if payload.input_run_id else None)
@@ -650,22 +678,34 @@ class CompleteMcpPayload(Payload):
 
 
 @router.post("/mcp/{asset_id}/complete")
-async def complete_mcp(asset_id: str, payload: CompleteMcpPayload, user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
+async def complete_mcp(asset_id: str, payload: CompleteMcpPayload, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
         return await extensions.mcp.complete(user.auth_scope, asset_id, **payload.model_dump())
 
 
 @router.get("/oauth/callback")
-async def oauth_callback(state: str, code: str | None = None, error: str | None = None, iss: str | None = None,
+async def oauth_callback(request: Request, state: str, code: str | None = None, error: str | None = None, iss: str | None = None,
                          extensions: ExtensionService = Depends(service)):
-    # State is a single-use bearer capability, tied to a full identity and config.
+    # Bind the callback to the initiating browser session cookie in addition to single-use state.
     if not extensions.vault:
         return RedirectResponse("/?extension_oauth=unavailable", status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+    binding_nonce = request.cookies.get("tc_studio_oauth_bind")
     try:
-        await complete_authorization(extensions.store, extensions.vault, state=state, code=code, error=error, response_issuer=iss)
-        return RedirectResponse("/?extension_oauth=success", status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+        await complete_authorization(
+            extensions.store,
+            extensions.vault,
+            state=state,
+            code=code,
+            error=error,
+            response_issuer=iss,
+            binding_nonce=binding_nonce,
+            require_binding=True,
+        )
+        redirect = RedirectResponse("/?extension_oauth=success", status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
     except Exception:
-        return RedirectResponse("/?extension_oauth=failed", status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+        redirect = RedirectResponse("/?extension_oauth=failed", status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+    redirect.delete_cookie("tc_studio_oauth_bind", path="/api/extensions/oauth/callback")
+    return redirect
 
 
 @router.get("/mcp/{asset_id}/oauth/status")
@@ -765,6 +805,8 @@ async def import_skill_package(request: Request, asset_id: str | None = None, ex
             form = await MultiPartParser(request.headers, stream(), max_files=1, max_fields=0).parse()
         except (MultiPartException, ValueError):
             raise ValueError("技能 ZIP 表单无效，请仅使用 file 字段上传一个 ZIP") from None
+        finally:
+            del body
         try:
             files = form.multi_items()
             if len(files) != 1 or files[0][0] != "file" or not isinstance(files[0][1], UploadFile):
@@ -772,8 +814,19 @@ async def import_skill_package(request: Request, asset_id: str | None = None, ex
             data = await files[0][1].read(MAX_ARCHIVE + 1)
             if len(data) > MAX_ARCHIVE:
                 raise HTTPException(413, detail="技能 ZIP 超过 16 MiB 上限", headers={"Cache-Control": "no-store"})
-            return await run_in_threadpool(extensions.import_skill_package, user.auth_scope, data, asset_id=asset_id,
-                                          expected_version=expected_version, visibility=visibility, admin=user.is_admin)
+
+            def _run_zip_import():
+                with work_slot(extensions.store, user.auth_scope, "skill_import", ttl=60, global_limit=8, personal_limit=2):
+                    return extensions.import_skill_package(
+                        user.auth_scope,
+                        data,
+                        asset_id=asset_id,
+                        expected_version=expected_version,
+                        visibility=visibility,
+                        admin=user.is_admin,
+                    )
+
+            return await run_in_threadpool(_run_zip_import)
         finally:
             await form.close()
 
@@ -804,6 +857,8 @@ async def import_skill_files(request: Request, asset_id: str | None = None, expe
             form = await parser.parse()
         except (MultiPartException, ValueError):
             raise ValueError("技能多文件表单无效或超过文件数量限制") from None
+        finally:
+            del body
         try:
             entries, total = [], 0
             for field, file in form.multi_items():
@@ -814,8 +869,19 @@ async def import_skill_files(request: Request, asset_id: str | None = None, expe
                 if len(content) > MAX_MEMBER or total > MAX_EXPANDED:
                     raise HTTPException(413, detail="技能文件超过单文件 4 MiB 或总计 32 MiB 上限", headers={"Cache-Control": "no-store"})
                 entries.append((file.filename or "", content))
-            return await run_in_threadpool(extensions.import_files, user.auth_scope, entries, asset_id=asset_id,
-                                          expected_version=expected_version, visibility=visibility, admin=user.is_admin)
+
+            def _run_files_import():
+                with work_slot(extensions.store, user.auth_scope, "skill_import", ttl=60, global_limit=8, personal_limit=2):
+                    return extensions.import_files(
+                        user.auth_scope,
+                        entries,
+                        asset_id=asset_id,
+                        expected_version=expected_version,
+                        visibility=visibility,
+                        admin=user.is_admin,
+                    )
+
+            return await run_in_threadpool(_run_files_import)
         finally:
             await form.close()
 
@@ -998,13 +1064,23 @@ def download_skill_version_resource(asset_id: str, version_id: str, path: str = 
 @router.get("/skill-packages/{asset_id}/export")
 def export_skill(asset_id: str, user: CurrentUser = Depends(current_user), extensions: ExtensionService = Depends(service)):
     from urllib.parse import quote
+    import zlib
 
     with errors():
         install = extensions.store.get_install(user.auth_scope, asset_id)
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name in install["manifest"]["files"]:
-                archive.writestr(name, extensions.blobs.read(install["digest"], install["manifest"], name))
+                raw = extensions.blobs.read(install["digest"], install["manifest"], name)
+                # Keep exported archives importable under inspect_zip's 100x
+                # compression-ratio guard for repetitive plain-text files.
+                compressed_size = len(zlib.compress(raw))
+                compress_type = (
+                    zipfile.ZIP_STORED
+                    if len(raw) > max(4096, compressed_size * 90)
+                    else zipfile.ZIP_DEFLATED
+                )
+                archive.writestr(name, raw, compress_type=compress_type)
         filename = quote(install["manifest"]["name"] + ".zip", safe="")
         return Response(out.getvalue(), media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="skill.zip"; filename*=UTF-8\'\'{filename}', "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
 
@@ -1246,7 +1322,7 @@ async def market_mcp(response: Response, q: str = Query(min_length=2, max_length
 
 
 @router.post("/market/mcp/add")
-async def market_add_mcp(payload: AddMcp, response: Response, user: CurrentUser = Depends(require_operator),
+async def market_add_mcp(payload: AddMcp, response: Response, user: CurrentUser = Depends(require_mcp_enabled),
                          extensions: ExtensionService = Depends(service)):
     response.headers["Cache-Control"] = "no-store"
     with errors(), work_slot(extensions.store, user.auth_scope, "market-mcp-add", ttl=40,

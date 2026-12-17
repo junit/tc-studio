@@ -116,6 +116,9 @@ def create_bot(
 def _format_bot_response(bot):
     """格式化智能体返回体，包含资产与运行期上下文透视。"""
     data = bot.model_dump()
+    data["model_override"] = agent_dependencies.bot_manager.mask_bot_model_override(
+        bot.id, data.get("model_override")
+    )
     data["permissions"] = {
         "can_edit_definition": agent_dependencies.bot_manager.can_edit_bot_definition(bot),
     }
@@ -127,7 +130,10 @@ def _format_bot_response(bot):
         memory.model_dump()
         for memory in agent_dependencies.bot_manager.list_memories(bot.id)
     ]
-    data["history_count"] = len(agent_dependencies.bot_manager.get_history(bot.id))
+    history_page = agent_dependencies.bot_manager.get_history_paged(bot.id, limit=500)
+    history = history_page["history"]
+    total_history_count = int(history_page["total"])
+    data["history_count"] = total_history_count
     data["assembled_prompt"] = agent_dependencies.agent_engine.assemble_system_prompt(bot)
     if not data.get("suggested_prompts"):
         data["suggested_prompts"] = agent_dependencies.bot_manager.infer_suggested_prompts(
@@ -150,7 +156,6 @@ def _format_bot_response(bot):
             or getattr(llm_config, "max_context_turns", None)
             or 25
         )
-        history = agent_dependencies.bot_manager.get_history(bot.id, limit=500)
         saved_state = agent_dependencies.agent_engine._get_sandbox(
             agent_dependencies.agent_engine._sandbox_key(bot.id)
         )
@@ -169,28 +174,40 @@ def _format_bot_response(bot):
             context_budget=effective_budget,
             max_context_turns=effective_turns,
             exclude_current_user=False,
+            read_only=True,
         )
 
-        recent_history = (
-            history[-effective_turns:] if len(history) > effective_turns else history
-        )
-        working_turns = memory_manager.build_working_memory(
-            recent_history,
-            char_budget=effective_budget,
-        )
-        working_chars = sum(len(turn) for turn in working_turns)
+        preview_sections: list[str] = []
+        bg = (getattr(context, "background_summary", "") or "").strip()
+        if bg:
+            preview_sections.append(bg)
+        wm = getattr(context, "working_messages", None) or []
+        if wm:
+            formatted_wm = "\n\n".join(
+                f"{'用户' if item.get('role') == 'user' else '助手'}: {item.get('content', '')}"
+                for item in wm
+            )
+            preview_sections.append(
+                f"## 💬 近期高保真交互记录 (Layer 1: Working Memory)\n{formatted_wm}"
+            )
+        if context.task_prompt:
+            preview_sections.append(context.task_prompt)
+        assembled_preview = "\n\n".join(preview_sections)
 
         data["hierarchical_memory"] = {
             "working_memory_turns": context.working_memory_turns,
-            "working_memory_chars": working_chars,
+            "working_memory_chars": context.working_memory_chars,
             "context_budget": effective_budget,
             "max_context_turns": effective_turns,
             "compacted_history_count": context.compacted_history_count,
             "running_summary": context.running_summary,
             "entities_catalog": context.entities_catalog,
             "runtime_variables": context.runtime_variables,
-            "total_history_count": len(history),
-            "assembled_task_prompt": context.task_prompt,
+            "total_history_count": total_history_count,
+            "assembled_task_prompt": assembled_preview,
+            "active_topic_id": getattr(context, "active_topic_id", None),
+            "compaction_mode": getattr(context, "compaction_mode", "none"),
+            "static_system_prompt_chars": len(data["assembled_prompt"] or ""),
         }
     except Exception as exc:
         agent_dependencies.logger.warning(
@@ -271,7 +288,7 @@ def update_bot(
     if not bot:
         raise HTTPException(status_code=404, detail="智能体不存在")
 
-    if bot_id == "default_assistant":
+    if bot.readonly_definition:
         if payload.base_prompt is not None and payload.base_prompt != bot.base_prompt:
             raise HTTPException(status_code=400, detail="内置智能体基础设定受系统保护，不可修改")
         if payload.name is not None and payload.name != bot.name:
@@ -290,7 +307,17 @@ def update_bot(
     if payload.base_prompt is not None:
         bot.base_prompt = payload.base_prompt
     if payload.model_override is not None:
-        _validate_model_override_for_persistence(payload.model_override, user)
+        override_to_validate = dict(payload.model_override)
+        raw_ov_key = str(override_to_validate.get("api_key") or "").strip()
+        if (not raw_ov_key or "..." in raw_ov_key or raw_ov_key == "***") and isinstance(
+            bot.model_override, dict
+        ):
+            existing_base = str(bot.model_override.get("base_url") or "").strip()
+            new_base = str(override_to_validate.get("base_url") or "").strip()
+            saved_key = agent_dependencies.bot_manager.get_bot_model_api_key(bot_id)
+            if saved_key and new_base == existing_base:
+                override_to_validate["api_key"] = saved_key
+        _validate_model_override_for_persistence(override_to_validate, user)
         bot.model_override = payload.model_override
     agent_dependencies.bot_manager.save_bot(bot)
     return {"success": True, "bot": _format_bot_response(bot)}
@@ -302,7 +329,8 @@ def update_bot(
 )
 def delete_bot(bot_id: str):
     """删除智能体并彻底清理相关数据与运行任务"""
-    if bot_id == "default_assistant":
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if bot and (bot.is_default or bot.readonly_definition):
         raise HTTPException(status_code=400, detail="默认智能体受系统内置保护，无法删除")
     agent_dependencies.agent_run_manager.stop_all_runs(bot_id)
     deleted = agent_dependencies.bot_manager.delete_bot(bot_id)

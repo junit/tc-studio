@@ -16,7 +16,20 @@ from core.agent.capabilities import (
     load_capability_snapshot,
     update_capability_policy,
 )
-from core.agent.constants import BOT_PRESET_TEMPLATES, HIGH_RISK_API_KEYWORDS, SUPPORTED_PROVIDERS
+from core.agent.constants import (
+    BOT_PRESET_TEMPLATES,
+    DEFAULT_STREAM_MAX_STEPS,
+    DEFAULT_TOPIC_IDLE_TIMEOUT_MINUTES,
+    DEFAULT_WORKING_MEMORY_CHAR_BUDGET,
+    DEFAULT_WORKING_MEMORY_TURNS,
+    HIGH_RISK_API_KEYWORDS,
+    SUPPORTED_PROVIDERS,
+)
+from core.agent.durable_approvals import (
+    ApprovalPolicyConfig,
+    load_approval_policy,
+    save_approval_policy,
+)
 from core.agent.models import LLMConfig
 from core.auth import CurrentUser, current_user, require_admin
 from core.network_settings import (
@@ -185,6 +198,39 @@ def update_high_risk_keywords(
     return {"success": True, "keywords": updated}
 
 
+@router.get("/security/approval-policy")
+def get_approval_policy(user: CurrentUser = Depends(current_user)):
+    """获取高危审批的短等原地继续时间与持久化有效期全局策略。"""
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    policy = load_approval_policy(
+        db_path, issuer=user.issuer, tenant_id=user.tenant_id
+    )
+    return {"success": True, "policy": policy.model_dump(mode="json")}
+
+
+@router.put("/security/approval-policy")
+def update_approval_policy(
+    payload: ApprovalPolicyConfig,
+    user: CurrentUser = Depends(require_admin),
+):
+    """更新高危审批全局策略（短等秒数与持久有效期小时数，0 表示永不过期）。"""
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    save_approval_policy(
+        payload,
+        actor_subject=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        db_path=db_path,
+    )
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.approval_policy.update",
+        bot_id="approval_policy",
+        metadata=payload.model_dump(mode="json"),
+    )
+    return {"success": True, "policy": payload.model_dump(mode="json")}
+
+
 @router.post("/config")
 def save_llm_config(
     payload: LLMConfigPayload,
@@ -202,14 +248,30 @@ def save_llm_config(
         base_url=payload.base_url.strip(),
         api_key=api_key,
         temperature=payload.temperature,
-        max_steps=payload.max_steps if payload.max_steps is not None else 30,
+        max_steps=(
+            payload.max_steps
+            if payload.max_steps is not None
+            else DEFAULT_STREAM_MAX_STEPS
+        ),
         context_budget=(
-            payload.context_budget if payload.context_budget is not None else 32000
+            payload.context_budget
+            if payload.context_budget is not None
+            else DEFAULT_WORKING_MEMORY_CHAR_BUDGET
         ),
         max_context_turns=(
             payload.max_context_turns
             if payload.max_context_turns is not None
-            else 25
+            else DEFAULT_WORKING_MEMORY_TURNS
+        ),
+        summary_model_name=(
+            payload.summary_model_name.strip()
+            if payload.summary_model_name is not None
+            else getattr(existing, "summary_model_name", "")
+        ),
+        topic_idle_timeout_minutes=(
+            payload.topic_idle_timeout_minutes
+            if payload.topic_idle_timeout_minutes is not None
+            else getattr(existing, "topic_idle_timeout_minutes", DEFAULT_TOPIC_IDLE_TIMEOUT_MINUTES)
         ),
     )
     agent_dependencies.bot_manager.save_llm_config(new_config)
@@ -223,6 +285,7 @@ def save_llm_config(
 def test_llm_connection(_user=Depends(require_admin)):
     """测试当前大模型连通性。"""
     config = agent_dependencies.bot_manager.get_llm_config()
+    model = None
     try:
         model = agent_dependencies.agent_engine.create_model(config)
         response = model([{"role": "user", "content": "Ping"}])
@@ -234,6 +297,15 @@ def test_llm_connection(_user=Depends(require_admin)):
         }
     except Exception as exc:
         return {"success": False, "error": f"连接失败: {exc}"}
+    finally:
+        if model is not None and getattr(model, "_owns_client", False):
+            client = getattr(model, "client", None)
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
 
 def _validate_model_base_url(base_url: str) -> str:
@@ -299,44 +371,35 @@ def fetch_available_models(
 
     requested_key = payload.api_key.strip() if payload and payload.api_key is not None else ""
     has_user_key = bool(requested_key and "..." not in requested_key)
+    config_provider = str(getattr(config, "provider", "") or "").strip().lower()
+    effective_provider = str(provider or "").strip().lower()
+    config_base_url = str(getattr(config, "base_url", "") or "").strip().rstrip("/")
+    requested_base_url = base_url.rstrip("/")
     if has_user_key:
         api_key = requested_key
-    elif payload and payload.provider and payload.provider != config.provider:
-        api_key = ""
-    else:
+    elif (
+        effective_provider == config_provider
+        and (
+            not payload
+            or payload.base_url is None
+            or requested_base_url == config_base_url
+        )
+    ):
         api_key = config.api_key
+    else:
+        api_key = ""
 
-    provider_presets = {
-        "deepseek": [
-            "deepseek-chat",
-            "deepseek-reasoner",
-            "deepseek-flash",
-            "deepseek-v4-pro",
-        ],
-        "qwen": [
-            "qwen-plus",
-            "qwen-max",
-            "qwen-turbo",
-            "qwen-long",
-            "qwen2.5-coder-32b-instruct",
-            "qwen2.5-72b-instruct",
-        ],
-        "ollama": [
-            "qwen2.5-coder:7b",
-            "qwen2.5:7b",
-            "llama3.1:8b",
-            "deepseek-r1:8b",
-        ],
-        "openai": ["gpt-4o", "gpt-4o-mini", "o1", "o3-mini", "gpt-4-turbo"],
-        "custom": [],
-    }
+    from core.agent.providers import get_provider_spec, model_discovery_urls
+
+    spec = get_provider_spec(provider)
+    preset_models = list(spec.models) if spec else []
 
     is_official_target = not base_url or _is_official_model_base_url(provider, base_url)
     is_official_or_local = is_official_target or _is_local_model_base_url(base_url)
     if not user.is_admin and base_url and not is_official_or_local and not has_user_key:
         return {
             "success": True,
-            "models": provider_presets.get(provider, []),
+            "models": preset_models,
             "source": "preset",
             "message": "普通用户探测自定义地址必须提供自己的 API Key，已返回推荐模型列表",
         }
@@ -344,27 +407,13 @@ def fetch_available_models(
     if not base_url:
         return {
             "success": True,
-            "models": provider_presets.get(provider, []),
+            "models": preset_models,
             "source": "preset",
             "message": "Base URL 为空，返回该提供商默认推荐模型列表",
         }
 
     normalized_base = _validate_model_base_url(base_url)
-    candidates = []
-    if provider == "ollama" or "11434" in normalized_base:
-        candidates.extend(
-            [
-                f"{normalized_base}/api/tags",
-                f"{normalized_base}/v1/models",
-                f"{normalized_base}/models",
-            ]
-        )
-    else:
-        candidates.append(f"{normalized_base}/models")
-        if not normalized_base.endswith("/v1"):
-            candidates.append(f"{normalized_base}/v1/models")
-        else:
-            candidates.append(f"{normalized_base[:-3]}/models")
+    candidates = model_discovery_urls(provider, normalized_base)
 
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     found_models = []
@@ -417,10 +466,9 @@ def fetch_available_models(
             "message": f"成功从远程探测到 {len(deduped)} 个可用模型",
         }
 
-    presets = provider_presets.get(provider, [])
     return {
         "success": False,
-        "models": presets,
+        "models": preset_models,
         "source": "fallback",
         "error": last_error or "未探测到模型列表",
         "message": f"远程探测未响应（{last_error or '接口无返回'}），已呈现官方推荐常用模型",

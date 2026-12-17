@@ -152,18 +152,6 @@ class McpObservations:
                 connection.execute("UPDATE extension_jobs SET lease_until=? WHERE id=? AND lease_id=?", (now + OWNER_TTL, job_id, owner))
             return payload
 
-    def refreshed_credentials(self, scope: AuthScope, job_id: str, owner: str, old_version: int, version: int) -> None:
-        # Only the connection's own TokenStorage may advance this baseline.
-        with self.store.connection(write=True) as connection:
-            job = self.store.get_job(scope, job_id)
-            asset = self.store._get(connection, scope, job["asset_id"])
-            if job["lease_id"] != owner or job["state"] not in ACTIVE_STATES or job["cancel_requested"] or job["lease_until"] <= time.time():
-                raise ExtensionPermissionError("监听 owner 已失效")
-            if asset["version"] != job["payload"]["asset_version"] or asset["credential_version"] != version or job["payload"]["credential_version"] != old_version:
-                raise ExtensionConflict("监听凭据已被外部修改")
-            payload = {**job["payload"], "credential_version": version}
-            connection.execute("UPDATE extension_jobs SET payload_json=? WHERE id=? AND lease_id=?", (encode(payload), job_id, owner))
-
     def record(self, scope: AuthScope, job_id: str, owner: str, result: dict, *, state: str = "running", invalidate: bool = False,
                disable_tools: bool = False) -> None:
         if state not in {"running", "reconnecting"}:

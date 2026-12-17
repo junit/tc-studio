@@ -147,7 +147,7 @@ def export_bot_chat(
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-hashes' 'sha256-MguIPR6qNR8D3B+eAlK+bIRTZe8t3wkOY4B/56Me9FU='; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
-    <title>TIM 智能体排障分析报告 - {html_lib.escape(bot.name)}</title>
+    <title>TC Studio 智能体排障分析报告 - {html_lib.escape(bot.name)}</title>
     <style>
         body {{
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -262,7 +262,7 @@ def export_bot_chat(
                 <div style="display: flex; align-items: center; gap: 12px;">
                     <span style="font-size: 32px;">{html_lib.escape(bot.avatar or '🤖')}</span>
                     <div>
-                        <h1 style="margin: 0; font-size: 20px; font-weight: 800; color: #0f172a;">TIM 智能体排障分析报告</h1>
+                        <h1 style="margin: 0; font-size: 20px; font-weight: 800; color: #0f172a;">TC Studio 智能体排障分析报告</h1>
                         <p style="margin: 4px 0 0; font-size: 13px; color: #64748b;">
                             BOT: <strong>{html_lib.escape(bot.name)}</strong> ({html_lib.escape(bot.id)})
                         </p>
@@ -355,7 +355,7 @@ def export_bot_chat(
 
     lines = _MarkdownLines(md_spool)
     for initial_line in [
-        f"# 📋 TIM 智能体排障分析报告 - {bot.name}",
+        f"# 📋 TC Studio 智能体排障分析报告 - {bot.name}",
         "",
         f"> **生成时间**: {export_time}  ",
         f"> **BOT**: {bot.avatar} **{bot.name}** (`{bot.id}`)  ",

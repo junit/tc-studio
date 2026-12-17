@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
@@ -301,3 +303,104 @@ def test_atomic_json_publish_keeps_previous_document_on_serialization_failure(tm
         pass
     assert json.loads(target.read_text(encoding="utf-8")) == {"version": 1}
     assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
+
+
+def test_load_config_for_write_fails_closed_on_corrupt_json(monkeypatch, tmp_path):
+    from core import config as config_mod
+    from core.file_storage import atomic_write_json
+
+    config_file = tmp_path / "config.json"
+    atomic_write_json(
+        config_file,
+        {"active_env_id": "default", "environments": [{"id": "default", "name": "默认", "sdkappid": 1400001234, "secret_key": "file_key"}]},
+        mode=0o600,
+    )
+    monkeypatch.setattr(config_mod, "CONFIG_PATH", str(config_file))
+    write_cfg = config_mod.load_config_for_write()
+    assert write_cfg["secret_key"] == "file_key"
+
+    config_file.write_text("{corrupt-json", encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        config_mod.load_config_for_write()
+
+
+def test_tc3_clean_endpoint_rejects_non_tencentcloudapi_hosts():
+    from core.tc3_client import TencentCloudApi3Client
+
+    client = TencentCloudApi3Client({})
+    assert client.clean_endpoint("https://live.tencentcloudapi.com/", service="live") == "live.tencentcloudapi.com"
+    with pytest.raises(ValueError):
+        client.clean_endpoint("evil.example.com", service="live")
+    with pytest.raises(ValueError):
+        client.clean_endpoint("127.0.0.1:8080", service="live")
+
+
+def test_rag_manager_chunk_text_splits_oversized_unbroken_lines(tmp_path):
+    from core.agent.rag_manager import MAX_RAG_CHUNK_CHARS, RagManager
+
+    rag = RagManager(data_root=str(tmp_path))
+    long_token = "A" * 1500
+    chunks = rag.chunk_text(long_token, doc_title="long.txt")
+    assert len(chunks) >= 2
+    assert all(len(c["content"]) <= MAX_RAG_CHUNK_CHARS for c in chunks)
+
+
+def test_script_skill_version_allows_mac_var_prefix(tmp_path):
+    from core.agent.bot_manager import BotManager
+    from core.extensions.skill_review import script_skill_version
+
+    manager = BotManager(data_dir=str(tmp_path / "data"))
+    manager.save_script_skill(
+        "default_assistant",
+        "probe_skill",
+        "probe",
+        "def run(query: str) -> str:\n    return query\n",
+    )
+    versions = manager.list_script_skill_versions("default_assistant", "probe_skill")
+    version_meta, source = script_skill_version(manager, "default_assistant", "probe_skill", versions[-1]["revision"])
+    assert version_meta["revision"] == versions[-1]["revision"]
+    assert "def run" in source
+
+
+def test_archive_version_allows_expired_validation_job_and_blocks_live_job(tmp_path):
+    import time
+    from core.extensions.store import ExtensionConflict, ExtensionStore
+    from core.runtime_context import AuthScope
+
+    store = ExtensionStore(str(tmp_path / "ext.db"))
+    scope = AuthScope(issuer="", tenant_id="", subject="alice")
+    asset = store.save_asset(scope, kind="skill_package", name="pkg-one", config={})
+    d1 = "a" * 64
+    d2 = "b" * 64
+    v1 = store.publish_version(
+        scope,
+        asset["id"],
+        digest=d1,
+        manifest={"name": "pkg-one", "version": "1.0.0"},
+        blob_uri=f"sha256:{d1}",
+        expected_version=asset["version"],
+    )
+    asset = store.get_asset(scope, asset["id"])
+    store.publish_version(
+        scope,
+        asset["id"],
+        digest=d2,
+        manifest={"name": "pkg-one", "version": "2.0.0"},
+        blob_uri=f"sha256:{d2}",
+        expected_version=asset["version"],
+    )
+
+    now = time.time()
+    with store.connection(write=True) as conn:
+        conn.execute(
+            "INSERT INTO extension_jobs (id, issuer, tenant_id, owner_subject, asset_id, operation, state, payload_json, lease_until, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, 'validation', 'running', ?, ?, ?, ?)",
+            ("job-live", "", "", "alice", asset["id"], json.dumps({"version_id": v1["id"]}), now + 120, now, now),
+        )
+    with pytest.raises(ExtensionConflict):
+        store.archive_version(scope, asset["id"], v1["id"])
+
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE extension_jobs SET lease_until = ? WHERE id = ?", (now - 10, "job-live"))
+    archived = store.archive_version(scope, asset["id"], v1["id"])
+    assert archived["version_id"] == v1["id"]

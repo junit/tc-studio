@@ -8,6 +8,10 @@ import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import pytest
+
+pytestmark = pytest.mark.slow
+
 from core.extensions.bundles import BundleStore
 from core.extensions.service import ExtensionService
 from core.extensions.store import ExtensionStore

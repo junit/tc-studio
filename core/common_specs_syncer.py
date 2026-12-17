@@ -38,9 +38,10 @@ BEIJING_TZ = timezone(timedelta(hours=8))
 
 
 def _specs_cache_path(service: str) -> str:
-    if str(service or "live").lower() == "live":
+    normalized = str(service or "live").strip().lower() or "live"
+    if normalized == "live":
         return SPECS_CACHE_PATH
-    return str(runtime_specs_path(service))
+    return str(runtime_specs_path(normalized))
 
 
 def _cache_signature_for_path(path: str) -> tuple[int, int] | None:
@@ -471,9 +472,16 @@ class CommonSpecsManager:
         self._specs_cache: dict[str, dict] = {}
         self._specs_cache_signature: dict[str, tuple[int, int] | None] = {}
 
-    def get_specs(self, service: str = "live", force_reload: bool = False) -> dict:
+    def get_specs(
+        self,
+        service: str = "live",
+        force_reload: bool = False,
+        *,
+        allow_sync: bool = True,
+    ) -> dict | None:
         """获取结构化公共规范；不在持锁状态下进入同步 I/O。"""
-        cache_path = _specs_cache_path(service)
+        normalized_service = str(service or "live").strip().lower() or "live"
+        cache_path = _specs_cache_path(normalized_service)
         try:
             stat = os.stat(cache_path)
             cache_signature: tuple[int, int] | None = (stat.st_mtime_ns, stat.st_size)
@@ -482,33 +490,37 @@ class CommonSpecsManager:
         with self._lock:
             if (
                 not force_reload
-                and service in self._specs_cache
-                and self._specs_cache_signature.get(service) == cache_signature
+                and normalized_service in self._specs_cache
+                and self._specs_cache_signature.get(normalized_service) == cache_signature
             ):
-                return self._specs_cache[service]
+                return self._specs_cache[normalized_service]
 
             if not force_reload:
-                loaded = _load_cached_specs(service)
+                loaded = _load_cached_specs(normalized_service)
                 if loaded is not None:
-                    loaded_service = str(loaded.get("service") or "live")
+                    loaded_service = str(loaded.get("service") or "live").strip().lower()
                     self._specs_cache[loaded_service] = loaded
                     self._specs_cache_signature[loaded_service] = cache_signature
-                    if loaded_service == service:
+                    if loaded_service == normalized_service:
                         return loaded
+
+        if not allow_sync:
+            return None
 
         # sync_all acquires the lock itself; never call it from the lock above.
         # A cache miss can be observed by several worker threads at once.
         # Mark this as a non-forced sync so the second waiter rechecks the
         # snapshot after acquiring the single-flight lock.
-        return self.sync_all(service=service, force=False)
+        return self.sync_all(service=normalized_service, force=False)
 
     def sync_all(self, service: str = "live", *, force: bool = True) -> dict:
         """全量同步 9 篇公共规范文档并结构化存储"""
+        service = str(service or "live").strip().lower() or "live"
         with self._sync_lock:
             if not force:
                 cached = _load_cached_specs(service)
                 if isinstance(cached, dict):
-                    loaded_service = str(cached.get("service") or service)
+                    loaded_service = str(cached.get("service") or service).strip().lower()
                     with self._lock:
                         self._specs_cache[loaded_service] = cached
                         try:
@@ -524,9 +536,11 @@ class CommonSpecsManager:
             print(f"[INFO] Starting Tencent Cloud API 3.0 Common Specs Sync for service={service}...")
             cache_path = _specs_cache_path(service)
             previous_specs = _load_cached_specs(service)
+            from .service_registry import get_service_descriptor
+
             specs: Dict[str, Any] = {
                 "service": service,
-                "service_name": "云直播 (CSS)" if service == "live" else f"腾讯云 {service.upper()}",
+                "service_name": get_service_descriptor(service).name,
                 "updated_at": datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S"),
                 "total_docs": len(COMMON_DOC_CONFIGS),
                 "invocation": {},
@@ -615,7 +629,7 @@ class CommonSpecsManager:
 
     def lookup_error(self, code: str) -> Optional[dict]:
         """按错误码检索官方详细说明与解决建议"""
-        specs = self.get_specs()
+        specs = self.get_specs(allow_sync=False) or {}
         err_map = specs.get("errors", {}).get("error_map", {})
         if code in err_map:
             return err_map[code]
@@ -628,7 +642,7 @@ class CommonSpecsManager:
 
     def get_struct(self, struct_name: str) -> Optional[List[dict]]:
         """按结构体名称获取字段定义"""
-        specs = self.get_specs()
+        specs = self.get_specs(allow_sync=False) or {}
         structs = specs.get("structs", {}).get("structs", {})
         return structs.get(struct_name)
 

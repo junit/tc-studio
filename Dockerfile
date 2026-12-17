@@ -26,7 +26,7 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev
 
-COPY app.py ./
+COPY app.py tc_mcp_server.py ./
 COPY apis/ ./apis/
 COPY core/ ./core/
 COPY LICENSE THIRD_PARTY_NOTICES.md ./

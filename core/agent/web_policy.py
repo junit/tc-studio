@@ -7,7 +7,7 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
-from core.network_rules import WebsiteRules, canonical_hostname
+from core.network_rules import WebsiteRules, canonical_hostname, is_blocked_public_ip
 
 
 class WebAccessError(ValueError):
@@ -101,15 +101,6 @@ def public_address(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
         address = ipaddress.ip_address(value)
     except ValueError as exc:
         raise WebAccessError("DNS 返回了无效地址") from exc
-    # Reject embedded IPv4 and transition forms rather than relying on the
-    # host's routing interpretation of otherwise global IPv6 addresses.
-    if (not address.is_global or address.is_multicast or address.is_reserved
-        or address == ipaddress.ip_address("168.63.129.16")) or (
-        isinstance(address, ipaddress.IPv6Address) and (
-            address.ipv4_mapped is not None or address.sixtofour is not None
-            or address.teredo is not None or address in ipaddress.ip_network("64:ff9b::/96")
-            or address in ipaddress.ip_network("64:ff9b:1::/48")
-        )
-    ):
+    if is_blocked_public_ip(address):
         raise WebAccessError("禁止访问私网、环回、元数据、保留或转换地址")
     return address

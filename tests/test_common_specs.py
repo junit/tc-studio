@@ -71,6 +71,12 @@ def test_api_common_specs_endpoints():
     # 错误码检索接口
     resp_err = client.get("/api/common-specs/error-lookup?code=FailedOperation.StreamNotExist")
     assert resp_err.status_code == 200
+
+    # Unsupported service must be rejected instead of triggering network sync.
+    assert client.get("/api/common-specs?service=unknown_xyz").status_code == 400
+    # Case-insensitive normalization hits live without re-syncing.
+    assert client.get("/api/common-specs?service=Live").status_code == 200
+    assert resp_err.status_code == 200
     err_json = resp_err.json()
     assert err_json["status"] == "success"
     assert err_json["data"]["code"] == "FailedOperation.StreamNotExist"

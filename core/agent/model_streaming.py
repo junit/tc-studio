@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import re
 import threading
 from contextlib import suppress
 from typing import Any
@@ -16,6 +18,224 @@ from smolagents.models import (
 )
 
 from ..runtime_context import runtime_capability_cancelled
+from .model_parsing import strip_think_content
+
+
+logger = logging.getLogger("tim.agent.model_streaming")
+
+DEFAULT_MAX_REASONING_CHARS = 24_000
+DEFAULT_MAX_CONTENT_CHARS = 64_000
+DEFAULT_REPEAT_WINDOW_CHARS = 4_096
+
+_OPEN_THINK_RE = re.compile(r"<think>", re.IGNORECASE)
+_CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
+_STRAY_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+_THINK_TAG_CANDIDATES = ("<think>", "</think>")
+_MAX_THINK_TAG_PREFIX = max(len(t) for t in _THINK_TAG_CANDIDATES) - 1
+_REASONING_TOOL_CALL_RE = re.compile(r"Calling tools:\s*\[\s*\{['\"]id['\"]\s*:")
+
+
+def _trailing_prefix_len(buf: str, candidates: tuple[str, ...] | list[str], *, case_insensitive: bool = False) -> int:
+    max_len = max((len(c) for c in candidates), default=0) - 1
+    if max_len <= 0 or not buf:
+        return 0
+    hay = buf.lower() if case_insensitive else buf
+    targets = [c.lower() for c in candidates] if case_insensitive else list(candidates)
+    limit = min(len(hay), max_len)
+    for k in range(limit, 0, -1):
+        suffix = hay[-k:]
+        if any(target.startswith(suffix) for target in targets):
+            return k
+    return 0
+
+
+def _has_repetition_loop(tail: str) -> bool:
+    """Detect short- or medium-period repetition loops at the end of a stream tail."""
+    tail_len = len(tail)
+    if tail_len < 72:
+        return False
+
+    needle = tail[-12:]
+    search_end = tail_len - 12
+    for _ in range(32):
+        if search_end < 12:
+            break
+        pos = tail.rfind(needle, 0, search_end)
+        if pos == -1:
+            break
+        period = tail_len - 12 - pos
+        if period > 1500:
+            break
+        if period >= 12:
+            required_repeats = 6 if period <= 120 else 3
+            if tail_len >= period * required_repeats:
+                unit = tail[-period:]
+                if any(ch.isalnum() for ch in unit):
+                    compact = re.sub(r"\s+", "", unit)
+                    if len(set(compact)) >= 4 and tail.endswith(unit * required_repeats):
+                        return True
+        search_end = pos + 11
+    return False
+
+
+class _TagStripFilter:
+    """Incrementally strip literal <think> / </think> tags across stream chunks."""
+
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        buf = self._pending + chunk
+        while True:
+            cleaned = _STRAY_THINK_TAG_RE.sub("", buf)
+            if cleaned == buf:
+                break
+            buf = cleaned
+
+        hold = 0
+        max_check = min(len(buf), _MAX_THINK_TAG_PREFIX)
+        lowered = buf.lower()
+        for k in range(max_check, 0, -1):
+            suffix = lowered[-k:]
+            if any(tag.startswith(suffix) for tag in _THINK_TAG_CANDIDATES):
+                hold = k
+                break
+
+        if hold > 0:
+            self._pending = buf[-hold:]
+            return buf[:-hold]
+        self._pending = ""
+        return buf
+
+    def flush(self) -> str:
+        rem = self._pending
+        self._pending = ""
+        return rem
+
+
+class _StopSequenceFilter:
+    """Client-side stop_sequences guard that ignores matches inside <think>...</think>."""
+
+    def __init__(self, stop_sequences: list[str] | None) -> None:
+        self._stops = [s for s in (stop_sequences or []) if s]
+        self._pending = ""
+        self._in_think = False
+
+    def feed(self, chunk: str) -> tuple[str, bool]:
+        if not chunk:
+            return "", False
+        if not self._stops:
+            return chunk, False
+
+        buf = self._pending + chunk
+        self._pending = ""
+        out_parts: list[str] = []
+
+        while buf:
+            if self._in_think:
+                close_match = _CLOSE_THINK_RE.search(buf)
+                if close_match:
+                    out_parts.append(buf[: close_match.end()])
+                    self._in_think = False
+                    buf = buf[close_match.end() :]
+                    continue
+                hold = _trailing_prefix_len(buf, ("</think>",), case_insensitive=True)
+                if hold > 0:
+                    out_parts.append(buf[:-hold])
+                    self._pending = buf[-hold:]
+                else:
+                    out_parts.append(buf)
+                break
+
+            open_match = _OPEN_THINK_RE.search(buf)
+            open_pos = open_match.start() if open_match else None
+
+            earliest_stop: int | None = None
+            for stop in self._stops:
+                idx = buf.find(stop)
+                if idx != -1 and (earliest_stop is None or idx < earliest_stop):
+                    earliest_stop = idx
+
+            if earliest_stop is not None and (open_pos is None or earliest_stop < open_pos):
+                out_parts.append(buf[:earliest_stop])
+                self._pending = ""
+                return "".join(out_parts), True
+
+            if open_match is not None:
+                out_parts.append(buf[: open_match.end()])
+                self._in_think = True
+                buf = buf[open_match.end() :]
+                continue
+
+            hold_stop = _trailing_prefix_len(buf, self._stops, case_insensitive=False)
+            hold_think = _trailing_prefix_len(buf, ("<think>",), case_insensitive=True)
+            hold = max(hold_stop, hold_think)
+            if hold > 0:
+                out_parts.append(buf[:-hold])
+                self._pending = buf[-hold:]
+            else:
+                out_parts.append(buf)
+            break
+
+        return "".join(out_parts), False
+
+    def flush(self) -> str:
+        rem = self._pending
+        self._pending = ""
+        return rem
+
+
+def _sanitize_assistant_messages(messages: Any) -> Any:
+    if not isinstance(messages, list):
+        return messages
+    sanitized_messages = []
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            sanitized_messages.append(msg)
+            continue
+
+        content = msg.get("content")
+        if isinstance(content, str):
+            lowered = content.lower()
+            if "<think" in lowered or "</think>" in lowered:
+                updated = dict(msg)
+                updated["content"] = strip_think_content(content)
+                sanitized_messages.append(updated)
+            else:
+                sanitized_messages.append(msg)
+        elif isinstance(content, list):
+            changed = False
+            new_parts = []
+            for part in content:
+                if (
+                    isinstance(part, dict)
+                    and part.get("type") == "text"
+                    and isinstance(part.get("text"), str)
+                ):
+                    text = part["text"]
+                    lowered = text.lower()
+                    if "<think" in lowered or "</think>" in lowered:
+                        changed = True
+                        cleaned = strip_think_content(text)
+                        if cleaned:
+                            new_part = dict(part)
+                            new_part["text"] = cleaned
+                            new_parts.append(new_part)
+                        continue
+                new_parts.append(part)
+            if changed:
+                updated = dict(msg)
+                if not new_parts and not msg.get("tool_calls"):
+                    new_parts = [{"type": "text", "text": ""}]
+                updated["content"] = new_parts
+                sanitized_messages.append(updated)
+            else:
+                sanitized_messages.append(msg)
+        else:
+            sanitized_messages.append(msg)
+    return sanitized_messages
 
 
 def check_model_cancellation() -> None:
@@ -28,10 +248,24 @@ class RobustStreamingOpenAIServerModel(OpenAIServerModel):
     """支持推理链流式输出、取消和提供商降级的模型包装器。"""
 
     def __init__(self, *args, **kwargs):
+        self._max_reasoning_chars = int(
+            kwargs.pop("max_reasoning_chars", DEFAULT_MAX_REASONING_CHARS)
+        )
+        self._max_content_chars = int(
+            kwargs.pop("max_content_chars", DEFAULT_MAX_CONTENT_CHARS)
+        )
         super().__init__(*args, **kwargs)
         self._response_lock = threading.Lock()
         self._active_responses: dict[int, Any] = {}
         self._cancelled = threading.Event()
+
+    def _prepare_completion_kwargs(self, *args, **kwargs):
+        completion_kwargs = super()._prepare_completion_kwargs(*args, **kwargs)
+        if "messages" in completion_kwargs:
+            completion_kwargs["messages"] = _sanitize_assistant_messages(
+                completion_kwargs["messages"]
+            )
+        return completion_kwargs
 
     def _check_cancelled(self) -> None:
         if self._cancelled.is_set():
@@ -80,19 +314,40 @@ class RobustStreamingOpenAIServerModel(OpenAIServerModel):
         self._apply_rate_limit()
         response = self.retryer(self._request_completion, **completion_kwargs)
         self._check_cancelled()
-        content = response.choices[0].message.content
-        if stop_sequences is not None and not self.supports_stop_parameter:
+        choices = getattr(response, "choices", None)
+        if not choices:
+            raise RuntimeError("模型返回为空（缺少 choices）")
+        message = choices[0].message
+        content = message.content
+        if content is not None and stop_sequences is not None and not self.supports_stop_parameter:
             content = remove_content_after_stop_sequences(content, stop_sequences)
+        usage = getattr(response, "usage", None)
+        input_tokens = int(getattr(usage, "prompt_tokens", None) or 0)
+        output_tokens = int(getattr(usage, "completion_tokens", None) or 0)
         return ChatMessage(
-            role=response.choices[0].message.role,
+            role=message.role,
             content=content,
-            tool_calls=response.choices[0].message.tool_calls,
+            tool_calls=message.tool_calls,
             raw=response,
             token_usage=TokenUsage(
-                input_tokens=response.usage.prompt_tokens,
-                output_tokens=response.usage.completion_tokens,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
             ),
         )
+
+    @staticmethod
+    def _convert_tool_call_deltas(tool_calls: Any) -> list[ChatMessageToolCallStreamDelta] | None:
+        if not tool_calls:
+            return None
+        return [
+            ChatMessageToolCallStreamDelta(
+                index=delta.index,
+                id=delta.id,
+                type=delta.type,
+                function=delta.function,
+            )
+            for delta in tool_calls
+        ]
 
     def generate_stream(
         self,
@@ -122,7 +377,10 @@ class RobustStreamingOpenAIServerModel(OpenAIServerModel):
                 stream=True,
                 stream_options={"include_usage": True},
             )
-        except Exception:
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
+            if status_code not in {400, 422} and "stream_options" not in str(exc).lower():
+                raise
             self._check_cancelled()
             stream_response = self.retryer(
                 self._request_completion,
@@ -135,45 +393,151 @@ class RobustStreamingOpenAIServerModel(OpenAIServerModel):
                 self._check_cancelled()
                 self._active_responses[id(stream_response)] = stream_response
             in_reasoning = False
+            aborted_early = False
+            tag_filter = _TagStripFilter()
+            stop_filter = _StopSequenceFilter(stop_sequences)
+            reasoning_chars = 0
+            content_chars = 0
+            reasoning_tail = ""
+            content_tail = ""
+            reasoning_since_check = 0
+            content_since_check = 0
+
             for event in stream_response:
                 self._check_cancelled()
-                if getattr(event, "usage", None):
+                usage = getattr(event, "usage", None)
+                if usage:
                     yield ChatMessageStreamDelta(
                         content="",
                         token_usage=TokenUsage(
-                            input_tokens=event.usage.prompt_tokens,
-                            output_tokens=event.usage.completion_tokens,
+                            input_tokens=int(getattr(usage, "prompt_tokens", None) or 0),
+                            output_tokens=int(getattr(usage, "completion_tokens", None) or 0),
                         ),
                     )
-                if getattr(event, "choices", None) and len(event.choices) > 0:
-                    choice = event.choices[0]
+                choices = getattr(event, "choices", None)
+                if choices and len(choices) > 0:
+                    choice = choices[0]
                     if choice.delta:
                         reasoning = getattr(choice.delta, "reasoning_content", None)
                         content = choice.delta.content
+                        tool_call_deltas = self._convert_tool_call_deltas(
+                            getattr(choice.delta, "tool_calls", None)
+                        )
                         if reasoning:
-                            if not in_reasoning:
-                                yield ChatMessageStreamDelta(content="<think>")
-                                in_reasoning = True
-                            yield ChatMessageStreamDelta(content=reasoning)
+                            cleaned_reasoning = tag_filter.feed(reasoning)
+                            if cleaned_reasoning:
+                                reasoning_chars += len(cleaned_reasoning)
+                                reasoning_tail = (reasoning_tail + cleaned_reasoning)[
+                                    -DEFAULT_REPEAT_WINDOW_CHARS:
+                                ]
+                                reasoning_since_check += len(cleaned_reasoning)
+
+                                tripped_reason = None
+                                if reasoning_chars > self._max_reasoning_chars:
+                                    tripped_reason = (
+                                        f"reasoning exceeded {self._max_reasoning_chars} chars"
+                                    )
+                                elif reasoning_since_check >= 64:
+                                    reasoning_since_check = 0
+                                    if len(_REASONING_TOOL_CALL_RE.findall(reasoning_tail)) >= 2:
+                                        tripped_reason = (
+                                            "repeated hallucinated Calling tools block in reasoning"
+                                        )
+                                    elif _has_repetition_loop(reasoning_tail):
+                                        tripped_reason = "repetition loop detected in reasoning"
+
+                                if tripped_reason:
+                                    logger.warning(
+                                        "Aborting model stream early: %s", tripped_reason
+                                    )
+                                    aborted_early = True
+                                    break
+
+                                if not in_reasoning:
+                                    yield ChatMessageStreamDelta(content="<think>")
+                                    in_reasoning = True
+                                yield ChatMessageStreamDelta(content=cleaned_reasoning)
+
                         if content:
+                            rem_reasoning = tag_filter.flush()
+                            if rem_reasoning:
+                                if not in_reasoning:
+                                    yield ChatMessageStreamDelta(content="<think>")
+                                    in_reasoning = True
+                                yield ChatMessageStreamDelta(content=rem_reasoning)
+                            if in_reasoning:
+                                yield ChatMessageStreamDelta(content="</think>")
+                                in_reasoning = False
+
+                            emitted_content, hit_stop = stop_filter.feed(content)
+                            if emitted_content:
+                                content_chars += len(emitted_content)
+                                content_tail = (content_tail + emitted_content)[
+                                    -DEFAULT_REPEAT_WINDOW_CHARS:
+                                ]
+                                content_since_check += len(emitted_content)
+
+                                tripped_content = None
+                                if content_chars > self._max_content_chars:
+                                    tripped_content = (
+                                        f"content exceeded {self._max_content_chars} chars"
+                                    )
+                                elif content_since_check >= 64:
+                                    content_since_check = 0
+                                    if _has_repetition_loop(content_tail):
+                                        tripped_content = "repetition loop detected in content"
+
+                                if tripped_content:
+                                    logger.warning(
+                                        "Aborting model stream early: %s", tripped_content
+                                    )
+                                    aborted_early = True
+                                    if tool_call_deltas:
+                                        yield ChatMessageStreamDelta(
+                                            content="",
+                                            tool_calls=tool_call_deltas,
+                                        )
+                                    break
+
+                                yield ChatMessageStreamDelta(
+                                    content=emitted_content,
+                                    tool_calls=tool_call_deltas,
+                                )
+                            elif tool_call_deltas:
+                                yield ChatMessageStreamDelta(
+                                    content="",
+                                    tool_calls=tool_call_deltas,
+                                )
+
+                            if hit_stop:
+                                aborted_early = True
+                                break
+                        elif tool_call_deltas:
+                            rem_reasoning = tag_filter.flush()
+                            if rem_reasoning:
+                                if not in_reasoning:
+                                    yield ChatMessageStreamDelta(content="<think>")
+                                    in_reasoning = True
+                                yield ChatMessageStreamDelta(content=rem_reasoning)
                             if in_reasoning:
                                 yield ChatMessageStreamDelta(content="</think>")
                                 in_reasoning = False
                             yield ChatMessageStreamDelta(
-                                content=content,
-                                tool_calls=[
-                                    ChatMessageToolCallStreamDelta(
-                                        index=delta.index,
-                                        id=delta.id,
-                                        type=delta.type,
-                                        function=delta.function,
-                                    )
-                                    for delta in choice.delta.tool_calls
-                                ]
-                                if choice.delta.tool_calls
-                                else None,
+                                content="",
+                                tool_calls=tool_call_deltas,
                             )
-            if in_reasoning:
+
+            if not aborted_early:
+                if in_reasoning:
+                    rem_reasoning = tag_filter.flush()
+                    if rem_reasoning:
+                        yield ChatMessageStreamDelta(content=rem_reasoning)
+                    yield ChatMessageStreamDelta(content="</think>")
+                    in_reasoning = False
+                rem_content = stop_filter.flush()
+                if rem_content:
+                    yield ChatMessageStreamDelta(content=rem_content)
+            elif in_reasoning:
                 yield ChatMessageStreamDelta(content="</think>")
         finally:
             with self._response_lock:
@@ -181,4 +545,9 @@ class RobustStreamingOpenAIServerModel(OpenAIServerModel):
             self._close_response(stream_response)
 
 
-__all__ = ["RobustStreamingOpenAIServerModel", "check_model_cancellation"]
+__all__ = [
+    "DEFAULT_MAX_CONTENT_CHARS",
+    "DEFAULT_MAX_REASONING_CHARS",
+    "RobustStreamingOpenAIServerModel",
+    "check_model_cancellation",
+]

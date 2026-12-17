@@ -27,6 +27,7 @@ import {
   MessageSquare,
   Cloud,
 } from 'lucide-react'
+import { getServiceDotClass, DEFAULT_TIM_DOMAIN, DEFAULT_TC_REGION } from '@/lib/defaults'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
@@ -34,6 +35,7 @@ import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/com
 import { useConfigStore, Environment } from '@/stores/configStore'
 import { useApiStore, CLOUD_SERVICES } from '@/stores/apiStore'
 import { getTagBadgeStyle } from '@/components/common/Header'
+import { McpServerSettingsCard } from './McpServerSettingsCard'
 
 const PRESET_TAGS = ['PROD', 'DEV', 'TEST', 'STAGE', 'PRE']
 
@@ -230,9 +232,29 @@ export const SettingsPanel: React.FC = () => {
 
   const [selectedEnvId, setSelectedEnvId] = useState<string>('')
   const [formData, setFormData] = useState<Environment | null>(null)
+  const [sdkappidInput, setSdkappidInput] = useState<string>('')
+  const [delaySecInput, setDelaySecInput] = useState<string>('0.05')
+  const [isDirty, setIsDirty] = useState<boolean>(false)
+  const isDirtyRef = useRef<boolean>(false)
+  useEffect(() => {
+    isDirtyRef.current = isDirty
+  }, [isDirty])
+
+  const syncFormFromEnv = (env: Environment) => {
+    setFormData({ ...env })
+    setSdkappidInput(env.sdkappid ? String(env.sdkappid) : '')
+    setDelaySecInput(env.delay_sec !== undefined && env.delay_sec !== null ? String(env.delay_sec) : '0.05')
+    setIsDirty(false)
+  }
+
+  const updateFormData = (updater: (prev: Environment) => Environment) => {
+    setFormData((prev) => (prev ? updater(prev) : prev))
+    setIsDirty(true)
+  }
   // 当前正在配置的服务选项卡（默认与全局顶部选中的服务严格联动）
   const [activeServiceTab, setActiveServiceTab] = useState<string>(activeServiceId || 'im')
   const currentTabService = availableServices.find((s) => s.id === activeServiceTab) || availableServices[0]
+  const [settingsSubView, setSettingsSubView] = useState<'environments' | 'mcp_server'>('environments')
 
   // 当全局服务切换时，配置面板自动同步切换对应视图
   useEffect(() => {
@@ -246,10 +268,10 @@ export const SettingsPanel: React.FC = () => {
     setActiveServiceId(serviceId)
   }
 
-  // 密钥默认直接显示掩码（type="text"），如需隐藏为圆点才切为 password 模式
-  const [isPasswordMode, setIsPasswordMode] = useState(false)
-  const [isTcPasswordMode, setIsTcPasswordMode] = useState(false)
-  const [isLivePasswordMode, setIsLivePasswordMode] = useState(false)
+  // 密钥默认隐藏为密码模式，显式点击眼睛图标后再查看掩码或明文
+  const [isPasswordMode, setIsPasswordMode] = useState(true)
+  const [isTcPasswordMode, setIsTcPasswordMode] = useState(true)
+  const [isLivePasswordMode, setIsLivePasswordMode] = useState(true)
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
   const [isCreatingNew, setIsCreatingNew] = useState(false)
   const [justSaved, setJustSaved] = useState(false)
@@ -303,9 +325,11 @@ export const SettingsPanel: React.FC = () => {
       setSelectedEnvId(activeEnvId)
       const found = environments.find((e) => e.id === activeEnvId)
       if (found) {
-        setFormData({ ...found })
+        syncFormFromEnv(found)
         setIsCreatingNew(false)
-        setIsPasswordMode(false)
+        setIsPasswordMode(true)
+        setIsTcPasswordMode(true)
+        setIsLivePasswordMode(true)
       }
     }
   }, [activeEnvId, environments])
@@ -323,20 +347,24 @@ export const SettingsPanel: React.FC = () => {
         setSelectedEnvId(initialId)
         prevActiveEnvIdRef.current = initialId
         const found = environments.find((e) => e.id === initialId)
-        if (found) setFormData({ ...found })
+        if (found) syncFormFromEnv(found)
       }
       return
     }
 
-    // 已有选中的环境：保持当前 ID，并与 store 里的最新项同步
+    // 已有选中的环境：保持当前 ID，并与 store 里的最新项同步（未修改表单时才覆盖）
     const found = environments.find((e) => e.id === selectedEnvId)
     if (found) {
-      setFormData((prev) => {
-        if (prev?.id === found.id) {
-          return { ...found }
-        }
-        return prev
-      })
+      if (!isDirtyRef.current) {
+        setFormData((prev) => {
+          if (prev?.id === found.id) {
+            setSdkappidInput(found.sdkappid ? String(found.sdkappid) : '')
+            setDelaySecInput(found.delay_sec !== undefined && found.delay_sec !== null ? String(found.delay_sec) : '0.05')
+            return { ...found }
+          }
+          return prev
+        })
+      }
     } else if (environments.length > 0) {
       // 仅在当前环境被彻底删除时兜底
       const fallbackId = (activeEnvId && environments.some((e) => e.id === activeEnvId))
@@ -345,22 +373,24 @@ export const SettingsPanel: React.FC = () => {
       setSelectedEnvId(fallbackId)
       prevActiveEnvIdRef.current = fallbackId
       const fallbackEnv = environments.find((e) => e.id === fallbackId) || environments[0]
-      setFormData({ ...fallbackEnv })
+      syncFormFromEnv(fallbackEnv)
     }
   }, [environments, activeEnvId, selectedEnvId, isCreatingNew])
 
   const handleSelectEnv = (env: Environment) => {
     setIsCreatingNew(false)
     setSelectedEnvId(env.id)
-    setFormData({ ...env })
-    setIsPasswordMode(false)
+    syncFormFromEnv(env)
+    setIsPasswordMode(true)
+    setIsTcPasswordMode(true)
+    setIsLivePasswordMode(true)
     setFeedback(null)
   }
 
   const handleStartCreate = () => {
     setIsCreatingNew(true)
     setSelectedEnvId('')
-    setFormData({
+    syncFormFromEnv({
       id: '',
       name: `新环境 ${environments.length + 1}`,
       tag: 'DEV',
@@ -368,10 +398,10 @@ export const SettingsPanel: React.FC = () => {
       sdkappid: 0,
       secret_key: '',
       admin_user: 'administrator',
-      domain: 'console.tim.qq.com',
+      domain: DEFAULT_TIM_DOMAIN,
       tc_secret_id: '',
       tc_secret_key: '',
-      tc_region: 'ap-guangzhou',
+      tc_region: DEFAULT_TC_REGION,
       tc_endpoint: 'live.tencentcloudapi.com',
       live_push_domain: '',
       live_play_domain: '',
@@ -379,7 +409,9 @@ export const SettingsPanel: React.FC = () => {
       live_play_key: '',
       delay_sec: 0.05,
     })
-    setIsPasswordMode(false)
+    setIsPasswordMode(true)
+    setIsTcPasswordMode(true)
+    setIsLivePasswordMode(true)
     setFeedback(null)
   }
 
@@ -391,10 +423,18 @@ export const SettingsPanel: React.FC = () => {
       return
     }
 
+    const parsedSdkappid = parseInt(sdkappidInput, 10)
+    const parsedDelaySec = parseFloat(delaySecInput)
+    const payloadToSave: Environment = {
+      ...formData,
+      sdkappid: Number.isFinite(parsedSdkappid) && parsedSdkappid > 0 ? parsedSdkappid : 0,
+      delay_sec: Number.isFinite(parsedDelaySec) && parsedDelaySec > 0 ? parsedDelaySec : 0.05,
+    }
+
     const targetIdBeforeSave = formData.id
     const targetName = formData.name.trim()
 
-    const res = await saveEnvironment(formData)
+    const res = await saveEnvironment(payloadToSave)
     if (res.success && res.data) {
       const savedEnv = res.data
       const newSelectedId = savedEnv.id || targetIdBeforeSave
@@ -402,7 +442,7 @@ export const SettingsPanel: React.FC = () => {
       // 锁定并继续编辑当前保存的环境，绝不跳走
       setIsCreatingNew(false)
       setSelectedEnvId(newSelectedId)
-      setFormData({ ...savedEnv })
+      syncFormFromEnv(savedEnv)
 
       // 状态反馈
       setJustSaved(true)
@@ -510,7 +550,47 @@ export const SettingsPanel: React.FC = () => {
         </div>
       )}
 
-      {/* Main Two-Column Layout */}
+      {/* Settings Sub-Navigation */}
+      <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-6 py-2.5 shrink-0">
+        <div className="flex items-center gap-1.5 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1">
+          <button
+            type="button"
+            onClick={() => setSettingsSubView('environments')}
+            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              settingsSubView === 'environments'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Server className="h-3.5 w-3.5" />
+            云环境与凭据配置
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsSubView('mcp_server')}
+            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              settingsSubView === 'mcp_server'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Shield className="h-3.5 w-3.5" />
+            MCP Server 开放网关
+          </button>
+        </div>
+        <span className="hidden sm:inline text-[11px] text-slate-500 dark:text-slate-400">
+          {settingsSubView === 'mcp_server'
+            ? '脱离内置智能体运行纯云能力 MCP 网关，控制只读 / 写权限与 API 白名单'
+            : '管理运行环境、多云服务密钥、默认环境与签名测试'}
+        </span>
+      </div>
+
+      {settingsSubView === 'mcp_server' ? (
+        <div className="flex-1 overflow-y-auto">
+          <McpServerSettingsCard />
+        </div>
+      ) : (
+      /* Main Two-Column Layout */
       <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
         {/* Left Column: Environment List */}
         <div className="w-full md:w-72 lg:w-80 border-b md:border-b-0 md:border-r border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/80 flex flex-col shrink-0 max-h-52 md:max-h-none">
@@ -630,13 +710,20 @@ export const SettingsPanel: React.FC = () => {
                         type="button"
                         onClick={async (e) => {
                           e.stopPropagation()
-                          await switchEnvironment(env.id)
-                          showToast({
-                            type: 'success',
-                            message: `已切换全局运行环境至「${env.name}」`,
-                          })
+                          const ok = await switchEnvironment(env.id)
+                          if (ok) {
+                            showToast({
+                              type: 'success',
+                              message: `已切换全局运行环境至「${env.name}」`,
+                            })
+                          } else {
+                            showToast({
+                              type: 'error',
+                              message: `切换全局运行环境「${env.name}」失败`,
+                            })
+                          }
                         }}
-                        className="opacity-0 group-hover:opacity-100 text-[10px] font-medium text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:border-blue-300 dark:hover:border-blue-700 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 transition-all cursor-pointer"
+                        className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 text-[10px] font-medium text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:border-blue-300 dark:hover:border-blue-700 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 transition-all cursor-pointer"
                         title="设为全局当前生效环境"
                       >
                         设为生效
@@ -645,13 +732,13 @@ export const SettingsPanel: React.FC = () => {
                   </div>
 
                   <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 flex items-center justify-between">
-                    {activeServiceTab === 'live' ? (
+                    {currentTabService?.protocol === 'api3' || activeServiceTab !== 'im' ? (
                       <>
                         <span className="truncate max-w-[125px]">
                           SecretId: {env.tc_secret_id ? `${env.tc_secret_id.slice(0, 8)}...` : '未配置'}
                         </span>
                         <span className="text-[10px] text-slate-400 dark:text-slate-500 font-sans shrink-0">
-                          {env.tc_region || 'ap-guangzhou'}
+                          {env.tc_region || DEFAULT_TC_REGION}
                         </span>
                       </>
                     ) : (
@@ -718,7 +805,7 @@ export const SettingsPanel: React.FC = () => {
                       '测试中...'
                     ) : (
                       <>
-                        <span className="hidden sm:inline">{`测试「${currentTabService?.name || (activeServiceTab === 'live' ? '云直播' : 'IM')}」连通性`}</span>
+                        <span className="hidden sm:inline">{`测试「${currentTabService?.name || activeServiceTab.toUpperCase()}」连通性`}</span>
                         <span className="sm:hidden">测试连通</span>
                       </>
                     )}
@@ -891,7 +978,7 @@ export const SettingsPanel: React.FC = () => {
                 <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-white dark:bg-slate-800 border border-slate-200/80 dark:border-slate-750 shadow-2xs">
                   {availableServices.map((srv) => {
                     const isTabActive = activeServiceTab === srv.id
-                    const isConfigured = srv.id === 'im'
+                    const isConfigured = srv.protocol === 'rest'
                       ? Boolean(formData.sdkappid && formData.secret_key)
                       : Boolean(formData.tc_secret_id && formData.tc_secret_key)
 
@@ -902,15 +989,15 @@ export const SettingsPanel: React.FC = () => {
                         onClick={() => handleSwitchServiceTab(srv.id)}
                         className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
                           isTabActive
-                            ? srv.id === 'live'
+                            ? srv.badgeColor === 'emerald'
                               ? 'bg-emerald-600 text-white shadow-2xs'
                               : 'bg-blue-600 text-white shadow-2xs'
                             : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                         }`}
                       >
-                        {srv.id === 'live' ? (
+                        {srv.iconName === 'video' ? (
                           <Video className="h-3.5 w-3.5" />
-                        ) : srv.id === 'im' ? (
+                        ) : srv.iconName === 'message' ? (
                           <MessageSquare className="h-3.5 w-3.5" />
                         ) : (
                           <Cloud className="h-3.5 w-3.5" />
@@ -929,10 +1016,10 @@ export const SettingsPanel: React.FC = () => {
                 </div>
 
                 <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 flex-wrap">
-                  <span className={`h-2 w-2 rounded-full shrink-0 ${activeServiceTab === 'live' ? 'bg-emerald-500' : 'bg-blue-500'}`} />
+                  <span className={`h-2 w-2 rounded-full shrink-0 ${getServiceDotClass(currentTabService?.badgeColor)}`} />
                   <span className="shrink-0 whitespace-nowrap">当前处于：</span>
                   <span className="font-bold text-slate-800 dark:text-slate-200 shrink-0">
-                    {currentTabService?.name || (activeServiceTab === 'live' ? '云直播 (CSS)' : '即时通信 IM')} 独立配置
+                    {currentTabService?.name || activeServiceTab.toUpperCase()} 独立配置
                   </span>
                   <span className="text-[10px] text-slate-400 hidden sm:inline">（其余服务配置已按需收纳）</span>
                 </div>
@@ -962,10 +1049,16 @@ export const SettingsPanel: React.FC = () => {
                       </label>
                       <Input
                         type="number"
-                        value={formData.sdkappid || ''}
-                        onChange={(e) =>
-                          setFormData({ ...formData, sdkappid: parseInt(e.target.value) || 0 })
-                        }
+                        value={sdkappidInput}
+                        onChange={(e) => {
+                          const raw = e.target.value
+                          setSdkappidInput(raw)
+                          const parsed = parseInt(raw, 10)
+                          updateFormData((prev) => ({
+                            ...prev,
+                            sdkappid: Number.isFinite(parsed) && parsed > 0 ? parsed : 0,
+                          }))
+                        }}
                         placeholder="例如: 1400000000"
                         className="font-mono bg-white dark:bg-slate-800 text-xs"
                       />
@@ -979,7 +1072,7 @@ export const SettingsPanel: React.FC = () => {
                       <Input
                         value={formData.admin_user}
                         onChange={(e) =>
-                          setFormData({ ...formData, admin_user: e.target.value })
+                          updateFormData((prev) => ({ ...prev, admin_user: e.target.value }))
                         }
                         placeholder="administrator"
                         className="font-mono bg-white dark:bg-slate-800 text-xs"
@@ -1024,8 +1117,8 @@ export const SettingsPanel: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => {
-                              setFormData({ ...formData, secret_key: '' })
-                              setIsPasswordMode(false)
+                              updateFormData((prev) => ({ ...prev, secret_key: '' }))
+                              setIsPasswordMode(true)
                             }}
                             className="text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 text-[11px] font-medium cursor-pointer"
                           >
@@ -1037,9 +1130,10 @@ export const SettingsPanel: React.FC = () => {
 
                     <Input
                       type={isPasswordMode ? 'password' : 'text'}
+                      autoComplete="new-password"
                       value={formData.secret_key}
                       onChange={(e) =>
-                        setFormData({ ...formData, secret_key: e.target.value })
+                        updateFormData((prev) => ({ ...prev, secret_key: e.target.value }))
                       }
                       placeholder={isMaskedSecret ? formData.secret_key : "粘贴 64 位十六进制密钥"}
                       className="font-mono bg-white dark:bg-slate-800 text-xs tracking-wider"
@@ -1156,10 +1250,16 @@ export const SettingsPanel: React.FC = () => {
                     <Input
                       type="number"
                       step="0.01"
-                      value={formData.delay_sec}
-                      onChange={(e) =>
-                        setFormData({ ...formData, delay_sec: parseFloat(e.target.value) || 0.05 })
-                      }
+                      value={delaySecInput}
+                      onChange={(e) => {
+                        const raw = e.target.value
+                        setDelaySecInput(raw)
+                        const parsed = parseFloat(raw)
+                        updateFormData((prev) => ({
+                          ...prev,
+                          delay_sec: Number.isFinite(parsed) && parsed > 0 ? parsed : 0.05,
+                        }))
+                      }}
                       placeholder="0.05"
                       className="font-mono bg-white dark:bg-slate-800 text-xs max-w-xs"
                     />
@@ -1205,7 +1305,7 @@ export const SettingsPanel: React.FC = () => {
                       <Input
                         value={formData.tc_secret_id || ''}
                         onChange={(e) =>
-                          setFormData({ ...formData, tc_secret_id: e.target.value.trim() })
+                          updateFormData((prev) => ({ ...prev, tc_secret_id: e.target.value.trim() }))
                         }
                         placeholder="例如: AKIDxxxxxxxxxxxxxxxxxxxxxxxx"
                         className="font-mono bg-white dark:bg-slate-800 text-xs"
@@ -1239,9 +1339,10 @@ export const SettingsPanel: React.FC = () => {
 
                       <Input
                         type={isTcPasswordMode ? 'password' : 'text'}
+                        autoComplete="new-password"
                         value={formData.tc_secret_key || ''}
                         onChange={(e) =>
-                          setFormData({ ...formData, tc_secret_key: e.target.value.trim() })
+                          updateFormData((prev) => ({ ...prev, tc_secret_key: e.target.value.trim() }))
                         }
                         placeholder={isMaskedTcSecret ? formData.tc_secret_key : "粘贴腾讯云 API 访问密钥 SecretKey"}
                         className="font-mono bg-white dark:bg-slate-800 text-xs tracking-wider"
@@ -1289,8 +1390,10 @@ export const SettingsPanel: React.FC = () => {
                       <div className="space-y-1">
                         <label className="text-[11px] text-slate-400">地域标识 (Region)</label>
                         <Input
-                          value={formData.tc_region || 'ap-guangzhou'}
-                          onChange={(e) => setFormData({ ...formData, tc_region: e.target.value.trim() })}
+                          value={formData.tc_region ?? ''}
+                          onChange={(e) =>
+                            updateFormData((prev) => ({ ...prev, tc_region: e.target.value.trim() }))
+                          }
                           placeholder="ap-guangzhou"
                           className="font-mono bg-white dark:bg-slate-800 text-xs"
                         />
@@ -1299,8 +1402,10 @@ export const SettingsPanel: React.FC = () => {
                       <div className="md:col-span-2 space-y-1">
                         <label className="text-[11px] text-slate-400">API 接入域名 (Endpoint)</label>
                         <Input
-                          value={formData.tc_endpoint || 'live.tencentcloudapi.com'}
-                          onChange={(e) => setFormData({ ...formData, tc_endpoint: e.target.value.trim() })}
+                          value={formData.tc_endpoint ?? ''}
+                          onChange={(e) =>
+                            updateFormData((prev) => ({ ...prev, tc_endpoint: e.target.value.trim() }))
+                          }
                           placeholder="live.tencentcloudapi.com"
                           className="font-mono bg-white dark:bg-slate-800 text-xs"
                         />
@@ -1362,9 +1467,19 @@ export const SettingsPanel: React.FC = () => {
                   {/* 云直播专属防盗链 Key 与推拉流域名 (仅在云直播选项卡下展开) */}
                   {activeServiceTab === 'live' && (
                     <div className="border-t border-slate-200/80 dark:border-slate-800 pt-3 space-y-3">
-                      <div className="text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                        <span>云直播 (CSS) 推拉流域名与防盗链鉴权 Key</span>
-                        <span className="text-[10px] font-normal text-slate-400">(用于一键生成防盗链推流/播放地址)</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                          <span>云直播 (CSS) 推拉流域名与防盗链鉴权 Key</span>
+                          <span className="text-[10px] font-normal text-slate-400">(用于一键生成防盗链推流/播放地址)</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setIsLivePasswordMode(!isLivePasswordMode)}
+                          className="text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 flex items-center gap-1 text-[11px] font-normal cursor-pointer shrink-0"
+                        >
+                          {isLivePasswordMode ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+                          {isLivePasswordMode ? '显示脱敏掩码' : '隐藏密文'}
+                        </button>
                       </div>
 
                       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1404,9 +1519,10 @@ export const SettingsPanel: React.FC = () => {
                           </label>
                           <Input
                             type={isLivePasswordMode ? 'password' : 'text'}
+                            autoComplete="new-password"
                             value={formData.live_push_key || ''}
                             onChange={(e) =>
-                              setFormData({ ...formData, live_push_key: e.target.value.trim() })
+                              updateFormData((prev) => ({ ...prev, live_push_key: e.target.value.trim() }))
                             }
                             placeholder={isMaskedPushKey ? formData.live_push_key : "腾讯云直播控制台获取的推流防盗链 Key"}
                             className="font-mono bg-white dark:bg-slate-800 text-xs"
@@ -1419,9 +1535,10 @@ export const SettingsPanel: React.FC = () => {
                           </label>
                           <Input
                             type={isLivePasswordMode ? 'password' : 'text'}
+                            autoComplete="new-password"
                             value={formData.live_play_key || ''}
                             onChange={(e) =>
-                              setFormData({ ...formData, live_play_key: e.target.value.trim() })
+                              updateFormData((prev) => ({ ...prev, live_play_key: e.target.value.trim() }))
                             }
                             placeholder={isMaskedPlayKey ? formData.live_play_key : "可选，播放防盗链 Key"}
                             className="font-mono bg-white dark:bg-slate-800 text-xs"
@@ -1491,6 +1608,7 @@ export const SettingsPanel: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
     </div>
   )
 }

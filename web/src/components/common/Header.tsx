@@ -28,6 +28,7 @@ import { Badge } from '@/components/ui/badge'
 import { useConfigStore, Environment } from '@/stores/configStore'
 import { useApiStore, CLOUD_SERVICES } from '@/stores/apiStore'
 import { useThemeStore } from '@/stores/themeStore'
+import { getServiceBadgeClasses } from '@/lib/defaults'
 
 interface HeaderProps {
   activeTab: 'sandbox' | 'docs' | 'batch' | 'agent' | 'settings'
@@ -90,7 +91,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
   }, [])
 
   const activeService = availableServices.find((s) => s.id === activeServiceId) || availableServices[0]
-  const serviceApisCount = apis.filter((a) => (a.service_type || 'im') === activeService.id).length
+  const serviceApisCount = apis.filter((a) => (a.service_type || 'im') === activeService.id).length || activeService.api_count || 0
 
   const handleSelectService = (serviceId: string) => {
     if (serviceId === activeServiceId) {
@@ -136,12 +137,12 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
           {/* Logo App Icon with dynamic gradient */}
           <div
             className={`flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl text-white shadow-md shrink-0 transition-transform group-hover:scale-105 ${
-              activeService.id === 'live'
+              activeService.badgeColor === 'emerald'
                 ? 'bg-gradient-to-tr from-emerald-600 to-teal-600 shadow-emerald-500/20'
                 : 'bg-gradient-to-tr from-blue-600 to-indigo-600 shadow-blue-500/20'
             }`}
           >
-            {activeService.id === 'live' ? (
+            {activeService.iconName === 'video' ? (
               <Video className="h-4 w-4 sm:h-5 sm:w-5" />
             ) : (
               <Terminal className="h-4 w-4 sm:h-5 sm:w-5" />
@@ -159,11 +160,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
               </span>
               <Badge
                 variant="secondary"
-                className={`font-mono text-[9px] px-1.5 py-0 border ${
-                  activeService.id === 'live'
-                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800'
-                    : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 border-blue-200 dark:border-blue-800'
-                }`}
+                className={`font-mono text-[9px] px-1.5 py-0 border ${getServiceBadgeClasses(activeService.badgeColor)}`}
               >
                 {activeService.tag}
               </Badge>
@@ -174,9 +171,9 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
               />
             </div>
             <p className="hidden xl:block text-[10px] text-slate-400 dark:text-slate-500 font-medium leading-none mt-0.5">
-              {activeService.id === 'live'
-                ? `API 3.0 ${serviceApisCount || 261} 项官方树型全量覆盖 · 调试与签名引擎`
-                : `REST API ${serviceApisCount || 166} 项官方树型全量覆盖 · 调试与批处理引擎`}
+              {activeService.protocol === 'api3'
+                ? `API 3.0 ${serviceApisCount} 项官方树型全量覆盖 · 调试与签名引擎`
+                : `REST API ${serviceApisCount} 项官方树型全量覆盖 · 调试与批处理引擎`}
             </p>
           </div>
         </button>
@@ -195,7 +192,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
               {availableServices.map((service) => {
                 const isActive = service.id === activeServiceId
                 const count = apis.filter((a) => (a.service_type || 'im') === service.id).length
-                const isLive = service.id === 'live'
+                const isEmerald = service.badgeColor === 'emerald'
 
                 return (
                   <button
@@ -203,7 +200,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
                     onClick={() => handleSelectService(service.id)}
                     className={`w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
                       isActive
-                        ? isLive
+                        ? isEmerald
                           ? 'bg-emerald-50/80 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-200 border-l-2 border-l-emerald-500 font-medium'
                           : 'bg-blue-50/80 dark:bg-blue-950/40 text-blue-950 dark:text-blue-200 border-l-2 border-l-blue-500 font-medium'
                         : 'hover:bg-slate-50 dark:hover:bg-slate-800/80 text-slate-700 dark:text-slate-300'
@@ -214,7 +211,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
                         {isActive && (
                           <Check
                             className={`h-4 w-4 ${
-                              isLive
+                              isEmerald
                                 ? 'text-emerald-600 dark:text-emerald-400'
                                 : 'text-blue-600 dark:text-blue-400'
                             }`}
@@ -224,12 +221,12 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
 
                       <div
                         className={`h-7 w-7 rounded-lg flex items-center justify-center shrink-0 ${
-                          isLive
+                          isEmerald
                             ? 'bg-emerald-100 dark:bg-emerald-950/80 text-emerald-600 dark:text-emerald-400'
                             : 'bg-blue-100 dark:bg-blue-950/80 text-blue-600 dark:text-blue-400'
                         }`}
                       >
-                        {isLive ? <Video className="h-3.5 w-3.5" /> : <MessageSquare className="h-3.5 w-3.5" />}
+                        {service.iconName === 'video' ? <Video className="h-3.5 w-3.5" /> : service.iconName === 'message' ? <MessageSquare className="h-3.5 w-3.5" /> : <Server className="h-3.5 w-3.5" />}
                       </div>
 
                       <div className="min-w-0 flex-1">
@@ -238,11 +235,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
                             {service.name}
                           </span>
                           <span
-                            className={`px-1 py-0.2 rounded text-[9px] font-mono font-bold border ${
-                              isLive
-                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800'
-                                : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 border-blue-200 dark:border-blue-800'
-                            }`}
+                            className={`px-1 py-0.2 rounded text-[9px] font-mono font-bold border ${getServiceBadgeClasses(service.badgeColor)}`}
                           >
                             {service.tag}
                           </span>

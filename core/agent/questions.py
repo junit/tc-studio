@@ -240,6 +240,17 @@ QUESTION_FOLLOWUP_PROMPT = (
 )
 
 
+def is_interview_command(command: dict[str, Any] | None) -> bool:
+    """Return True if a resolved skill command declares interview interaction mode."""
+    if not isinstance(command, dict) or command.get("kind") != "skill":
+        return False
+    mode = command.get("interaction_mode")
+    if mode is not None:
+        return mode == "interview"
+    # Compatibility fallback for persisted commands recorded before interaction_mode existed.
+    return command.get("name") == "grilling"
+
+
 def missing_interview_context(
     user_message: str, command: dict[str, Any] | None, history: list[dict[str, Any]],
     *, has_attachments: bool = False,
@@ -251,14 +262,12 @@ def missing_interview_context(
     reports, sandbox variables, long-term memory, or another bot's history.
     """
     if command is None:
-        # An unbound /grilling falls back to plain chat during resolution.
-        # Keep context-only continuations on the same bot boundary without
-        # activating a skill or treating ordinary paths as commands.
+        # Legacy guard for an unbound /grilling continuation that fell back to plain chat.
         if not re.match(r"^\s*/grilling(?::\S+)?(?=\s|$)", user_message, re.I):
             return False
-    elif command.get("kind") != "skill" or command.get("name") != "grilling":
+    elif not is_interview_command(command):
         return False
-    text = re.sub(r"^\s*/grilling(?::\S+)?(?=\s|$)", "", user_message, flags=re.I).strip()
+    text = re.sub(r"^\s*/[^\s]+(?=\s|$)", "", user_message).strip()
     continuation = re.search(r"继续|接着|续接|\b(?:continue|resume)\b", text, re.I)
     reference = re.search(r"刚才|补答|上[一轮次]|第[二三四五六七八九十\d]+轮|\b(?:interview|round)\b", text, re.I)
     reference = reference or re.fullmatch(r"(?:请)?(?:继续|接着|续接)(?:访谈|采访)[。！!\s]*", text)

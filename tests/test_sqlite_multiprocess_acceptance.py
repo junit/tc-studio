@@ -6,6 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
+pytestmark = pytest.mark.slow
+
 
 def test_sqlite_multiprocess_acceptance_probe(tmp_path):
     script = Path(__file__).parents[1] / "scripts" / "acceptance_sqlite_multiprocess.py"

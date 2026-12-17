@@ -36,6 +36,7 @@ interface DocSummary {
   synced_count: number
   not_synced_count: number
   synced_percent: number
+  synced_api_ids?: string[]
   last_sync_time: string | null
   is_running: boolean
 }
@@ -103,18 +104,28 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
   const pollTimerRef = useRef<any>(null)
   const treePollTimerRef = useRef<any>(null)
 
+  const summaryControllerRef = useRef<AbortController | null>(null)
+  const summaryEpochRef = useRef(0)
+
   // 获取汇总数据
   const fetchSummary = async (serviceId?: string) => {
+    summaryControllerRef.current?.abort()
+    const controller = new AbortController()
+    summaryControllerRef.current = controller
+    const epoch = ++summaryEpochRef.current
     try {
       const svc = serviceId !== undefined ? serviceId : activeServiceId
       const url = svc && svc !== 'all' ? `/api/docs/summary?service=${svc}` : '/api/docs/summary'
-      const res = await fetch(url)
+      const res = await fetch(url, { signal: controller.signal })
       const json = await res.json()
+      if (!mountedRef.current || controller.signal.aborted || epoch !== summaryEpochRef.current) return
       if (json.status === 'success') {
         setSummary(json.data)
       }
-    } catch (e) {
-      console.error('Failed to fetch doc summary', e)
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') console.error('Failed to fetch doc summary', e)
+    } finally {
+      if (summaryControllerRef.current === controller) summaryControllerRef.current = null
     }
   }
 
@@ -158,6 +169,8 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
     pollStatus()
     return () => {
       mountedRef.current = false
+      summaryControllerRef.current?.abort()
+      summaryEpochRef.current += 1
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
       if (treePollTimerRef.current) clearTimeout(treePollTimerRef.current)
     }
@@ -1129,12 +1142,39 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
 
                       {/* 状态徽标 */}
                       <td className="hidden lg:table-cell py-2.5 px-3 text-center">
-                        <Badge
-                          variant="outline"
-                          className="bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800 text-[10px] px-1.5 py-0 whitespace-nowrap"
-                        >
-                          已同步
-                        </Badge>
+                        {(() => {
+                          const hasIds = Array.isArray(summary?.synced_api_ids)
+                          const isSynced = hasIds
+                            ? summary!.synced_api_ids!.includes(item.api_id)
+                            : summary
+                              ? summary.not_synced_count === 0 && summary.total_apis > 0
+                              : null
+                          if (isSynced === null) {
+                            return (
+                              <Badge
+                                variant="outline"
+                                className="bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700 text-[10px] px-1.5 py-0 whitespace-nowrap"
+                              >
+                                检测中
+                              </Badge>
+                            )
+                          }
+                          return isSynced ? (
+                            <Badge
+                              variant="outline"
+                              className="bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800 text-[10px] px-1.5 py-0 whitespace-nowrap"
+                            >
+                              已同步
+                            </Badge>
+                          ) : (
+                            <Badge
+                              variant="outline"
+                              className="bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-800 text-[10px] px-1.5 py-0 whitespace-nowrap"
+                            >
+                              未同步
+                            </Badge>
+                          )
+                        })()}
                       </td>
 
                       {/* 操作列 */}

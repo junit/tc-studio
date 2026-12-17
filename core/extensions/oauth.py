@@ -8,6 +8,7 @@ The adapted authorization URL construction follows python-sdk v2.3.0 (MIT).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -32,7 +33,7 @@ from core.runtime_context import AuthScope
 from .config import MACHINE_AUTH_TYPES, McpConfig
 from .network import GuardedTransport, NetworkPolicy, origin
 from .secrets import SecretVault
-from .store import ExtensionConflict, ExtensionStore, encode, scope_values
+from .store import ExtensionConflict, ExtensionPermissionError, ExtensionStore, encode, scope_values
 
 
 class AuthorizationRequired(ValueError):
@@ -153,8 +154,9 @@ class ConfiguredScopeProvider:
 
 # SDK OAuth request construction is adapted under MIT; see THIRD_PARTY_NOTICES.md.
 class DurableProvider(ConfiguredScopeProvider, OAuthClientProvider):
-    def __init__(self, storage: TokenStorage, config: McpConfig, *, allow_authorization: bool):
+    def __init__(self, storage: TokenStorage, config: McpConfig, *, allow_authorization: bool, binding_nonce: str | None = None):
         self.tc_storage, self.tc_config, self.allow_authorization = storage, config, allow_authorization
+        self.binding_nonce = binding_nonce
         super().__init__(
             config.url,
             client_metadata=OAuthClientMetadata(
@@ -252,6 +254,8 @@ class DurableProvider(ConfiguredScopeProvider, OAuthClientProvider):
             "client_info": context.client_info.model_dump(mode="json", exclude_none=True),
             **self.discovery(),
         }
+        if self.binding_nonce:
+            payload["binding_hash"] = hashlib.sha256(self.binding_nonce.encode()).hexdigest()
         storage = self.tc_storage
         key_id, encrypted = storage.vault.seal(storage.scope, storage.asset_id, "oauth.state", encode(payload))
         with storage.store.connection(write=True) as connection:
@@ -293,7 +297,8 @@ class DurableProvider(ConfiguredScopeProvider, OAuthClientProvider):
 
 
 async def complete_authorization(store: ExtensionStore, vault: SecretVault, *, state: str, code: str | None,
-                                 response_issuer: str | None = None, error: str | None = None) -> str:
+                                 response_issuer: str | None = None, error: str | None = None,
+                                 binding_nonce: str | None = None, require_binding: bool = False) -> str:
     if not 20 <= len(state) <= 256 or code is not None and len(code) > 8192:
         raise ValueError("OAuth 回调参数无效")
     digest, now = hashlib.sha256(state.encode()).hexdigest(), time.time()
@@ -306,6 +311,12 @@ async def complete_authorization(store: ExtensionStore, vault: SecretVault, *, s
         if not asset["enabled"] or asset["version"] != row["asset_version"]:
             raise ExtensionConflict("授权对应的连接配置已变更")
         record = dict(row)
+    payload = json.loads(vault.unseal(scope, asset["id"], "oauth.state", record["key_id"], record["ciphertext"]))
+    expected_binding = str(payload.get("binding_hash") or "")
+    if require_binding or expected_binding:
+        actual_binding = hashlib.sha256(binding_nonce.encode()).hexdigest() if binding_nonce else ""
+        if not expected_binding or not hmac.compare_digest(actual_binding, expected_binding):
+            raise ExtensionPermissionError("OAuth 会话绑定校验失败，请在发起授权的同一浏览器中重试")
     lease = store.acquire_lease(scope, asset["id"], "oauth", ttl=120)
     if lease is None:
         raise ExtensionConflict("连接正在处理另一项授权，请重新授权")
@@ -325,7 +336,6 @@ async def complete_authorization(store: ExtensionStore, vault: SecretVault, *, s
         exchanging = True
         if error or not code:
             raise ValueError("授权被取消或授权服务器拒绝请求")
-        payload = json.loads(vault.unseal(scope, asset["id"], "oauth.state", record["key_id"], record["ciphertext"]))
         config = McpConfig.model_validate(asset["config"])
         storage = TokenStorage(store, vault, scope, asset["id"], lease_id=lease["lease_id"], expected_version=asset["version"], config=config)
         provider = DurableProvider(storage, config, allow_authorization=False)

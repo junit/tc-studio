@@ -4,12 +4,56 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from typing import Literal
+from typing import Any, Literal
 
 import httpx2
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 CAPABILITY_POLICY_KEY = "agent.capabilities.v1"
+
+CLOUD_METADATA_IPS: frozenset[str] = frozenset(
+    {"169.254.169.254", "100.100.100.200", "168.63.129.16", "fd00:ec2::254"}
+)
+IPV6_NAT64_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
+
+
+def is_ipv6_transition_address(
+    address: ipaddress._BaseAddress,
+    *,
+    include_ipv4_mapped: bool = True,
+) -> bool:
+    """Detect IPv6 address-translation/tunnel forms (NAT64, 6to4, Teredo, IPv4-mapped)."""
+    if not isinstance(address, ipaddress.IPv6Address):
+        return False
+    if include_ipv4_mapped and address.ipv4_mapped is not None:
+        return True
+    return (
+        address.sixtofour is not None
+        or address.teredo is not None
+        or any(address in net for net in IPV6_NAT64_NETWORKS)
+    )
+
+
+def is_cloud_metadata_or_unusable(address: ipaddress._BaseAddress) -> bool:
+    """Return True if an address is unspecified, multicast, or a cloud metadata IP."""
+    return (
+        address.is_unspecified
+        or address.is_multicast
+        or str(address) in CLOUD_METADATA_IPS
+    )
+
+
+def is_blocked_public_ip(address: ipaddress._BaseAddress) -> bool:
+    """Reject non-global, metadata, reserved, or IPv6 transition addresses."""
+    return (
+        not address.is_global
+        or address.is_reserved
+        or is_cloud_metadata_or_unusable(address)
+        or is_ipv6_transition_address(address, include_ipv4_mapped=True)
+    )
 
 
 def canonical_hostname(value: str) -> str:

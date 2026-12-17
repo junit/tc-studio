@@ -12,6 +12,8 @@ from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler
 import pytest
 import pytest_asyncio
 
+pytestmark = pytest.mark.slow
+
 from core.extensions.activity import tracked_activity
 from core.extensions.config import McpConfig
 from core.extensions.mcp_runtime import McpRuntime, definition_digest

@@ -108,6 +108,7 @@ class BotManager:
         )
         self.bots_dir = os.path.join(self.data_dir, "bots")
         self.llm_config_path = os.path.join(self.data_dir, "llm_config.json")
+        self.bot_model_keys_path = os.path.join(self.data_dir, "bot_model_keys.json")
         database_target = (
             os.path.join(self.data_dir, CANONICAL_DATABASE_FILENAME)
             if explicit_data_dir
@@ -131,6 +132,9 @@ class BotManager:
         if os.path.exists(self.llm_config_path):
             with suppress(OSError):
                 os.chmod(self.llm_config_path, 0o600)
+        if os.path.exists(self.bot_model_keys_path):
+            with suppress(OSError):
+                os.chmod(self.bot_model_keys_path, 0o600)
         self._ensure_default_bot()
 
     # -------------------------------------------------------------
@@ -174,6 +178,76 @@ class BotManager:
         cfg["api_key"] = ""
         cfg["has_api_key"] = bool(key)
         return cfg
+
+    @staticmethod
+    def _mask_secret_value(key: str) -> str:
+        if not key:
+            return ""
+        if len(key) > 8:
+            return key[:3] + "..." + key[-4:]
+        return "***"
+
+    def _load_bot_model_keys(self) -> dict[str, str]:
+        if os.path.exists(self.bot_model_keys_path):
+            try:
+                with suppress(OSError):
+                    os.chmod(self.bot_model_keys_path, 0o600)
+                with open(self.bot_model_keys_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return {
+                        str(k): str(v)
+                        for k, v in data.items()
+                        if isinstance(k, str) and isinstance(v, str) and v
+                    }
+            except Exception:
+                pass
+        return {}
+
+    def get_bot_model_api_key(self, bot_id: str) -> str:
+        return self._load_bot_model_keys().get(str(bot_id), "")
+
+    def _sync_bot_model_key(self, bot_id: str, model_override: dict[str, Any] | None) -> None:
+        with self._lock:
+            keys = self._load_bot_model_keys()
+            changed = False
+            if not isinstance(model_override, dict) or not model_override:
+                if bot_id in keys:
+                    keys.pop(bot_id, None)
+                    changed = True
+            elif "api_key" in model_override:
+                raw_key = str(model_override.get("api_key") or "").strip()
+                if raw_key == "":
+                    if bot_id in keys:
+                        keys.pop(bot_id, None)
+                        changed = True
+                elif "..." not in raw_key and raw_key != "[redacted]" and raw_key != "***":
+                    if keys.get(bot_id) != raw_key:
+                        keys[bot_id] = raw_key
+                        changed = True
+            if changed:
+                atomic_write_json(self.bot_model_keys_path, keys, mode=0o600)
+                with suppress(OSError):
+                    os.chmod(self.bot_model_keys_path, 0o600)
+
+    def mask_bot_model_override(
+        self,
+        bot_id: str,
+        model_override: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if not isinstance(model_override, dict):
+            return model_override
+        masked = dict(model_override)
+        raw_key = str(masked.get("api_key") or "").strip()
+        if raw_key and "..." not in raw_key and raw_key != "[redacted]" and raw_key != "***":
+            saved_key = raw_key
+        else:
+            saved_key = self.get_bot_model_api_key(bot_id)
+        if "api_key" in masked or saved_key:
+            masked["api_key"] = ""
+            masked["api_key_masked"] = self._mask_secret_value(saved_key)
+            masked["has_api_key"] = bool(saved_key)
+        return masked
 
     # -------------------------------------------------------------
     # 安全基线与高危操作审计规则
@@ -415,6 +489,45 @@ class BotManager:
     def _uploads_dir(self, bot_id: str, user_id: str | None = None) -> str:
         return os.path.join(self._runtime_dir(bot_id, user_id), "uploads")
 
+    DEFAULT_BUILTIN_REVISION = 2
+    LIVE_BUILTIN_REVISION = 1
+
+    _BUILTIN_FLAG_DEFAULTS: dict[str, dict[str, Any]] = {
+        "default_assistant": {
+            "is_builtin": True,
+            "is_default": True,
+            "readonly_definition": True,
+            "can_create_bots": True,
+            "service_scope": "all",
+        },
+        "css_live_operator": {
+            "is_builtin": True,
+            "is_default": False,
+            "readonly_definition": False,
+            "can_create_bots": False,
+            "service_scope": "live",
+        },
+    }
+
+    @classmethod
+    def _normalize_builtin_bot(cls, bot: BotConfig) -> BotConfig:
+        """Backfill declarative built-in flags when reading legacy persisted records."""
+        defaults = cls._BUILTIN_FLAG_DEFAULTS.get(bot.id)
+        if not defaults:
+            return bot
+        updates: dict[str, Any] = {}
+        if not bot.is_builtin:
+            updates["is_builtin"] = defaults["is_builtin"]
+        if defaults["is_default"] and not bot.is_default:
+            updates["is_default"] = True
+        if defaults["readonly_definition"] and not bot.readonly_definition:
+            updates["readonly_definition"] = True
+        if defaults["can_create_bots"] and not bot.can_create_bots:
+            updates["can_create_bots"] = True
+        if bot.service_scope == "all" and defaults["service_scope"] != "all":
+            updates["service_scope"] = defaults["service_scope"]
+        return bot.model_copy(update=updates) if updates else bot
+
     def _ensure_default_bot(self):
         default_id = "default_assistant"
         self._bot_dir(default_id)
@@ -443,24 +556,37 @@ class BotManager:
                     base_prompt=default_prompt,
                     suggested_prompts=default_prompts,
                     visibility="public",
+                    is_builtin=True,
+                    is_default=True,
+                    readonly_definition=True,
+                    can_create_bots=True,
+                    builtin_revision=self.DEFAULT_BUILTIN_REVISION,
+                    service_scope="all",
                 )
             except BotIdConflict:
                 pass
         else:
-            # 升级已有 default_assistant 的描述与人设，平滑扩展多云业务。
+            # 按 builtin_revision 升级内置默认智能体定义，避免依赖文案数字判断。
             existing = self.get_bot(default_id)
             if existing:
                 previous_definition = existing.model_dump()
                 existing.visibility = "public"
-                if (
-                    "166" in existing.description
-                    or "261" in existing.description
-                    or "IM (Instant Messaging)" in existing.base_prompt
-                ):
-                    existing.name = default_name
-                    existing.description = default_desc
-                    existing.base_prompt = default_prompt
-                    existing.suggested_prompts = default_prompts
+                existing.is_builtin = True
+                existing.is_default = True
+                existing.readonly_definition = True
+                existing.can_create_bots = True
+                existing.service_scope = "all"
+                if existing.builtin_revision < self.DEFAULT_BUILTIN_REVISION:
+                    if existing.builtin_revision == 0 and (
+                        "166" in existing.description
+                        or "261" in existing.description
+                        or "IM (Instant Messaging)" in existing.base_prompt
+                    ):
+                        existing.name = default_name
+                        existing.description = default_desc
+                        existing.base_prompt = default_prompt
+                        existing.suggested_prompts = default_prompts
+                    existing.builtin_revision = self.DEFAULT_BUILTIN_REVISION
                 if existing.model_dump() != previous_definition:
                     self.save_bot(existing)
 
@@ -487,6 +613,12 @@ class BotManager:
                         "导出本月直播录制与转码规则配置清单"
                     ],
                     visibility="public",
+                    is_builtin=True,
+                    is_default=False,
+                    readonly_definition=False,
+                    can_create_bots=False,
+                    builtin_revision=self.LIVE_BUILTIN_REVISION,
+                    service_scope="live",
                 )
             except BotIdConflict:
                 pass
@@ -497,7 +629,7 @@ class BotManager:
         for data in self.metadata_store.list_bots():
             try:
                 entry = str(data.get("id") or "")
-                bot = BotConfig(**data)
+                bot = self._normalize_builtin_bot(BotConfig(**data))
                 if not self.bot_scope_matches(
                     bot,
                     issuer=active_scope.issuer,
@@ -506,6 +638,9 @@ class BotManager:
                     continue
                 scope = self._metadata_scope(entry, user_id=user_id, bot=bot)
                 data = bot.model_dump()
+                data["model_override"] = self.mask_bot_model_override(
+                    entry, data.get("model_override")
+                )
                 data["script_skills_count"] = len(
                     self.metadata_store.list_script_skills(entry, **scope)
                 )
@@ -534,7 +669,7 @@ class BotManager:
 
         # 排序：默认智能体置顶，其余按最后聊天/更新时间倒序
         def get_sort_key(b):
-            is_default = 1 if b.get("id") == "default_assistant" else 0
+            is_default = 1 if b.get("is_default") else 0
             last_ts = ""
             if b.get("last_message") and b["last_message"].get("timestamp"):
                 last_ts = b["last_message"]["timestamp"]
@@ -547,6 +682,36 @@ class BotManager:
         result.sort(key=get_sort_key, reverse=True)
         return result
 
+    def list_bot_roster(self, user_id: str | None = None) -> list[dict[str, Any]]:
+        """Return lightweight scoped bot metadata for prompt rosters without per-bot asset queries."""
+        active_scope = runtime_auth_scope.get()
+        roster: list[dict[str, Any]] = []
+        for data in self.metadata_store.list_bots():
+            try:
+                bot = self._normalize_builtin_bot(BotConfig(**data))
+                if not self.bot_scope_matches(
+                    bot,
+                    issuer=active_scope.issuer,
+                    tenant_id=active_scope.tenant_id,
+                ):
+                    continue
+                roster.append(
+                    {
+                        "id": bot.id,
+                        "name": bot.name,
+                        "description": bot.description,
+                        "avatar": bot.avatar,
+                        "visibility": bot.visibility,
+                        "owner_id": bot.owner_id,
+                        "is_builtin": bot.is_builtin,
+                        "is_default": bot.is_default,
+                        "service_scope": bot.service_scope,
+                    }
+                )
+            except Exception:
+                continue
+        return roster
+
     @staticmethod
     def clean_prompt_text(text: str) -> str:
         from .bot_profile import clean_prompt_text
@@ -558,10 +723,12 @@ class BotManager:
         name: str,
         goal: str = "",
         base_prompt: str = "",
+        *,
+        is_default: bool = False,
     ) -> list[str]:
         from .bot_profile import infer_suggested_prompts
 
-        return infer_suggested_prompts(name, goal, base_prompt)
+        return infer_suggested_prompts(name, goal, base_prompt, is_default=is_default)
 
     def generate_bot_suggested_prompts(
         self,
@@ -581,9 +748,11 @@ class BotManager:
                 cleaned = self.clean_prompt_text(data["base_prompt"])
                 if cleaned != data["base_prompt"]:
                     data["base_prompt"] = cleaned
-            bot = BotConfig(**data)
+            bot = self._normalize_builtin_bot(BotConfig(**data))
             if not bot.suggested_prompts:
-                bot.suggested_prompts = self.infer_suggested_prompts(bot.name, bot.description, bot.base_prompt)
+                bot.suggested_prompts = self.infer_suggested_prompts(
+                    bot.name, bot.description, bot.base_prompt, is_default=bot.is_default
+                )
             return bot
         except Exception:
             return None
@@ -601,6 +770,13 @@ class BotManager:
         visibility: str = "private",
         issuer: str | None = None,
         tenant_id: str | None = None,
+        *,
+        is_builtin: bool = False,
+        is_default: bool = False,
+        readonly_definition: bool = False,
+        can_create_bots: bool = False,
+        builtin_revision: int = 0,
+        service_scope: str = "all",
     ) -> BotConfig:
         b_dir = self._bot_dir(bot_id)
         os.makedirs(b_dir, exist_ok=True)  # pi-lens-ignore: unchecked-throwing-call-python -- persistence boundary
@@ -608,7 +784,9 @@ class BotManager:
 
         cleaned_base_prompt = self.clean_prompt_text(base_prompt or "你是一个专业的腾讯云 IM 智能助手。")
         if not suggested_prompts:
-            suggested_prompts = self.infer_suggested_prompts(name, description, cleaned_base_prompt)
+            suggested_prompts = self.infer_suggested_prompts(
+                name, description, cleaned_base_prompt, is_default=is_default
+            )
 
         active_scope = runtime_auth_scope.get()
         bot = BotConfig(
@@ -623,6 +801,12 @@ class BotManager:
             issuer=active_scope.issuer if issuer is None else str(issuer or ""),
             tenant_id=active_scope.tenant_id if tenant_id is None else str(tenant_id or ""),
             visibility=visibility,
+            is_builtin=is_builtin,
+            is_default=is_default,
+            readonly_definition=readonly_definition,
+            can_create_bots=can_create_bots,
+            builtin_revision=builtin_revision,
+            service_scope=service_scope,
         )
         bot_directory = self._bot_dir(bot.id)
         bot_directory_existed = os.path.isdir(bot_directory)
@@ -649,6 +833,7 @@ class BotManager:
                 )
                 if not inserted:
                     raise BotIdConflict(f"智能体 ID 已被其他创建请求占用: {bot.id}")
+                self._sync_bot_model_key(bot.id, bot.model_override)
             except MetadataQuotaExceeded as exc:
                 if not bot_directory_existed:
                     with suppress(OSError):
@@ -675,17 +860,30 @@ class BotManager:
                     "updated_at": bot.updated_at,
                 }
             )
+            self._sync_bot_model_key(bot.id, bot.model_override)
 
     def delete_bot(self, bot_id: str) -> bool:
-        if bot_id == "default_assistant":
-            return False  # 保护默认智能体
+        existing = self.get_bot(bot_id)
+        if existing and (existing.is_default or existing.readonly_definition):
+            return False  # 保护默认/只读内置智能体
         with self._lock:
             b_dir = self._bot_dir(bot_id)
             deleted = self.metadata_store.delete_bot(bot_id)
+            if deleted:
+                self._sync_bot_model_key(bot_id, None)
             if deleted or os.path.exists(b_dir):
                 try:
                     from ..extensions.store import ExtensionStore
                     ExtensionStore(self.metadata_store.path).delete_bot_bindings(bot_id)
+                except Exception:
+                    pass
+                try:
+                    from .durable_approvals import SqliteDurableApprovalStore
+
+                    SqliteDurableApprovalStore(self.metadata_store.path).cancel_for_bot(
+                        bot_id,
+                        reason="bot_deleted",
+                    )
                 except Exception:
                     pass
             if os.path.exists(b_dir):
@@ -1220,6 +1418,20 @@ class BotManager:
                 )
             except Exception:
                 pass
+            try:
+                from .durable_approvals import SqliteDurableApprovalStore
+
+                SqliteDurableApprovalStore(self.metadata_store.path).cancel_for_bot(
+                    bot_id,
+                    owner_subject=str(
+                        user_id if user_id is not None else runtime_user_id.get() or "local"
+                    ),
+                    issuer=scope["issuer"],
+                    tenant_id=scope["tenant_id"],
+                    reason="history_cleared",
+                )
+            except Exception:
+                pass
             if delete_files:
                 uploads_dir = self._uploads_dir(bot_id, user_id)
                 if os.path.exists(uploads_dir):
@@ -1341,12 +1553,85 @@ class BotManager:
     # 消息回溯、重新生成与历史截断
     # -------------------------------------------------------------
     def get_last_user_message(self, bot_id: str, user_id: str | None = None) -> dict[str, Any] | None:
-        """查找最近一条用户输入消息（含附件）"""
-        history = self.get_history(bot_id, limit=20, user_id=user_id)
+        """查找当前活跃话题内最近一条用户输入消息（遇到话题分割线即停止回溯）。"""
+        from .memory import is_topic_boundary
+
+        history = self.get_history(bot_id, limit=50, user_id=user_id)
         for msg in reversed(history):
+            if is_topic_boundary(msg):
+                break
             if msg.get("role") == "user":
                 return msg
         return None
+
+    def start_new_topic(
+        self,
+        bot_id: str,
+        *,
+        reason: str = "manual",
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        """在同一对话流中插入话题边界并隔离工作窗口与沙箱运行时状态。"""
+        clean_reason = "idle_timeout" if reason == "idle_timeout" else "manual"
+        topic_id = f"topic-{uuid.uuid4().hex[:10]}"
+        label = (
+            "距离上次对话已超时，已自动开启新话题"
+            if clean_reason == "idle_timeout"
+            else "已开启新话题"
+        )
+        marker = {
+            "id": f"topic-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}",
+            "role": "system",
+            "content": label,
+            "metadata": {
+                "kind": "topic_boundary",
+                "reason": clean_reason,
+                "topic_id": topic_id,
+            },
+            "timestamp": now_iso(),
+        }
+        with self._history_storage_lock(bot_id, user_id):
+            with self._lock:
+                runtime_dir = self._runtime_dir(bot_id, user_id)
+                self._history_clear_epochs[runtime_dir] = self._history_clear_epochs.get(runtime_dir, 0) + 1
+                scope = self._metadata_scope(bot_id, user_id=user_id)
+                self.metadata_store.append_message(
+                    bot_id=bot_id,
+                    message=marker,
+                    **scope,
+                )
+            try:
+                from .engine import agent_engine
+
+                agent_engine.clear_sandbox(bot_id, user_id)
+            except Exception:
+                pass
+            try:
+                from .memory import memory_manager
+
+                memory_manager.clear_session_memory(
+                    bot_id,
+                    self._runtime_dir(bot_id, user_id),
+                    manager=self,
+                )
+            except Exception:
+                pass
+            if clean_reason == "manual":
+                try:
+                    from .durable_approvals import SqliteDurableApprovalStore
+
+                    SqliteDurableApprovalStore(self.metadata_store.path).cancel_for_bot(
+                        bot_id,
+                        owner_subject=str(
+                            user_id if user_id is not None else runtime_user_id.get() or "local"
+                        ),
+                        issuer=scope["issuer"],
+                        tenant_id=scope["tenant_id"],
+                        reason="topic_changed",
+                    )
+                except Exception:
+                    pass
+        return marker
 
     def pop_last_assistant_message(self, bot_id: str, user_id: str | None = None) -> dict[str, Any] | None:
         """移除最后一条助手消息（用于触发重新生成）"""
@@ -1362,12 +1647,26 @@ class BotManager:
         """截断历史记录至指定消息 ID（保留该消息及之前的内容，丢弃后续内容）"""
         with self._history_storage_lock(bot_id, user_id):
             with self._lock:
+                runtime_dir = self._runtime_dir(bot_id, user_id)
+                self._history_clear_epochs[runtime_dir] = self._history_clear_epochs.get(runtime_dir, 0) + 1
                 scope = self._metadata_scope(bot_id, user_id=user_id)
-                return self.metadata_store.truncate_conversation(
+                truncated = self.metadata_store.truncate_conversation(
                     bot_id=bot_id,
                     message_id=keep_up_to_message_id,
                     **scope,
                 )
+            if truncated:
+                try:
+                    from .memory import memory_manager
+
+                    memory_manager.clear_session_memory(
+                        bot_id,
+                        self._runtime_dir(bot_id, user_id),
+                        manager=self,
+                    )
+                except Exception:
+                    pass
+            return truncated
 
     # -------------------------------------------------------------
     # 产出物与文件管理中心 (Artifact / File Hub)
@@ -1544,7 +1843,7 @@ class BotManager:
                 "description": b.get("description", ""),
                 "script_skills_count": b.get("script_skills_count", 0),
                 "runs_count": b.get("stats", {}).get("total_runs", 0) if b.get("stats") else 0,
-                "is_default": b["id"] == "default_assistant"
+                "is_default": bool(b.get("is_default")),
             }
             for b in bots
         ]
@@ -1575,17 +1874,18 @@ class BotManager:
             if not edge_map[edge_key]["last_task"]:
                 edge_map[edge_key]["last_task"] = ev.get("task", "")
 
-        # 确保即使尚无历史调用，若有 default_assistant 和其他专业 bot，也展示拓扑待命边
-        default_bot = next((b for b in bots if b["id"] == "default_assistant"), None)
+        # 确保即使尚无历史调用，若有默认中枢智能体和其他专业 bot，也展示拓扑待命边
+        default_bot = next((b for b in bots if b.get("is_default")), None)
         if default_bot:
+            default_id = default_bot["id"]
             for b in bots:
-                if b["id"] != "default_assistant":
-                    key = f"default_assistant->{b['id']}"
+                if b["id"] != default_id:
+                    key = f"{default_id}->{b['id']}"
                     if key not in edge_map:
                         edge_map[key] = {
-                            "source": "default_assistant",
+                            "source": default_id,
                             "target": b["id"],
-                            "source_name": default_bot.get("name", "TIM 全能助手"),
+                            "source_name": default_bot.get("name", "全能助手"),
                             "target_name": b.get("name", ""),
                             "calls_count": 0,
                             "last_task": "协同就绪待命",

@@ -658,6 +658,8 @@ def test_nsjail_lifetime_is_independent_of_step_budget(monkeypatch):
     command = _bare_nsjail_executor()._nsjail_command(7, "/app-src")
     assert command[command.index("--time_limit") + 1] == "3600"
     assert command[command.index("--rlimit_cpu") + 1] == "3600"
+    assert command[command.index("--bindmount_ro") + 1] == "/app-src/core/agent:/app/core/agent"
+    assert "/app-src:/app" not in command
 
 
 def test_nsjail_restarted_worker_receives_tool_proxies_again(monkeypatch):

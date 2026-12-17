@@ -10,27 +10,18 @@ import ipaddress
 import socket
 from urllib.parse import urlparse, urlunparse
 
+import httpx2
+
+from core.agent.providers import OFFICIAL_MODEL_HOSTS, TRUSTED_OFFICIAL_HOSTS
 from core.namespace import get_env
+from core.network_rules import is_blocked_public_ip
 
 LOCAL_MODEL_ALLOWED_PORTS = {11434, 8080}
 LOCAL_MODEL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 PRIVATE_MODEL_HOSTS_ENV = "ALLOW_PRIVATE_MODEL_HOSTS"
 
-_OFFICIAL_MODEL_HOSTS = {
-    "deepseek": {"api.deepseek.com"},
-    "qwen": {"dashscope.aliyuncs.com"},
-    "openai": {"api.openai.com"},
-    "anthropic": {"api.anthropic.com"},
-    "moonshot": {"api.moonshot.cn"},
-    "zhipu": {"open.bigmodel.cn"},
-    "siliconflow": {"api.siliconflow.cn"},
-    "groq": {"api.groq.com"},
-    "mistral": {"api.mistral.ai"},
-}
-
-_TRUSTED_OFFICIAL_HOSTS = frozenset(
-    host for hosts in _OFFICIAL_MODEL_HOSTS.values() for host in hosts
-)
+_OFFICIAL_MODEL_HOSTS = OFFICIAL_MODEL_HOSTS
+_TRUSTED_OFFICIAL_HOSTS = TRUSTED_OFFICIAL_HOSTS
 _FAKE_IP_NETWORKS = (ipaddress.ip_network("198.18.0.0/15"),)
 
 
@@ -188,17 +179,27 @@ def validate_model_base_url(base_url: str) -> str:
     if _is_trusted_official_model_host(host, addresses):
         return base_url.rstrip("/")
 
-    if not addresses or any(
-        address.is_private
-        or address.is_loopback
-        or address.is_link_local
-        or address.is_reserved
-        or address.is_multicast
-        or address.is_unspecified
-        for address in addresses
-    ):
+    if not addresses or any(_is_blocked_public_address(address) for address in addresses):
         raise UnsafeModelUrlError("禁止访问内网、环回、链路本地或保留地址")
     return base_url.rstrip("/")
+
+
+def _is_blocked_public_address(address: ipaddress._BaseAddress) -> bool:
+    return is_blocked_public_ip(address)
+
+
+def create_guarded_httpx_client(*, timeout: Any) -> httpx2.Client:
+    """Create a redirect-disabled HTTP client that re-validates the target URL on send."""
+
+    def _validate_outbound_request(request: httpx2.Request) -> None:
+        validate_model_base_url(str(request.url))
+
+    return httpx2.Client(
+        follow_redirects=False,
+        trust_env=False,
+        timeout=timeout,
+        event_hooks={"request": [_validate_outbound_request]},
+    )
 
 
 def is_local_model_base_url(base_url: str) -> bool:
@@ -215,6 +216,7 @@ def is_local_model_base_url(base_url: str) -> bool:
 
 def is_official_model_base_url(provider: str, base_url: str) -> bool:
     host = (urlparse(base_url).hostname or "").lower().rstrip(".")
-    if provider == "ollama":
+    normalized_provider = (provider or "").strip().lower()
+    if normalized_provider == "ollama":
         return False
-    return host in _OFFICIAL_MODEL_HOSTS.get(provider, set()) or host in _TRUSTED_OFFICIAL_HOSTS
+    return host in _OFFICIAL_MODEL_HOSTS.get(normalized_provider, set())

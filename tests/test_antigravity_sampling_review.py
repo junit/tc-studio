@@ -12,6 +12,8 @@ import httpx2
 from mcp import types
 import pytest
 
+pytestmark = pytest.mark.slow
+
 from core.extensions.contracts import validate_arguments, validate_schema
 from core.extensions.inputs import McpInputs, checked_form
 from core.extensions.mcp_runtime import bounded_result, definition_digest

@@ -18,6 +18,8 @@ import jwt
 from mcp.server.mcpserver import MCPServer
 import pytest
 import pytest_asyncio
+
+pytestmark = pytest.mark.slow
 from starlette.responses import JSONResponse
 import uvicorn
 

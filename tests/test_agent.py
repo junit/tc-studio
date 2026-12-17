@@ -1250,43 +1250,41 @@ def test_orchestration_topology_api(temp_bot_manager):
         assert bot_events[0]["target_bot_name"] == "社群风控官"
 
 
-def test_agent_robustness_and_concurrency(temp_bot_manager):
+def test_agent_robustness_and_concurrency(temp_bot_manager, tmp_path, monkeypatch):
     """测试强化修复：技能执行超时保护、RAG 并发安全锁、Regenerate 无重复历史消息"""
-    from unittest.mock import MagicMock, patch
+    import core.agent.tools as tools_module
     from core.agent.tools import RunScriptSkillTool
-    from core.agent.rag_manager import rag_manager
+    from core.agent.rag_manager import RagManager
     from core.tim_client import TimClient
     import concurrent.futures
 
+    rag = RagManager(data_root=str(tmp_path))
+
     bot_id = "default_assistant"
 
-    # 1. 验证 RunScriptSkillTool 对死循环/超时的防护
+    # 1. 验证 RunScriptSkillTool 对死循环/超时的真实隔离进程终止防护
+    monkeypatch.setattr(tools_module, "_SKILL_TIMEOUT_SECONDS", 0.3)
     temp_bot_manager.save_script_skill(
         bot_id=bot_id,
         name="infinite_loop_skill",
         description="测试超时",
-        code="import time\ntime.sleep(30)\n"
+        code="import time\ntime.sleep(5)\n"
     )
     runner = RunScriptSkillTool(bot_id, temp_bot_manager, TimClient())
-    with patch("concurrent.futures.ThreadPoolExecutor.submit") as mock_submit:
-        # 模拟超时
-        mock_future = MagicMock()
-        mock_future.result.side_effect = concurrent.futures.TimeoutError()
-        mock_submit.return_value = mock_future
-        res = runner.forward("infinite_loop_skill")
-        assert res["success"] is False
-        assert "超时" in res["error"]
+    res = runner.forward("infinite_loop_skill")
+    assert res["success"] is False
+    assert "超时" in res["error"]
 
     # 2. 验证 RAG 多线程并发文件锁
     def _concurrent_add(i):
-        return rag_manager.add_document(bot_id, f"doc_{i}.txt", f"这是测试文档内容 {i}".encode("utf-8"))
+        return rag.add_document(bot_id, f"doc_{i}.txt", f"这是测试文档内容 {i}".encode("utf-8"))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
         futures = [executor.submit(_concurrent_add, i) for i in range(5)]
         results = [f.result() for f in futures]
         assert len(results) == 5
 
-    docs = rag_manager.list_documents(bot_id)
+    docs = rag.list_documents(bot_id)
     assert len(docs) >= 5
 
 
@@ -1326,7 +1324,7 @@ def test_consent_gate_and_chat_export_api(temp_bot_manager):
         assert res_html.status_code == 200
         assert "text/html" in res_html.headers["content-type"]
         assert "<!DOCTYPE html>" in res_html.text
-        assert "TIM 智能体排障分析报告" in res_html.text
+        assert "TC Studio 智能体排障分析报告" in res_html.text
 
         # 2. 测试高危门禁触发审批与用户决策
         from core.agent.tools import CloudCallTool

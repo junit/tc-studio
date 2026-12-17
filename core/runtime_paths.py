@@ -51,12 +51,12 @@ def _safe_service_name(service: str | None) -> str:
 
 
 def catalog_filename(service: str) -> str:
-    """Map the application service id to its catalog filename."""
+    """Map the application service id to its catalog filename via service_registry."""
+    from .service_registry import get_service_descriptor
 
     service_name = _safe_service_name(service)
-    if service_name == "im":
-        service_name = "tim"
-    return f"{service_name}_full_catalog.json"
+    desc = get_service_descriptor(service_name)
+    return desc.catalog_filename or f"{service_name}_full_catalog.json"
 
 
 def runtime_catalog_path(service: str) -> Path:

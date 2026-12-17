@@ -1,5 +1,7 @@
 import { create } from 'zustand'
+import { getServiceMeta } from '@/lib/defaults'
 import { readTcStorage, removeTcStorage, writeTcStorage } from '@/lib/storage'
+import { extractApiError } from '@/lib/http'
 
 export interface ApiField {
   name: string
@@ -34,6 +36,7 @@ export interface ApiMeta {
   endpoint?: string
   doc_url: string
   description: string
+  is_high_risk?: boolean
   fields: ApiField[]
   sample_payload: Record<string, any>
 }
@@ -60,6 +63,8 @@ export interface CloudService {
   badgeColor: string
   docUrl?: string
   protocol?: 'rest' | 'api3'
+  default_version?: string
+  api_count?: number
 }
 
 export const DEFAULT_CLOUD_SERVICES: CloudService[] = [
@@ -170,7 +175,12 @@ interface ApiState {
   recentApiIds: string[]
   getRecentApis: () => ApiMeta[]
   getFrequentApis: () => ApiMeta[]
-  invokeSingleApi: (apiId: string, payload: Record<string, any>, dryRun?: boolean) => Promise<any>
+  invokeSingleApi: (
+    apiId: string,
+    payload: Record<string, any>,
+    dryRun?: boolean,
+    options?: { confirmHighRisk?: boolean; approvedHighRiskPaths?: string[] }
+  ) => Promise<any>
   clearTabInvokeHistory: (tabId: string) => void
   restoreTabInvokeHistory: (tabId: string, historyItem: InvokeHistoryItem, restorePayload?: boolean) => void
 }
@@ -241,73 +251,51 @@ export function smartMatchApi(api: ApiMeta, query: string): boolean {
 export function initializeFormData(api: ApiMeta): Record<string, any> {
   const result: Record<string, any> = { ...(api.sample_payload || {}) }
 
+type SampleExtractor = (sample: Record<string, any>) => any
+
+const SAMPLE_FIELD_EXTRACTORS: Record<string, SampleExtractor[]> = {
+  Text: [
+    (s) => s?.MsgBody?.[0]?.MsgContent?.Text,
+    (s) => s?.Content,
+  ],
+  content: [(s) => s?.MsgBody?.[0]?.MsgContent?.Text],
+  NewText: [(s) => s?.MsgBody?.[0]?.MsgContent?.Text],
+  Tags: [(s) => s?.UserTags?.[0]?.Tags],
+  Member_Accounts: [
+    (s) => (Array.isArray(s?.MemberList) ? s.MemberList.map((m: any) => m.Member_Account) : undefined),
+  ],
+  Nick: [(s) => s?.ProfileItem?.find?.((p: any) => p.Tag === 'Tag_Profile_IM_Nick')?.Value],
+  FaceUrl: [(s) => s?.ProfileItem?.find?.((p: any) => p.Tag === 'Tag_Profile_IM_Image')?.Value],
+  SelfSignature: [
+    (s) => s?.ProfileItem?.find?.((p: any) => p.Tag === 'Tag_Profile_IM_SelfSignature')?.Value,
+  ],
+  MsgSeq: [(s) => s?.MsgSeqList?.[0]?.MsgSeq],
+  Key: [(s) => s?.ExtensionList?.[0]?.Key],
+  Value: [(s) => s?.ExtensionList?.[0]?.Value],
+}
+
+function extractSampleFieldValue(sample: Record<string, any> | undefined, field: ApiField): any {
+  if (sample) {
+    const extractors = SAMPLE_FIELD_EXTRACTORS[field.name]
+    if (extractors) {
+      for (const extract of extractors) {
+        const value = extract(sample)
+        if (value !== undefined) return value
+      }
+    }
+  }
+  return field.default !== undefined && field.default !== null ? field.default : undefined
+}
+
   // 针对有定义 fields 的接口，根据 fields 进行字段智能补全与映射
   if (api.fields && api.fields.length > 0) {
     for (const f of api.fields) {
       if (result[f.name] !== undefined) {
         continue
       }
-      // 常见字段提取
-      if (
-        (f.name === 'Text' || f.name === 'content') &&
-        api.sample_payload?.MsgBody?.[0]?.MsgContent?.Text
-      ) {
-        result[f.name] = api.sample_payload.MsgBody[0].MsgContent.Text
-      } else if (
-        f.name === 'NewText' &&
-        api.sample_payload?.MsgBody?.[0]?.MsgContent?.Text
-      ) {
-        result[f.name] = api.sample_payload.MsgBody[0].MsgContent.Text
-      } else if (f.name === 'Text' && api.sample_payload?.Content) {
-        result[f.name] = api.sample_payload.Content
-      } else if (f.name === 'Tags' && api.sample_payload?.UserTags?.[0]?.Tags) {
-        result[f.name] = api.sample_payload.UserTags[0].Tags
-      } else if (
-        f.name === 'Member_Accounts' &&
-        Array.isArray(api.sample_payload?.MemberList)
-      ) {
-        result[f.name] = api.sample_payload.MemberList.map((m: any) => m.Member_Account)
-      } else if (
-        f.name === 'Nick' &&
-        Array.isArray(api.sample_payload?.ProfileItem)
-      ) {
-        const item = api.sample_payload.ProfileItem.find(
-          (p: any) => p.Tag === 'Tag_Profile_IM_Nick'
-        )
-        if (item) result[f.name] = item.Value
-      } else if (
-        f.name === 'FaceUrl' &&
-        Array.isArray(api.sample_payload?.ProfileItem)
-      ) {
-        const item = api.sample_payload.ProfileItem.find(
-          (p: any) => p.Tag === 'Tag_Profile_IM_Image'
-        )
-        if (item) result[f.name] = item.Value
-      } else if (
-        f.name === 'SelfSignature' &&
-        Array.isArray(api.sample_payload?.ProfileItem)
-      ) {
-        const item = api.sample_payload.ProfileItem.find(
-          (p: any) => p.Tag === 'Tag_Profile_IM_SelfSignature'
-        )
-        if (item) result[f.name] = item.Value
-      } else if (
-        f.name === 'MsgSeq' &&
-        Array.isArray(api.sample_payload?.MsgSeqList)
-      ) {
-        result[f.name] = api.sample_payload.MsgSeqList[0]?.MsgSeq
-      } else if (
-        f.name === 'Key' &&
-        Array.isArray(api.sample_payload?.ExtensionList)
-      ) {
-        result[f.name] = api.sample_payload.ExtensionList[0]?.Key
-      } else if (
-        f.name === 'Value' &&
-        Array.isArray(api.sample_payload?.ExtensionList)
-      ) {
-        result[f.name] = api.sample_payload.ExtensionList[0]?.Value
-      } else if (f.default !== undefined && f.default !== null) {
-        result[f.name] = f.default
+      const extracted = extractSampleFieldValue(api.sample_payload, f)
+      if (extracted !== undefined) {
+        result[f.name] = extracted
       }
     }
   }
@@ -480,15 +468,18 @@ export const useApiStore = create<ApiState>((set, get) => ({
         const merged: CloudService[] = json.data.map((srv: any) => {
           const fallback = DEFAULT_CLOUD_SERVICES.find((d) => d.id === srv.id)
           return {
+            ...getServiceMeta(DEFAULT_CLOUD_SERVICES, srv.id),
             id: srv.id,
             name: srv.name || fallback?.name || srv.id.toUpperCase(),
             shortName: srv.short_name || srv.shortName || fallback?.shortName || srv.name || srv.id.toUpperCase(),
             tag: srv.tag || fallback?.tag || srv.id.toUpperCase(),
             description: srv.description || fallback?.description || '',
-            iconName: (srv.icon_name || fallback?.iconName || (srv.id === 'live' ? 'video' : (srv.id === 'im' ? 'message' : 'cloud'))) as any,
-            badgeColor: srv.badge_color || fallback?.badgeColor || (srv.id === 'live' ? 'emerald' : 'blue'),
+            iconName: (srv.icon_name || fallback?.iconName || 'cloud') as any,
+            badgeColor: srv.badge_color || fallback?.badgeColor || 'purple',
             docUrl: srv.doc_url || fallback?.docUrl,
             protocol: srv.protocol || fallback?.protocol || (srv.id === 'im' ? 'rest' : 'api3'),
+            default_version: srv.default_version ?? fallback?.default_version ?? '',
+            api_count: typeof srv.api_count === 'number' ? srv.api_count : undefined,
           }
         })
         set({ cloudServices: merged })
@@ -519,11 +510,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
         savePersistedTabsState(tabs, nextActiveTabId)
       } else {
         const defaultApi =
-          serviceId === 'live'
-            ? apis.find((a) => (a.service_type || 'im') === 'live') || apis[0]
-            : apis.find((a) => a.api_id === 'c2c_send_msg') ||
-              apis.find((a) => (a.service_type || 'im') === 'im') ||
-              apis[0]
+          (serviceId === 'im' ? apis.find((a) => a.api_id === 'c2c_send_msg') : undefined) ||
+          apis.find((a) => (a.service_type || 'im') === serviceId) ||
+          apis[0]
         if (defaultApi) {
           const newTab = createTabFromApi(defaultApi)
           newTabs = [...tabs, newTab]
@@ -637,11 +626,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
         // 若无属于当前服务的打开标签页，为该服务新建核心默认 Tab
         if (!serviceActiveTab) {
           const defaultApi =
-            savedService === 'live'
-              ? apis.find((a) => (a.service_type || 'im') === 'live') || apis[0]
-              : apis.find((a) => a.api_id === 'c2c_send_msg') ||
-                apis.find((a) => (a.service_type || 'im') === 'im') ||
-                apis[0]
+            (savedService === 'im' ? apis.find((a) => a.api_id === 'c2c_send_msg') : undefined) ||
+            apis.find((a) => (a.service_type || 'im') === savedService) ||
+            apis[0]
           if (defaultApi) {
             serviceActiveTab = createTabFromApi(defaultApi)
             initialTabs.push(serviceActiveTab)
@@ -937,7 +924,12 @@ export const useApiStore = create<ApiState>((set, get) => ({
 
   togglePreviewMode: () => set((state) => ({ isPreviewMode: !state.isPreviewMode })),
 
-  invokeSingleApi: async (apiId: string, payload: Record<string, any>, dryRun?: boolean) => {
+  invokeSingleApi: async (
+    apiId: string,
+    payload: Record<string, any>,
+    dryRun?: boolean,
+    options?: { confirmHighRisk?: boolean; approvedHighRiskPaths?: string[] }
+  ) => {
     incrementApiCallCount(apiId)
     const isDry = dryRun !== undefined ? dryRun : get().isPreviewMode
     const { activeTabId } = get()
@@ -946,11 +938,36 @@ export const useApiStore = create<ApiState>((set, get) => ({
     }
     set({ isInvoking: true, invokeResponse: null })
     try {
+      const requestBody: Record<string, any> = { payload, dry_run: isDry }
+      if (options?.confirmHighRisk) {
+        requestBody.confirm_high_risk = true
+        requestBody.approved_high_risk_paths = options.approvedHighRiskPaths || [apiId]
+      }
       const res = await fetch(`/api/apis/${apiId}/invoke`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ payload, dry_run: isDry }),
+        body: JSON.stringify(requestBody),
       })
+      if (res.status === 428) {
+        const detail = await extractApiError(res, '该接口属于高危操作，请确认后执行。')
+        const confirmResult = {
+          status: 'confirmation_required',
+          requiresConfirmation: true,
+          httpStatus: 428,
+          detail,
+        }
+        if (activeTabId) {
+          get().updateTab(activeTabId, { isInvoking: false })
+        }
+        if (!activeTabId || get().activeTabId === activeTabId) {
+          set({ isInvoking: false })
+        }
+        return confirmResult
+      }
+      if (!res.ok) {
+        const errMessage = await extractApiError(res, `接口调用失败 (${res.status})`)
+        throw new Error(errMessage)
+      }
       const data = await res.json()
       const now = new Date()
       const timeStr =

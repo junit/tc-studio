@@ -10,7 +10,10 @@ import json
 import re
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any
+
+from .context_assembly import tokenize_for_relevance
 
 
 def clean_prompt_text(text: str) -> str:
@@ -33,141 +36,179 @@ def clean_prompt_text(text: str) -> str:
     return s
 
 
-def infer_suggested_prompts(
-    name: str, goal: str = "", base_prompt: str = ""
-) -> list[str]:
-    """根据智能体名称、目标与人格描述，智能生成 4 条具体可执行的专属业务指令/问题"""
-    primary_text = f"{name} {goal}".lower()
-    if "全能" in name or "default_assistant" in primary_text:
-        return [
-            "为我新建一个【社群风控官】智能体，负责敏感词检测与一键禁言",
-            "帮我新建一个【IM运维巡检官】智能体，专注排查高频报错与离线",
-            "结合腾讯云全量 API，为我分析当前系统核心接口清单",
-            "列出所有已入驻的智能体，并指挥相关智能体开展协作",
-        ]
-    if any(
-        k in primary_text
-        for k in [
-            "直播",
-            "推流",
-            "断流",
-            "流媒体",
-            "转码",
-            "录制",
-            "导播",
-            "数字人",
-            "live",
-            "stream",
-            "css",
-        ]
-    ):
-        return [
+@dataclass(frozen=True)
+class _BotDomainProfile:
+    slug: str
+    avatar: str
+    keywords: tuple[str, ...]
+    suggested_prompts: tuple[str, ...] = ()
+
+
+_DEFAULT_ASSISTANT_PROMPTS: tuple[str, ...] = (
+    "为我新建一个【社群风控官】智能体，负责敏感词检测与一键禁言",
+    "帮我新建一个【IM运维巡检官】智能体，专注排查高频报错与离线",
+    "结合腾讯云全量 API，为我分析当前系统核心接口清单",
+    "列出所有已入驻的智能体，并指挥相关智能体开展协作",
+)
+
+_BOT_DOMAIN_PROFILES: tuple[_BotDomainProfile, ...] = (
+    _BotDomainProfile(
+        slug="live",
+        avatar="🎥",
+        keywords=("直播", "推流", "拉流", "断流", "流媒体", "转码", "录制", "导播", "数字人", "视频", "live", "stream", "css"),
+        suggested_prompts=(
             "批量巡检在线直播流状态，筛选出推流码率或帧率异常的直播间",
             "生成一个测试房间的推流地址与带防盗链签名的播放链接",
             "对违规直播流执行紧急断流操作并查询断流历史记录",
             "查询当前已配置的转码模板与录制规则清单",
-        ]
-    if any(k in primary_text for k in ["投研", "投资", "研报", "金融", "证券"]):
-        return [
+        ),
+    ),
+    _BotDomainProfile(
+        slug="finance",
+        avatar="📊",
+        keywords=("投研", "投资", "研报", "金融", "证券"),
+        suggested_prompts=(
             "帮我排查投研群研报推送失败的具体原因",
             "批量把今日宏观研报分发到指定的三个投研群",
             "检查投研群成员权限与认证投顾名单匹配状态",
             "整理并归档本周研报分发记录并标出异常链路",
-        ]
-    if any(
-        k in primary_text
-        for k in [
-            "巡检",
-            "监控",
-            "健康",
-            "诊断",
-            "丢包",
-            "延时",
-            "inspector",
-            "monitor",
-        ]
-    ):
-        return [
+        ),
+    ),
+    _BotDomainProfile(
+        slug="inspector",
+        avatar="🔍",
+        keywords=("巡检", "排查", "监控", "检测", "诊断", "健康", "丢包", "延时", "inspector", "monitor"),
+        suggested_prompts=(
             "巡检今日重点大群消息流，标记丢包与延时异常并出报告",
             "扫描金融大群近一小时消息，列出延时超过阈值的会话",
             "排查重点群今日高峰期消息丢包原因并输出定位结论",
             "对比重点大群昨日与今日同时段消息到达率，标注异常",
-        ]
-    if any(
-        k in primary_text
-        for k in [
-            "风控",
-            "安全",
-            "拦截",
-            "黑名单",
-            "防护",
-            "违规",
-            "审核",
-            "security",
-            "risk",
-        ]
-    ):
-        return [
+        ),
+    ),
+    _BotDomainProfile(
+        slug="security",
+        avatar="🛡️",
+        keywords=("风控", "安全", "拦截", "黑名单", "防护", "违规", "审核", "security", "risk"),
+        suggested_prompts=(
             "检索全部与禁言和拉黑相关的 REST 接口与调用字段",
             "检查近期高频违规发言账号并批量加入全局黑名单",
             "编写脚本扫描活跃大群的敏感词拦截与风控记录",
             "请记住：以后的群禁言操作，默认都加上 3600 秒时长",
-        ]
-    if any(
-        k in primary_text for k in ["消息", "漫游", "撤回", "msg", "chat", "message"]
-    ):
-        return [
+        ),
+    ),
+    _BotDomainProfile(
+        slug="msg",
+        avatar="💬",
+        keywords=("消息", "漫游", "撤回", "聊天", "对话", "通知", "推送", "广播", "msg", "chat", "message"),
+        suggested_prompts=(
             "帮我排查用户单聊与群聊消息发送失败的具体原因",
             "核查某用户漫游消息记录缺失的接口同步链路",
             "编写脚本批量撤回指定群中违规或测试发送的消息",
             "配置 IM 消息撤回时效与管理员审计回调规范",
-        ]
-    if any(
-        k in primary_text
-        for k in [
-            "数据",
-            "统计",
-            "报表",
-            "对账",
-            "分析",
-            "活跃",
-            "data",
-            "stats",
-            "metrics",
-        ]
-    ):
-        return [
+        ),
+    ),
+    _BotDomainProfile(
+        slug="data",
+        avatar="📊",
+        keywords=("数据", "分析", "统计", "报表", "对账", "活跃", "data", "stats", "metrics"),
+        suggested_prompts=(
             "按天统计近 30 天群聊活跃度与消息总吞吐量",
             "分析近期进群、退群异常波动的群组排名与归因",
             "编写 Python 脚本拉取并清洗管理员消息审计数据",
             "输出当前最活跃的 Top 10 群组与成员分布清单",
-        ]
-    if any(
-        k in primary_text for k in ["群", "社群", "万人群", "讨论组", "成员", "group"]
-    ):
-        return [
+        ),
+    ),
+    _BotDomainProfile(
+        slug="group",
+        avatar="👥",
+        keywords=("群组", "社群", "万人群", "讨论组", "成员", "group"),
+        suggested_prompts=(
             "查看当前有哪些群组，并列出人数最多、最活跃的群 ID",
             "编写脚本批量查询群主离线超过 30 天的静默群",
             "调用群组接口批量拉取指定万人群的成员列表与禁言状态",
             "将经常使用的核心测试群 ID 记录在长期记忆中",
-        ]
-    if any(
-        k in primary_text
-        for k in ["运维", "压测", "性能", "系统", "高可用", "ops", "perf"]
-    ):
-        return [
+        ),
+    ),
+    _BotDomainProfile(
+        slug="ops",
+        avatar="⚡",
+        keywords=("运维", "压测", "性能", "系统", "高可用", "ops", "perf"),
+        suggested_prompts=(
             "编写压测脚本并发测试消息下发与回调响应延迟",
             "批量拉取所有群基础资料并导出为规范报表",
             "检查当前 AppKey 与管理员签名 UserSig 是否有效",
             "将高频运维排查脚本保存为专属技能以备后续调用",
-        ]
-    if any(k in primary_text for k in ["测试", "验证", "自动化", "回归", "test", "qa"]):
-        return [
+        ),
+    ),
+    _BotDomainProfile(
+        slug="test",
+        avatar="🧪",
+        keywords=("测试", "验证", "自动化", "回归", "test", "qa"),
+        suggested_prompts=(
             "编写自动化脚本验证单聊、群聊消息发送的连通性",
             "批量注册 10 个虚拟测试账号并加入测试群组",
             "模拟网络异常与接口超时并验证容错机制",
             "保存常用的测试用例流程为一个自动化执行技能",
-        ]
+        ),
+    ),
+    _BotDomainProfile(
+        slug="support",
+        avatar="🎧",
+        keywords=("客服", "答疑", "服务", "接待"),
+    ),
+    _BotDomainProfile(
+        slug="docs",
+        avatar="📚",
+        keywords=("文档", "知识", "帮助", "规范"),
+    ),
+)
+
+_PROFILE_TOKEN_SETS: tuple[tuple[_BotDomainProfile, set[str]], ...] = tuple(
+    (profile, tokenize_for_relevance(" ".join(profile.keywords)))
+    for profile in _BOT_DOMAIN_PROFILES
+)
+
+
+_GENERIC_DOMAIN_SLUGS = frozenset({"group", "support", "docs"})
+
+
+def _match_domain_profile(name: str, goal: str = "") -> _BotDomainProfile | None:
+    """Rank unified domain profiles using bilingual token overlap and name priority."""
+    name_lower = (name or "").strip().lower()
+    goal_lower = (goal or "").strip().lower()
+    text = f"{name_lower} {goal_lower}".strip()
+    if not text:
+        return None
+    query_tokens = tokenize_for_relevance(text)
+    if not query_tokens:
+        return None
+    best_profile: _BotDomainProfile | None = None
+    best_score = 0.0
+    for idx, (profile, profile_tokens) in enumerate(_PROFILE_TOKEN_SETS):
+        overlap = query_tokens & profile_tokens
+        if not overlap:
+            continue
+        name_hits = sum(1 for kw in profile.keywords if kw in name_lower)
+        goal_hits = sum(1 for kw in profile.keywords if kw in goal_lower)
+        exact_kw_score = name_hits * 5.0 + goal_hits * 2.0
+        specialty_bonus = 6.0 if (exact_kw_score > 0 and profile.slug not in _GENERIC_DOMAIN_SLUGS) else 0.0
+        token_score = sum(1.5 if len(tok) >= 2 else 0.2 for tok in overlap)
+        score = exact_kw_score + specialty_bonus + token_score - idx * 1e-4
+        if score > best_score and (exact_kw_score > 0 or any(len(tok) >= 2 for tok in overlap)):
+            best_score = score
+            best_profile = profile
+    return best_profile
+
+
+def infer_suggested_prompts(
+    name: str, goal: str = "", base_prompt: str = "", *, is_default: bool = False
+) -> list[str]:
+    """根据智能体名称、目标与人格描述，智能生成 4 条具体可执行的专属业务指令/问题"""
+    if is_default or "全能" in name:
+        return list(_DEFAULT_ASSISTANT_PROMPTS)
+    profile = _match_domain_profile(name, goal)
+    if profile and profile.suggested_prompts:
+        return list(profile.suggested_prompts)
     # 通用兜底
     return [
         f"结合腾讯云多业务全量 API，为我分析【{name}】的核心接口清单",
@@ -190,36 +231,47 @@ def generate_bot_suggested_prompts(
 
     # 尝试通过大模型生成
     llm_cfg = manager.get_llm_config()
-    if (llm_cfg.api_key or llm_cfg.provider == "ollama") and llm_cfg.model_name:
+    from core.agent.providers import resolve_provider_connection
+
+    _prov, api_base, resolved_model, resolved_key = resolve_provider_connection(
+        llm_cfg.provider, llm_cfg.base_url, llm_cfg.model_name, llm_cfg.api_key
+    )
+    if resolved_key and resolved_model:
         try:
             from smolagents import OpenAIServerModel
+            from core.agent.model_url_guard import (
+                create_guarded_httpx_client,
+                validate_model_base_url,
+            )
+            import httpx2
 
-            api_base = llm_cfg.base_url.rstrip("/") if llm_cfg.base_url else None
-            if (
-                llm_cfg.provider == "ollama"
-                and api_base
-                and not api_base.endswith("/v1")
-            ):
-                api_base = f"{api_base}/v1"
             if api_base:
-                from core.agent.model_url_guard import validate_model_base_url
-
                 api_base = validate_model_base_url(api_base)
+
+            http_client = create_guarded_httpx_client(
+                timeout=httpx2.Timeout(30.0, connect=5.0),
+            )
             model = OpenAIServerModel(
-                model_id=llm_cfg.model_name,
+                model_id=resolved_model,
                 api_base=api_base,
-                api_key=llm_cfg.api_key or "ollama",
+                api_key=resolved_key,
                 temperature=0.4,
+                client_kwargs={"http_client": http_client, "max_retries": 0},
             )
-            system_task = (
-                f"你是一个智能体推荐指令生成专家。\n"
-                f"当前智能体：【{bot.name}】\n"
-                f"职责定位与人设：【{bot.description or bot.base_prompt[:120]}】\n"
-                f"请根据该智能体的人设定位与职责范围，生成 4 条用户最可能对它提出的典型业务指令或高价值问题。"
-                f"要求：紧扣该智能体的人格特征与专业职责，指令具体可执行，每条15~30字，不要泛泛而谈，具有明确的代入感与实用性。\n"
-                f'请仅以 JSON 数组格式返回，例如 ["指令1", "指令2", "指令3", "指令4"]，禁止包含 markdown 代码块或任何其他内容。'
-            )
-            resp = model([{"role": "user", "content": system_task}])
+            try:
+                system_task = (
+                    f"你是一个智能体推荐指令生成专家。\n"
+                    f"当前智能体：【{bot.name}】\n"
+                    f"职责定位与人设：【{bot.description or bot.base_prompt[:120]}】\n"
+                    f"请根据该智能体的人设定位与职责范围，生成 4 条用户最可能对它提出的典型业务指令或高价值问题。"
+                    f"要求：紧扣该智能体的人格特征与专业职责，指令具体可执行，每条15~30字，不要泛泛而谈，具有明确的代入感与实用性。\n"
+                    f'请仅以 JSON 数组格式返回，例如 ["指令1", "指令2", "指令3", "指令4"]，禁止包含 markdown 代码块或任何其他内容。'
+                )
+                resp = model([{"role": "user", "content": system_task}])
+            finally:
+                model_client = getattr(model, "client", None)
+                if model_client is not None and hasattr(model_client, "close"):
+                    model_client.close()
             raw_text = ""
             if hasattr(resp, "content") and resp.content:
                 raw_text = str(resp.content).strip()
@@ -257,63 +309,15 @@ def generate_bot_profile(manager, name: str, goal: str = "") -> dict[str, Any]:
     clean_name = name.strip() or "自定义助手"
     clean_goal = goal.strip() or f"协助管理与排查【{clean_name}】相关的腾讯云业务需求"
 
-    # 1. 智能推断 Emoji 头像
-    avatar = "🤖"
-    kw_map = [
-        (
-            [
-                "直播",
-                "推流",
-                "拉流",
-                "流媒体",
-                "转码",
-                "录制",
-                "导播",
-                "数字人",
-                "视频",
-                "live",
-                "stream",
-            ],
-            "🎥",
-        ),
-        (["风控", "安全", "拦截", "黑名单", "防护", "违规", "审核"], "🛡️"),
-        (["巡检", "排查", "监控", "检测", "诊断", "健康"], "🔍"),
-        (["群", "社群", "讨论组", "万人群", "成员"], "👥"),
-        (["消息", "聊天", "对话", "通知", "推送", "广播", "撤回"], "💬"),
-        (["数据", "分析", "统计", "报表", "对账", "活跃"], "📊"),
-        (["运维", "压测", "性能", "系统", "高可用"], "⚡"),
-        (["测试", "验证", "自动化", "回归"], "🧪"),
-        (["客服", "答疑", "服务", "接待"], "🎧"),
-        (["文档", "知识", "帮助", "规范"], "📚"),
-    ]
-    combined_text = f"{clean_name} {clean_goal}".lower()
-    for keywords, emoji in kw_map:
-        if any(k in combined_text for k in keywords):
-            avatar = emoji
-            break
-
-    # 2. 生成合法的英文字符 ID
+    # 1 & 2. 统一通过领域分词画像推断 Emoji 头像与英文 ID 前缀
+    matched_profile = _match_domain_profile(clean_name, clean_goal)
+    avatar = matched_profile.avatar if matched_profile else "🤖"
+    slug_prefix = (
+        matched_profile.slug
+        if matched_profile and matched_profile.slug not in {"finance", "support", "docs"}
+        else "bot"
+    )
     timestamp_suffix = str(int(time.time()))[-4:]
-    # 英文词根提取
-    slug_prefix = "bot"
-    if any(
-        k in combined_text for k in ["直播", "推流", "拉流", "live", "stream", "css"]
-    ):
-        slug_prefix = "live"
-    elif any(k in combined_text for k in ["风控", "安全", "security", "risk"]):
-        slug_prefix = "security"
-    elif any(k in combined_text for k in ["巡检", "监控", "inspector", "monitor"]):
-        slug_prefix = "inspector"
-    elif any(k in combined_text for k in ["群", "group"]):
-        slug_prefix = "group"
-    elif any(k in combined_text for k in ["消息", "msg", "message"]):
-        slug_prefix = "msg"
-    elif any(k in combined_text for k in ["数据", "统计", "data", "stats"]):
-        slug_prefix = "data"
-    elif any(k in combined_text for k in ["运维", "ops"]):
-        slug_prefix = "ops"
-    elif any(k in combined_text for k in ["测试", "test"]):
-        slug_prefix = "test"
     auto_id = f"bot_{slug_prefix}_{timestamp_suffix}"
 
     # 3. 生成专业精准的 System Prompt
@@ -334,37 +338,48 @@ def generate_bot_profile(manager, name: str, goal: str = "") -> dict[str, Any]:
 
     # 5. 已配置模型时尝试丰富结果；测试通过替身模型覆盖相同路径。
     llm_cfg = manager.get_llm_config()
-    if (llm_cfg.api_key or llm_cfg.provider == "ollama") and llm_cfg.model_name:
+    from core.agent.providers import resolve_provider_connection
+
+    _prov, api_base, resolved_model, resolved_key = resolve_provider_connection(
+        llm_cfg.provider, llm_cfg.base_url, llm_cfg.model_name, llm_cfg.api_key
+    )
+    if resolved_key and resolved_model:
         try:
             from smolagents import OpenAIServerModel
+            from core.agent.model_url_guard import (
+                create_guarded_httpx_client,
+                validate_model_base_url,
+            )
+            import httpx2
 
-            api_base = llm_cfg.base_url.rstrip("/") if llm_cfg.base_url else None
-            if (
-                llm_cfg.provider == "ollama"
-                and api_base
-                and not api_base.endswith("/v1")
-            ):
-                api_base = f"{api_base}/v1"
             if api_base:
-                from core.agent.model_url_guard import validate_model_base_url
-
                 api_base = validate_model_base_url(api_base)
+
+            http_client = create_guarded_httpx_client(
+                timeout=httpx2.Timeout(30.0, connect=5.0),
+            )
             model = OpenAIServerModel(
-                model_id=llm_cfg.model_name,
+                model_id=resolved_model,
                 api_base=api_base,
-                api_key=llm_cfg.api_key or "ollama",
+                api_key=resolved_key,
                 temperature=0.3,
+                client_kwargs={"http_client": http_client, "max_retries": 0},
             )
-            system_task = (
-                f"用户正在腾讯云多业务控制台 Studio 中创建名为【{clean_name}】的专属智能体。\n"
-                f"用户的职责目标设定是：【{clean_goal}】。\n"
-                f"请以 JSON 格式输出，不要包含任何 markdown 代码块标识（纯 JSON 文本）：\n"
-                f"{{\n"
-                f'  "base_prompt": "约 200 字专属 System Prompt 正文，体现专业严谨人设，结合腾讯云多业务全量 API、Python 沙箱执行能力、自主技能沉淀与准则自我增强机制",\n'
-                f'  "suggested_prompts": ["4条用户最可能对该智能体提出的典型业务指令或问题，紧扣其人设定位，每条15~35字"]\n'
-                f"}}\n"
-            )
-            resp = model([{"role": "user", "content": system_task}])
+            try:
+                system_task = (
+                    f"用户正在腾讯云多业务控制台 Studio 中创建名为【{clean_name}】的专属智能体。\n"
+                    f"用户的职责目标设定是：【{clean_goal}】。\n"
+                    f"请以 JSON 格式输出，不要包含任何 markdown 代码块标识（纯 JSON 文本）：\n"
+                    f"{{\n"
+                    f'  "base_prompt": "约 200 字专属 System Prompt 正文，体现专业严谨人设，结合腾讯云多业务全量 API、Python 沙箱执行能力、自主技能沉淀与准则自我增强机制",\n'
+                    f'  "suggested_prompts": ["4条用户最可能对该智能体提出的典型业务指令或问题，紧扣其人设定位，每条15~35字"]\n'
+                    f"}}\n"
+                )
+                resp = model([{"role": "user", "content": system_task}])
+            finally:
+                model_client = getattr(model, "client", None)
+                if model_client is not None and hasattr(model_client, "close"):
+                    model_client.close()
             # 关键修复：从 smolagents ChatMessage 对象提取 content 字符串，绝不可直接 str(resp)！
             raw_text = ""
             if hasattr(resp, "content") and resp.content:

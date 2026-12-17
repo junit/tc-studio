@@ -271,7 +271,10 @@ class ExtensionService:
         asset = self.store.get_asset(scope, asset_id)
         if asset["kind"] != "skill_package" or asset["version"] != expected_version:
             raise ExtensionConflict("技能包已改版，请重新载入")
-        current = self.store.list_versions(scope, asset_id)[0]
+        versions = self.store.list_versions(scope, asset_id)
+        if not versions:
+            raise ExtensionNotFound("技能包版本不存在")
+        current = versions[0]
         files = {path: self.blobs.read(current["digest"], current["manifest"], path)
                  for path in current["manifest"]["files"]}
         from .bundles import rename_skill_markdown

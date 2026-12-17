@@ -231,9 +231,9 @@ def _reserve_idempotency(
                         task_id, issuer, tenant_id, owner_subject, api_id,
                         status, current_index, total, success_count,
                         failed_count, dry_run, request_hash, items_json,
-                        environment_id, created_at, updated_at
+                        environment_id, delay_sec, created_at, updated_at
                     ) VALUES (
-                        ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?
                     )
                     """,
                     (
@@ -248,6 +248,7 @@ def _reserve_idempotency(
                         str(existing["request_hash"]),
                         items_json,
                         environment_id,
+                        float(existing["delay_sec"]),
                         float(existing["created_at"]),
                         now,
                     ),
@@ -285,9 +286,10 @@ def _reserve_idempotency(
             INSERT INTO batch_tasks (
                 task_id, issuer, tenant_id, owner_subject, api_id, status,
                 current_index, total, success_count, failed_count, dry_run,
-                request_hash, items_json, environment_id, created_at, updated_at
+                request_hash, items_json, environment_id, delay_sec,
+                created_at, updated_at
             ) VALUES (
-                ?, ?, ?, ?, ?, 'RESERVED', 0, ?, 0, 0, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, 'RESERVED', 0, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?
             )
             """,
             (
@@ -301,6 +303,7 @@ def _reserve_idempotency(
                 request_hash,
                 items_json,
                 environment_id,
+                float(delay_sec),
                 now,
                 now,
             ),
@@ -459,6 +462,7 @@ def delete_history_item(task_id: str) -> bool:
     durable_record = store.get_batch_task(
         task_id,
         reconcile_expired=False,
+        include_items=False,
     )
     if durable_record is None:
         return False
@@ -472,20 +476,17 @@ def delete_history_item(task_id: str) -> bool:
     return True
 
 
-def clear_history() -> bool:
+def clear_history(
+    *,
+    issuer: str | None = None,
+    tenant_id: str | None = None,
+) -> bool:
     store = SqliteTaskStore(IDEMPOTENCY_DB_PATH)
     try:
-        durable_rows = store.list_batch_tasks(
-            include_all=True,
-            limit=100_000,
+        terminal_ids = store.delete_all_batch_tasks_scoped(
+            issuer=issuer,
+            tenant_id=tenant_id,
         )
-        terminal_ids = {
-            str(row.get("task_id"))
-            for row in durable_rows
-            if row.get("task_id")
-            and str(row.get("status") or "").upper() in BATCH_TERMINAL_STATUSES
-        }
-        store.delete_all_batch_tasks()
     except Exception as exc:
         print(f"[WARN] Failed to clear terminal batch history: {exc}")
         return False
@@ -493,8 +494,9 @@ def clear_history() -> bool:
     for task_id in terminal_ids:
         with suppress(OSError):
             os.remove(task_results_path(task_id))
-    with suppress(OSError):
-        os.rmdir(RESULTS_DIR)
+    if issuer is None and tenant_id is None:
+        with suppress(OSError):
+            os.rmdir(RESULTS_DIR)
     return True
 
 def task_results_path(task_id: str) -> str:
@@ -513,11 +515,7 @@ def cleanup_orphan_task_results(max_age_seconds: int = ORPHAN_RESULTS_MAX_AGE_SE
         return 0
     try:
         store = SqliteTaskStore(IDEMPOTENCY_DB_PATH)
-        valid_ids = {
-            str(row.get("task_id"))
-            for row in store.list_batch_tasks(include_all=True, limit=100_000)
-            if isinstance(row, dict) and row.get("task_id")
-        }
+        valid_ids = set(store.list_batch_task_ids())
     except Exception:
         # Fail closed on DB read failure: never delete files when valid IDs are unknown.
         return 0
@@ -922,7 +920,7 @@ class BatchTask:
     def refresh_from_store(self) -> dict[str, Any] | None:
         if self._store is None:
             return None
-        record = self._store.get_batch_task(self.task_id)
+        record = self._store.get_batch_task(self.task_id, include_items=False)
         if record is None:
             return None
         with self._lock:
@@ -1024,7 +1022,14 @@ class BatchTask:
                 callback = self._finalize_callback
         if self._store is not None:
             with suppress(Exception):
-                self._store.request_control(self.task_id, "stop")
+                existing_result = task_results_path(self.task_id)
+                self._store.request_control(
+                    self.task_id,
+                    "stop",
+                    result_location=(
+                        existing_result if os.path.isfile(existing_result) else None
+                    ),
+                )
         if callback:
             callback()
 
@@ -1107,8 +1112,16 @@ class TaskRunner:
                 ]
                 for key in completed_keys[: len(self.tasks) - MAX_CACHED_TASKS + 1]:
                     self.tasks.pop(key, None)
-                if len(self.tasks) >= MAX_CACHED_TASKS:
-                    raise ValueError("批处理任务缓存已满，请等待现有任务结束")
+            if len(self.tasks) >= MAX_CACHED_TASKS:
+                foreign_keys = [
+                    key
+                    for key, cached in self.tasks.items()
+                    if cached.replay_only or not cached._local_execution
+                ]
+                for key in foreign_keys[: len(self.tasks) - MAX_CACHED_TASKS + 1]:
+                    self.tasks.pop(key, None)
+            if len(self.tasks) >= MAX_CACHED_TASKS:
+                raise ValueError("批处理任务缓存已满，请等待现有任务结束")
             self.tasks[task.task_id] = task
 
     def _hydrate_task(
@@ -1119,32 +1132,46 @@ class TaskRunner:
         replay_only: bool | None = None,
     ) -> BatchTask:
         status = str(record.get("status") or "UNKNOWN")
+        is_replay_only = (
+            status
+            in {
+                "RUNNING",
+                "PAUSED",
+                "COMPLETED",
+                "FAILED",
+                "CANCELLED",
+                "UNKNOWN",
+            }
+            if replay_only is None
+            else replay_only
+        )
         items = self._decode_task_items(record.get("items_json"))
-        config_snapshot = load_config()
+        from .config import load_config_for_env
+
+        try:
+            config_snapshot = load_config_for_env(record.get("environment_id"))
+        except RuntimeError:
+            if not is_replay_only:
+                raise
+            config_snapshot = {}
+        recorded_delay = record.get("delay_sec")
+        effective_delay = (
+            float(recorded_delay)
+            if recorded_delay is not None
+            else float(config_snapshot.get("delay_sec", 0.05))
+        )
         task = BatchTask(
             task_id=str(record["task_id"]),
             api_id=str(record["api_id"]),
             items=items,
-            delay_sec=float(config_snapshot.get("delay_sec", 0.05)),
+            delay_sec=effective_delay,
             dry_run=bool(record.get("dry_run")),
             config_snapshot=dict(config_snapshot),
             owner_id=record.get("owner_subject") or None,
             issuer=record.get("issuer") or "",
             tenant_id=record.get("tenant_id") or "",
             idempotent_replay=idempotent_replay,
-            replay_only=(
-                status
-                in {
-                    "RUNNING",
-                    "PAUSED",
-                    "COMPLETED",
-                    "FAILED",
-                    "CANCELLED",
-                    "UNKNOWN",
-                }
-                if replay_only is None
-                else replay_only
-            ),
+            replay_only=is_replay_only,
             database_path_override=IDEMPOTENCY_DB_PATH,
             environment_id=record.get("environment_id"),
         )
@@ -1243,8 +1270,10 @@ class TaskRunner:
         self._maybe_cleanup_orphan_results()
         self._maybe_cleanup_expired_idempotency()
         api_meta = registry.get_api(api_id)
-        if not dry_run and api_meta and is_high_risk_api(api_id, api_meta) and not allow_high_risk:
-            raise ValueError("高危批处理接口必须经过显式确认")
+        if not dry_run and api_meta:
+            from .agent.risk import get_configured_high_risk_keywords
+            if is_high_risk_api(api_id, api_meta, keywords=get_configured_high_risk_keywords()) and not allow_high_risk:
+                raise ValueError("高危批处理接口必须经过显式确认")
 
         cfg = load_config()
         if delay_sec is None:
@@ -1349,6 +1378,7 @@ class TaskRunner:
                         "request_hash": request_hash,
                         "items_json": items_json,
                         "environment_id": str(cfg.get("active_env_id") or ""),
+                        "delay_sec": float(delay_sec),
                     }
                 )
                 if not created:
@@ -1389,7 +1419,7 @@ class TaskRunner:
         return task
 
     def get_task_record(self, task_id: str) -> dict[str, Any] | None:
-        return self._store().get_batch_task(task_id)
+        return self._store().get_batch_task(task_id, include_items=False)
 
     def list_task_events(
         self,
@@ -1406,7 +1436,16 @@ class TaskRunner:
 
     def control_task(self, task_id: str, action: str) -> dict[str, Any] | None:
         """Apply a durable control command and wake a local worker if present."""
-        record = self._store().request_control(task_id, action)
+        result_location = None
+        if action == "stop":
+            candidate = task_results_path(task_id)
+            if os.path.isfile(candidate):
+                result_location = candidate
+        record = self._store().request_control(
+            task_id,
+            action,
+            result_location=result_location,
+        )
         local = self.tasks.get(task_id)
         if local is None or record is None:
             return record
@@ -1546,6 +1585,14 @@ class TaskRunner:
             except Exception as exc:
                 print(f"[WARN] Failed to persist batch terminal state: {exc}")
             if not terminal_written:
+                if (
+                    final_status in {"CANCELLED", "UNKNOWN"}
+                    and persisted_result_path is not None
+                ):
+                    with suppress(Exception):
+                        task._store.attach_result_location(
+                            task.task_id, persisted_result_path
+                        )
                 # A remote stop, lease expiry, or another terminal writer may
                 # have won the race after the local refresh above. Re-read the
                 # durable row and align the local event/history with it rather
@@ -1674,11 +1721,22 @@ class TaskRunner:
                 task.refresh_from_store()
                 if task._stop_event.is_set():
                     break
-                while not task._pause_event.wait(timeout=0.1):
-                    task.refresh_from_store()
-                    task.heartbeat()
+                last_pause_refresh = time.monotonic()
+                last_pause_heartbeat = time.monotonic()
+                while not task._pause_event.wait(timeout=0.25):
                     if task._stop_event.is_set():
                         break
+                    now_mono = time.monotonic()
+                    if now_mono - last_pause_refresh >= 1.0:
+                        task.refresh_from_store()
+                        last_pause_refresh = now_mono
+                    if task._stop_event.is_set():
+                        break
+                    if now_mono - last_pause_heartbeat >= max(
+                        2.0, BATCH_TASK_LEASE_SECONDS / 3
+                    ):
+                        task.heartbeat()
+                        last_pause_heartbeat = now_mono
                 if task._stop_event.is_set():
                     break
                 task.current = idx

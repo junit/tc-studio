@@ -9,6 +9,8 @@ import zipfile
 
 import pytest
 
+pytestmark = pytest.mark.slow
+
 from core.extensions.build_specs import (
     BuildRequest,
     PackageBuild,

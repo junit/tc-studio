@@ -528,13 +528,22 @@ class DocSyncManager:
             "cancel_requested": False,
         }
 
-    def get_status(self) -> dict[str, Any]:
+    def get_status(
+        self,
+        *,
+        owner_id: str | None = None,
+        issuer: str = "",
+        tenant_id: str = "",
+        is_admin: bool | None = None,
+    ) -> dict[str, Any]:
+        resolved_owner = self._owner_id if owner_id is None else owner_id
+        resolved_admin = bool(is_admin) if is_admin is not None else (owner_id is None and not issuer and not tenant_id)
         durable = self._task_manager.get_status(
             self.KIND,
-            owner_id=None,
-            issuer="",
-            tenant_id="",
-            is_admin=True,
+            owner_id=resolved_owner,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            is_admin=resolved_admin,
         )
         if not durable.get("task_id"):
             return self._empty_status()
@@ -623,8 +632,12 @@ class DocSyncManager:
                 {"code": "90001", "description": "请求频率超限 (触发 QPS 限制)", "solution": "降低调用速率或联系腾讯云提频"},
             ]
         else:
+            from .service_registry import default_version_for_service
+
             action_name = api_meta.get("action") or api_meta.get("command") or ""
-            version_val = api_meta.get("version", "2018-08-01")
+            version_val = api_meta.get("version") or default_version_for_service(
+                api_meta.get("service_name") or api_meta.get("service_type")
+            )
             default_url_params = [
                 {"name": "X-TC-Action", "description": f"接口 Action 名称 (如 {action_name})"},
                 {"name": "X-TC-Version", "description": f"接口版本号 (如 {version_val})"},
@@ -685,6 +698,11 @@ class DocSyncManager:
         apis_list: list[dict],
         force: bool = False,
         mode: str = "auto",
+        *,
+        owner_id: str | None = None,
+        issuer: str = "",
+        tenant_id: str = "",
+        is_admin: bool | None = None,
     ) -> dict:
         total_items = len(apis_list)
         initial_progress: dict[str, Any] = {
@@ -807,37 +825,67 @@ class DocSyncManager:
 
             return operation
 
+        resolved_owner = self._owner_id if owner_id is None else owner_id
+        resolved_admin = bool(is_admin) if is_admin is not None else (owner_id is None and not issuer and not tenant_id)
         result = self._task_manager.start(
             self.KIND,
             lambda: None,
             operation_factory=operation_factory,
             initial_progress=initial_progress,
-            owner_id=self._owner_id,
-            issuer="",
-            tenant_id="",
-            is_admin=True,
+            owner_id=resolved_owner,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            is_admin=resolved_admin,
         )
-        result["sync_status"] = self.get_status()
+        result["sync_status"] = self.get_status(
+            owner_id=resolved_owner,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            is_admin=resolved_admin,
+        )
         if result.get("status") == "started":
             result["message"] = f"已启动 {total_items} 项文档异步后台同步任务"
         elif result.get("status") == "already_running":
             result["message"] = "批量同步任务正在后台运行中"
         return result
 
-    def cancel_batch_sync(self) -> dict:
+    def cancel_batch_sync(
+        self,
+        *,
+        owner_id: str | None = None,
+        issuer: str = "",
+        tenant_id: str = "",
+        is_admin: bool | None = None,
+    ) -> dict:
+        resolved_owner = self._owner_id if owner_id is None else owner_id
+        resolved_admin = bool(is_admin) if is_admin is not None else (owner_id is None and not issuer and not tenant_id)
         result = self._task_manager.cancel(
             self.KIND,
-            owner_id=self._owner_id,
-            issuer="",
-            tenant_id="",
-            is_admin=True,
+            owner_id=resolved_owner,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            is_admin=resolved_admin,
         )
-        result["sync_status"] = self.get_status()
+        result["sync_status"] = self.get_status(
+            owner_id=resolved_owner,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            is_admin=resolved_admin,
+        )
         return result
 
-    def get_summary(self, apis_list: list[dict]) -> dict:
+    def get_summary(
+        self,
+        apis_list: list[dict],
+        *,
+        owner_id: str | None = None,
+        issuer: str = "",
+        tenant_id: str = "",
+        is_admin: bool | None = None,
+    ) -> dict:
         total = len(apis_list)
         synced_count = 0
+        synced_api_ids: list[str] = []
         last_sync_time = None
 
         for item in apis_list:
@@ -845,6 +893,9 @@ class DocSyncManager:
             existing_path = get_existing_doc_path(doc_id) if doc_id else None
             if existing_path:
                 synced_count += 1
+                api_id = item.get("api_id")
+                if api_id:
+                    synced_api_ids.append(str(api_id))
                 try:
                     mtime = datetime.fromtimestamp(
                         os.path.getmtime(existing_path),
@@ -861,8 +912,14 @@ class DocSyncManager:
             "synced_count": synced_count,
             "not_synced_count": max(0, total - synced_count),
             "synced_percent": int((synced_count / total) * 100) if total > 0 else 0,
+            "synced_api_ids": synced_api_ids,
             "last_sync_time": last_sync_time,
-            "is_running": self.get_status()["is_running"],
+            "is_running": self.get_status(
+                owner_id=owner_id,
+                issuer=issuer,
+                tenant_id=tenant_id,
+                is_admin=is_admin,
+            )["is_running"],
         }
 
 doc_sync_manager = DocSyncManager()

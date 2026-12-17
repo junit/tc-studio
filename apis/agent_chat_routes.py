@@ -7,8 +7,10 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from core.agent.commands import command_catalog, resolve_command
+from core.agent.durable_approvals import SqliteDurableApprovalStore, to_card_view
 from core.agent.questions import QuestionValidationError, resolve_question_followup
 from core.agent.run_manager import MAX_EVENTS_PER_RUN, AgentRun
 from core.auth import CurrentUser, current_user, require_operator
@@ -192,53 +194,57 @@ async def chat_with_bot_stream(
         raw_attachments.append(item)
     raw_attachments = raw_attachments or None
 
-    with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
-        if payload.question_followup:
-            if agent_dependencies.agent_run_manager.get_active_run(
-                bot_id,
-                user.subject,
-                user.issuer,
-                user.tenant_id,
-            ):
-                raise HTTPException(status_code=409, detail="请等待当前运行结束后补答")
-            try:
-                message, followup, recorded_command = resolve_question_followup(
-                    agent_dependencies.bot_manager.get_history(
-                        bot_id,
-                        limit=1,
-                        user_id=user.subject,
-                    ),
-                    payload.question_followup.model_dump(),
-                )
-            except QuestionValidationError as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from None
-            except ValueError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from None
-            command = (
-                _resolve_chat_command(
+    def _prepare_and_start_run() -> AgentRun:
+        nonlocal message, followup, command
+        with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+            if payload.question_followup:
+                if agent_dependencies.agent_run_manager.get_active_run(
                     bot_id,
-                    message,
-                    recorded_command,
-                    replay=True,
+                    user.subject,
+                    user.issuer,
+                    user.tenant_id,
+                ):
+                    raise HTTPException(status_code=409, detail="请等待当前运行结束后补答")
+                try:
+                    message, followup, recorded_command = resolve_question_followup(
+                        agent_dependencies.bot_manager.get_history(
+                            bot_id,
+                            limit=1,
+                            user_id=user.subject,
+                        ),
+                        payload.question_followup.model_dump(),
+                    )
+                except QuestionValidationError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from None
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from None
+                command = (
+                    _resolve_chat_command(
+                        bot_id,
+                        message,
+                        recorded_command,
+                        replay=True,
+                    )
+                    if recorded_command
+                    else None
                 )
-                if recorded_command
-                else None
+            return agent_dependencies.agent_run_manager.start_run(
+                bot_id=bot_id,
+                user_message=message,
+                engine=agent_dependencies.agent_engine,
+                bot_manager=agent_dependencies.bot_manager,
+                client_msg_id=payload.client_msg_id,
+                attachments=raw_attachments,
+                user_id=user.subject,
+                is_admin=user.is_admin,
+                is_operator=user.is_operator,
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+                **({"command": command} if command else {}),
+                **({"question_followup": followup} if followup else {}),
             )
-        run = agent_dependencies.agent_run_manager.start_run(
-            bot_id=bot_id,
-            user_message=message,
-            engine=agent_dependencies.agent_engine,
-            bot_manager=agent_dependencies.bot_manager,
-            client_msg_id=payload.client_msg_id,
-            attachments=raw_attachments,
-            user_id=user.subject,
-            is_admin=user.is_admin,
-            is_operator=user.is_operator,
-            issuer=user.issuer,
-            tenant_id=user.tenant_id,
-            **({"command": command} if command else {}),
-            **({"question_followup": followup} if followup else {}),
-        )
+
+    run = await run_in_threadpool(_prepare_and_start_run)
     return _stream_run_sse(run)
 
 
@@ -255,56 +261,59 @@ async def regenerate_bot_stream(
     if not bot:
         raise HTTPException(status_code=404, detail="智能体不存在")
 
-    with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
-        last_user = agent_dependencies.bot_manager.get_last_user_message(
-            bot_id,
-            user_id=user.subject,
-        )
-        if not last_user:
-            raise HTTPException(status_code=400, detail="当前暂无用户历史消息，无法重新生成")
-
-        recorded_command = last_user.get("metadata", {}).get("command")
-        command = (
-            _resolve_chat_command(
+    def _prepare_and_regenerate_run() -> AgentRun:
+        with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+            last_user = agent_dependencies.bot_manager.get_last_user_message(
                 bot_id,
-                last_user.get("content", ""),
-                recorded_command,
-                replay=True,
+                user_id=user.subject,
             )
-            if recorded_command
-            else None
-        )
-        agent_dependencies.agent_run_manager.stop_run(
-            bot_id,
-            user.subject,
-            user.issuer,
-            user.tenant_id,
-        )
-        agent_dependencies.bot_manager.pop_last_assistant_message(
-            bot_id,
-            user_id=user.subject,
-        )
+            if not last_user:
+                raise HTTPException(status_code=400, detail="当前暂无用户历史消息，无法重新生成")
 
-        attachments = last_user.get("metadata", {}).get("attachments")
-        run = agent_dependencies.agent_run_manager.start_run(
-            bot_id=bot_id,
-            user_message=last_user.get("content", ""),
-            engine=agent_dependencies.agent_engine,
-            bot_manager=agent_dependencies.bot_manager,
-            attachments=attachments,
-            skip_user_append=True,
-            user_id=user.subject,
-            is_admin=user.is_admin,
-            is_operator=user.is_operator,
-            issuer=user.issuer,
-            tenant_id=user.tenant_id,
-            **({"command": command} if command else {}),
-            **(
-                {"question_followup": last_user["metadata"]["question_followup"]}
-                if last_user.get("metadata", {}).get("question_followup")
-                else {}
-            ),
-        )
+            recorded_command = last_user.get("metadata", {}).get("command")
+            command = (
+                _resolve_chat_command(
+                    bot_id,
+                    last_user.get("content", ""),
+                    recorded_command,
+                    replay=True,
+                )
+                if recorded_command
+                else None
+            )
+            agent_dependencies.agent_run_manager.stop_run(
+                bot_id,
+                user.subject,
+                user.issuer,
+                user.tenant_id,
+            )
+            agent_dependencies.bot_manager.pop_last_assistant_message(
+                bot_id,
+                user_id=user.subject,
+            )
+
+            attachments = last_user.get("metadata", {}).get("attachments")
+            return agent_dependencies.agent_run_manager.start_run(
+                bot_id=bot_id,
+                user_message=last_user.get("content", ""),
+                engine=agent_dependencies.agent_engine,
+                bot_manager=agent_dependencies.bot_manager,
+                attachments=attachments,
+                skip_user_append=True,
+                user_id=user.subject,
+                is_admin=user.is_admin,
+                is_operator=user.is_operator,
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+                **({"command": command} if command else {}),
+                **(
+                    {"question_followup": last_user["metadata"]["question_followup"]}
+                    if last_user.get("metadata", {}).get("question_followup")
+                    else {}
+                ),
+            )
+
+    run = await run_in_threadpool(_prepare_and_regenerate_run)
     return _stream_run_sse(run)
 
 
@@ -333,6 +342,35 @@ def truncate_bot_history(
     if not ok:
         raise HTTPException(status_code=404, detail="未找到指定的消息 ID")
     return {"success": True}
+
+
+@router.post(
+    "/bots/{bot_id}/topics/new",
+    dependencies=[Depends(require_bot_access)],
+)
+def start_new_bot_topic(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """开启新话题：停止运行中任务、插入话题分界线并隔离短期上下文与沙箱状态。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+        agent_dependencies.agent_run_manager.stop_run(
+            bot_id,
+            user.subject,
+            user.issuer,
+            user.tenant_id,
+        )
+        marker = agent_dependencies.bot_manager.start_new_topic(
+            bot_id,
+            reason="manual",
+            user_id=user.subject,
+        )
+        if hasattr(agent_dependencies.agent_engine, "clear_sandbox"):
+            agent_dependencies.agent_engine.clear_sandbox(bot_id, user.subject)
+    return {"success": True, "marker": marker}
 
 
 @router.get(
@@ -373,6 +411,32 @@ def stop_bot_chat(
     return {"success": stopped}
 
 
+@router.get(
+    "/bots/{bot_id}/approvals",
+    dependencies=[Depends(require_bot_access)],
+)
+def list_bot_approvals(
+    bot_id: str,
+    include_resolved: bool = False,
+    user: CurrentUser = Depends(current_user),
+):
+    """列出当前用户在该智能体下的待审批/挂起高危审批单。"""
+    db_path = getattr(
+        getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
+    )
+    rows = SqliteDurableApprovalStore(db_path).list_for_bot(
+        bot_id,
+        owner_subject=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        include_resolved=include_resolved,
+    )
+    return {
+        "success": True,
+        "approvals": [to_card_view(row) for row in rows],
+    }
+
+
 @router.post(
     "/bots/{bot_id}/approvals/{approval_id}",
     dependencies=[
@@ -386,7 +450,7 @@ def resolve_bot_approval(
     payload: ApprovalDecisionPayload,
     user: CurrentUser = Depends(require_operator),
 ):
-    """为高危操作提交人机协同授权决策。"""
+    """为高危操作提交人机协同授权决策（支持内存短等原地恢复，以及挂起后持久唤醒续跑）。"""
     ok = agent_dependencies.agent_run_manager.resolve_approval(
         bot_id,
         approval_id,
@@ -395,12 +459,80 @@ def resolve_bot_approval(
         user.issuer,
         user.tenant_id,
     )
-    if not ok:
+    if ok:
+        return {
+            "success": True,
+            "approval_id": approval_id,
+            "decision": payload.decision,
+            "mode": "inline",
+        }
+
+    db_path = getattr(
+        getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
+    )
+    store = SqliteDurableApprovalStore(db_path)
+    outcome, record = store.decide_atomic(
+        approval_id,
+        bot_id=bot_id,
+        owner_subject=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        decision=payload.decision,
+    )
+    if outcome == "not_found":
         raise HTTPException(status_code=404, detail="未找到对应的待审批高危操作或已超时关闭")
+    if outcome == "in_flight":
+        raise HTTPException(status_code=409, detail="该高危操作仍在实时执行或状态切换中，请稍候刷新重试")
+    if outcome == "forbidden":
+        raise HTTPException(status_code=403, detail="仅任务发起人可以审批该高危操作")
+    if outcome == "expired":
+        raise HTTPException(status_code=410, detail="该审批单已超过有效期，已自动失效")
+    if outcome == "already_decided":
+        raise HTTPException(status_code=409, detail="该审批单已完成决策，请勿重复提交")
+
+    assert record is not None
+    if payload.decision == "reject":
+        agent_dependencies._write_agent_audit(
+            user,
+            action="agent.durable_approval.reject",
+            bot_id=bot_id,
+            metadata={"approval_id": approval_id, "api_id": record.get("api_id")},
+        )
+        return {
+            "success": True,
+            "approval_id": approval_id,
+            "decision": "reject",
+            "mode": "durable",
+            "status": "REJECTED",
+        }
+
+    resumed_run = agent_dependencies.agent_run_manager.resume_durable_approval(
+        record,
+        agent_dependencies.agent_engine,
+        agent_dependencies.bot_manager,
+        user_id=user.subject,
+        is_admin=user.is_admin,
+        is_operator=user.is_operator,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+    )
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.durable_approval.approve",
+        bot_id=bot_id,
+        metadata={
+            "approval_id": approval_id,
+            "api_id": record.get("api_id"),
+            "resumed_run_id": resumed_run.run_id,
+        },
+    )
     return {
         "success": True,
         "approval_id": approval_id,
-        "decision": payload.decision,
+        "decision": "approve",
+        "mode": "durable",
+        "status": "APPROVED",
+        "resumed_run_id": resumed_run.run_id,
     }
 
 

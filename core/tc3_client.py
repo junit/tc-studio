@@ -7,10 +7,25 @@
 import hashlib
 import hmac
 import json
+import re
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from typing import Dict, Optional
+
+
+_SAFE_TC3_ENDPOINT_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.tencentcloudapi\.com$",
+    re.IGNORECASE,
+)
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler)
 
 
 class TencentCloudApi3Client:
@@ -32,20 +47,30 @@ class TencentCloudApi3Client:
         else:
             secret_id = cfg.get("secret_id")
             secret_key = cfg.get("tc_secret_key") or cfg.get("secret_key")
-        region = cfg.get("tc_region") or cfg.get("region", "ap-guangzhou")
+        from .config import DEFAULT_TC_REGION
+
+        region = cfg.get("tc_region") or cfg.get("region", DEFAULT_TC_REGION)
         if not secret_id or not secret_key:
             raise ValueError("腾讯云 API 密钥 (SecretId 或 SecretKey) 未配置，请先在环境配置中填写")
         return secret_id, secret_key, region
 
     def clean_endpoint(self, endpoint: Optional[str], service: str = "live") -> str:
-        """净化 Host 地址：剥除协议头与多余斜杠，避免跨服务端点劫持"""
+        """净化 Host 地址：剥除协议头与多余斜杠，仅允许合法的腾讯云 API 3.0 域名"""
         if endpoint:
             clean = endpoint
         elif service == "live" and self.config.get("tc_endpoint"):
             clean = self.config.get("tc_endpoint")
         else:
             clean = self.config.get(f"tc_{service}_endpoint") or f"{service}.tencentcloudapi.com"
-        return str(clean).replace("https://", "").replace("http://", "").strip().rstrip("/")
+        host = str(clean or "").strip()
+        for prefix in ("https://", "http://"):
+            if host.lower().startswith(prefix):
+                host = host[len(prefix):]
+                break
+        host = host.strip().rstrip("/").lower()
+        if not host or not _SAFE_TC3_ENDPOINT_RE.fullmatch(host):
+            raise ValueError(f"非法的腾讯云 API 3.0 端点配置: {clean!r}")
+        return host
 
     def build_auth_headers(
         self,
@@ -153,7 +178,7 @@ class TencentCloudApi3Client:
             url = f"https://{req_endpoint}"
             req = Request(url, data=body_bytes, headers=headers, method="POST")
 
-            with urlopen(req, timeout=timeout) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8")
                 elapsed_ms = int((time.time() - t_start) * 1000)
                 parsed = json.loads(body)
@@ -225,7 +250,9 @@ class TencentCloudApi3Client:
         else:
             secret_id = self.config.get("secret_id") or "AKID_PREVIEW_SECRET_ID"
             secret_key = self.config.get("tc_secret_key") or self.config.get("secret_key") or "PREVIEW_SECRET_KEY"
-        req_region = region or self.config.get("tc_region") or "ap-guangzhou"
+        from .config import DEFAULT_TC_REGION
+
+        req_region = region or self.config.get("tc_region") or DEFAULT_TC_REGION
         req_endpoint = self.clean_endpoint(endpoint, service=service)
 
         timestamp = int(time.time())
@@ -261,31 +288,32 @@ class TencentCloudApi3Client:
         通过调用只读查询接口测试 API 密钥与网络连通性
         支持传入指定 service 与 action，若未指定则自动选用该服务的安全探测接口
         """
-        secret_id, secret_key, region = self._get_credentials()
-        svc = service or "live"
+        from .service_registry import get_service_descriptor
+
+        _secret_id, _secret_key, region = self._get_credentials()
+        svc = (service or "live").strip().lower() or "live"
+        desc = get_service_descriptor(svc)
         act = action
         ver = version
+        payload: dict = {}
 
         if not act:
-            if svc == "live":
-                act = "DescribeLiveDomains"
-                ver = ver or "2018-08-01"
-            elif svc == "trtc":
-                act = "DescribeTrtcRoomId"
-                ver = ver or "2019-07-22"
-            elif svc == "vod":
-                act = "DescribeMediaInfos"
-                ver = ver or "2018-07-17"
+            if desc.probe_action:
+                act = desc.probe_action
+                ver = ver or desc.default_version
+                payload = dict(desc.probe_payload)
             else:
-                act = "DescribeZones"
-                svc = "cvm"
-                ver = "2017-03-12"
+                fallback = get_service_descriptor("cvm")
+                svc = fallback.id
+                act = fallback.probe_action
+                ver = ver or fallback.default_version
+        else:
+            ver = ver or desc.default_version
 
-        res = self.invoke(
+        return self.invoke(
             service=svc,
             action=act,
-            version=ver or "2018-08-01",
-            payload={"PageSize": 10, "PageNum": 1} if act == "DescribeLiveDomains" else {},
-            region=region
+            version=ver,
+            payload=payload,
+            region=region,
         )
-        return res

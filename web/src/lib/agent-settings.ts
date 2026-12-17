@@ -127,6 +127,8 @@ export function modelValues(config: LLMConfigData) {
     provider: config.provider, model_name: config.model_name.trim(), base_url: config.base_url.trim(),
     temperature: config.temperature, max_steps: config.max_steps ?? 30,
     context_budget: config.context_budget ?? 32000, max_context_turns: config.max_context_turns ?? 25,
+    summary_model_name: (config.summary_model_name ?? '').trim(),
+    topic_idle_timeout_minutes: config.topic_idle_timeout_minutes ?? 240,
   }
 }
 
@@ -175,6 +177,7 @@ export function validateSettings(model: LLMConfigData, catalog: CapabilityCatalo
   if (!model.model_name.trim()) throw new SettingsValidationError('请输入模型标识', 'model', 'model-name')
   for (const [value, limit, field, label] of [
     [model.provider, 64, 'model-provider', '模型提供商'], [model.model_name, 256, 'model-name', '模型标识'],
+    [model.summary_model_name ?? '', 256, 'model-summary-name', '压缩模型标识'],
     [model.base_url, 2048, 'model-url', 'Base URL'], [apiKey, 4096, 'model-key', 'API Key'],
   ] as const) {
     if (value.length > limit) throw new SettingsValidationError(`${label}不能超过 ${limit} 个字符`, 'model', field)
@@ -186,6 +189,9 @@ export function validateSettings(model: LLMConfigData, catalog: CapabilityCatalo
     if (!Number.isFinite(value) || (integer && !Number.isInteger(value)) || value < min || value > max) {
       throw new SettingsValidationError(`${label}必须为 ${min} 至 ${max} 的${integer ? '整数' : '数值'}`, 'model', `model-${key}`)
     }
+  }
+  if (!Number.isInteger(values.topic_idle_timeout_minutes) || values.topic_idle_timeout_minutes < 0 || values.topic_idle_timeout_minutes > 10080) {
+    throw new SettingsValidationError('话题超时自动切段必须为 0 至 10080 的整数', 'model', 'model-topic_idle_timeout_minutes')
   }
   const policy = draftWebPolicy(draft)
   const extension = draftExtensionPolicy(draft)

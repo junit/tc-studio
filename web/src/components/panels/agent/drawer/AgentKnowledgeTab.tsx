@@ -9,6 +9,8 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { downloadWithAuth } from '@/lib/auth'
+import { useApiStore } from '@/stores/apiStore'
 import { KnowledgeDoc } from './types'
 
 interface AgentKnowledgeTabProps {
@@ -46,6 +48,7 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   onDeleteKnowledgeDoc,
   onTestSearchKnowledge,
 }) => {
+  const showToast = useApiStore((state) => state.showToast)
   return (
     <div className="space-y-4">
       {/* 说明 Banner */}
@@ -164,16 +167,21 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
                     {doc.enabled ? '已启用' : '已停用'}
                   </button>
 
-                  <a
-                    href={`/api/agent/bots/${activeBotId}/knowledge/docs/${doc.id}/download`}
-                    download={doc.name}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="p-1 rounded-lg hover:bg-sky-50 dark:hover:bg-sky-950/60 text-slate-400 hover:text-sky-600 transition-colors"
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadWithAuth(
+                        `/api/agent/bots/${activeBotId}/knowledge/docs/${doc.id}/download`,
+                        doc.name
+                      ).catch((error) =>
+                        showToast({ type: 'error', message: error?.message || '下载文档失败' })
+                      )
+                    }
+                    className="p-1 rounded-lg hover:bg-sky-50 dark:hover:bg-sky-950/60 text-slate-400 hover:text-sky-600 transition-colors cursor-pointer"
                     title="下载原始文件"
                   >
                     <Download className="h-3.5 w-3.5" />
-                  </a>
+                  </button>
 
                   <button
                     type="button"

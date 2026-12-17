@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
+import * as defaults from '../src/lib/defaults.ts'
 import * as questions from '../src/lib/agent-questions.ts'
 import * as commands from '../src/lib/slash-commands.ts'
 import * as sse from '../src/lib/sse.ts'
@@ -37,6 +38,7 @@ async function mount(t, history = [original], network = {}) {
   }
   const jsx = (type, props, key) => ({ type, props: props || {}, key })
   const react = {
+    memo: component => component,
     createElement: (type, props, ...children) => jsx(type, { ...props, children }),
     useState(initial) {
       const slot = hook('state', () => ({ value: typeof initial === 'function' ? initial() : initial }))
@@ -60,9 +62,12 @@ async function mount(t, history = [original], network = {}) {
   const modules = new Map([
     ['react', react], ['react/jsx-runtime', { jsx, jsxs: jsx, Fragment: 'Fragment' }],
     ['framer-motion', { motion: viewModule, AnimatePresence: 'AnimatePresence' }],
-    ['@/stores/apiStore', { useApiStore: select => select({ apis: [], activeServiceId: 'im', showToast: toast => toasts.push(toast) }) }],
+    ['@/stores/apiStore', { CLOUD_SERVICES: [], useApiStore: select => select({ apis: [], cloudServices: [], activeServiceId: 'im', showToast: toast => toasts.push(toast) }) }],
     ['@/lib/auth', { getAccessToken: () => identity }],
-    ['@/lib/agent-questions', questions], ['@/lib/slash-commands', commands], ['@/lib/sse', sse],
+    ['@/lib/defaults', defaults], ['@/lib/agent-questions', questions], ['@/lib/slash-commands', commands], ['@/lib/sse', sse],
+    ['@/lib/http', { extractApiError: async (_res, fallback) => fallback || 'error' }],
+    ['@/lib/clipboard', { copyText: async () => true }],
+    ['@/components/common/LazyBoundary', { LazyBoundary: 'LazyBoundary', lazyComponent: () => 'LazyComponent' }],
     ['./agent/AgentMessageCards', { AgentExecutionRun: 'AgentExecutionRun',
       buildAgentRunFromMessage: message => ({ ...message, steps: message.codeBlocks || [] }) }],
   ])
@@ -107,6 +112,7 @@ async function mount(t, history = [original], network = {}) {
       else if (url.endsWith('/history?limit=30')) body = { history: structuredClone(history), total: history.length }
       else if (url.endsWith('/active-run')) body = { has_active_run: false }
       else if (url === '/api/agent/active-runs') body = { active_runs: {} }
+      else if (url.endsWith('/approvals')) body = { success: true, approvals: [] }
       else if (bots.some(bot => url === `/api/agent/bots/${bot.id}`)) body = { bot: bots.find(bot => url.endsWith(bot.id)) }
       body = network.response?.(url, body) ?? body
       return Promise.resolve(new Response(JSON.stringify(body)))
@@ -926,13 +932,20 @@ test('the delayed last-turn history refresh preserves uploaded attachments', asy
     attachments: [{ id: 'file-1', name: 'audit-input.csv', category: 'document', type: 'csv', size: 24,
       url: '/api/agent/bots/default_assistant/uploads/audit-input.csv' }],
   } }
-  const panel = await mount(t, [user], { defer: url => url.endsWith('/history') })
-  assert.ok(panel.elements().some(element => element.type === 'a' && element.props.download === 'audit-input.csv'))
+  const hasAttachment = (elements) =>
+    elements.some(element => [element.props?.children].flat(Infinity).includes('audit-input.csv'))
+    && elements.some(element => element.type === 'button' && element.props?.title === '查看或下载文件')
+  const panel = await mount(t, [user], {
+    defer: (url, calls) => url.endsWith('/history?limit=30') && calls.filter(c => c.url.endsWith('/history?limit=30')).length > 1,
+  })
+  assert.ok(hasAttachment(panel.elements()))
+  panel.send('Follow up').stream([['message', { content: 'Interim' }]])
+  await panel.flush()
   panel.tick()
-  panel.calls.findLast(call => call.url.endsWith('/history')).respond({ history: [user, original], total: 2 })
+  panel.calls.findLast(call => call.url.endsWith('/history?limit=30')).respond({ history: [user, original], total: 2 })
   await panel.flush()
   assert.ok(panel.content().includes(original.content))
-  assert.ok(panel.elements().some(element => element.type === 'a' && element.props.download === 'audit-input.csv'),
+  assert.ok(hasAttachment(panel.elements()),
     'Completing the last turn must retain its original uploaded file')
 })
 
@@ -1178,4 +1191,61 @@ test('recovering a disconnected task preserves a newer unsent image preview and 
   panel.tick(); await panel.flush()
   assert.equal(panel.elements().find(element => element.type === 'textarea').props.value, 'A new draft written after the disconnection')
   assert.equal(revoked.includes('blob:recovery-draft-image'), false, 'History synchronization must retain an unsent draft preview')
+})
+
+test('Option 2 suspended approval stays clickable after done and attaches resumed stream on approve', async t => {
+  const panel = await mount(t, [original], {
+    defer: url => url.endsWith('/chat/stream'),
+  })
+  const chat = panel.send('Run high risk op')
+  chat.stream([
+    ['approval_required', { approval_id: 'appr-opt2-1', api_path: 'ForbidLiveStream', target_summary: 'Stream s1', durable: true }],
+    ['approval_resolved', { approval_id: 'appr-opt2-1', decision: 'suspended', durable: true, expires_at: Math.floor(Date.now() / 1000) + 3600 }],
+    ['content', { content: '已转为持久化审批等待。' }],
+    ['done', { status: 'done' }],
+  ])
+  await panel.flush()
+
+  const cardAfterDone = panel.elements().find(element => element.type === 'ConsentGateCard' && element.props.approval?.approval_id === 'appr-opt2-1')
+  assert.ok(cardAfterDone, 'Suspended durable approval card must stay visible after done')
+  assert.equal(cardAfterDone.props.approval.decision, 'suspended')
+
+  cardAfterDone.props.onDecide('approve')
+  panel.render()
+  const approvalCall = panel.calls.findLast(call => call.url.endsWith('/approvals/appr-opt2-1'))
+  assert.ok(approvalCall)
+  approvalCall.respond({ success: true, approval_id: 'appr-opt2-1', decision: 'approve', mode: 'durable', resumed_run_id: 'run-resumed-1' })
+  await panel.flush()
+
+  const attachCall = panel.calls.findLast(call => call.url.endsWith('/chat/stream'))
+  assert.ok(attachCall, 'Approving a suspended durable card with resumed_run_id must attach to /chat/stream')
+  attachCall.stream([
+    ['content', { content: '已完成异步续跑。' }],
+    ['done', { status: 'done' }],
+  ])
+  await panel.flush()
+})
+
+test('reloading with persisted suspended approvals renders interactive ConsentGateCard', async t => {
+  const panel = await mount(t, [original], {
+    response(url, fallback) {
+      if (url.endsWith('/approvals')) {
+        return {
+          success: true,
+          approvals: [{
+            approval_id: 'appr-reloaded-1',
+            api_path: 'DropLiveStream',
+            target_summary: 'Stream s2',
+            durable: true,
+            decision: 'suspended',
+          }],
+        }
+      }
+      return fallback
+    },
+  })
+  await panel.flush()
+  const card = panel.elements().find(element => element.type === 'ConsentGateCard' && element.props.approval?.approval_id === 'appr-reloaded-1')
+  assert.ok(card, 'Durable approval loaded from /approvals must render in AgentPanel')
+  assert.equal(card.props.approval.decision, 'suspended')
 })

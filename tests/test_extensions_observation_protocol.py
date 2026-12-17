@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 import anyio
 import pytest
 import pytest_asyncio
+
+pytestmark = pytest.mark.slow
 from mcp import types
 from mcp.server.mcpserver import Context
 from mcp.shared.exceptions import MCPError

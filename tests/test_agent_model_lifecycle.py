@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+
+pytestmark = pytest.mark.slow
 from openai import OpenAI
 
 from core.agent.model_streaming import RobustStreamingOpenAIServerModel

@@ -2,6 +2,7 @@
 智能体核心执行引擎：基于 smolagents.CodeAgent 的流式执行与多模型调度
 """
 
+import inspect
 import logging
 import os
 import threading
@@ -13,7 +14,7 @@ from contextlib import ExitStack, nullcontext, suppress
 from typing import Any, cast
 
 import httpx2
-from smolagents import AgentMaxStepsError, CodeAgent, OpenAIServerModel
+from smolagents import AgentMaxStepsError, OpenAIServerModel
 from smolagents.agents import ActionOutput
 from smolagents.memory import ActionStep, FinalAnswerStep, PlanningStep, ToolCall
 from smolagents.models import (
@@ -22,6 +23,7 @@ from smolagents.models import (
 from core.agent.questions import (
     QUESTION_FOLLOWUP_PROMPT,
     check_interview_answer,
+    is_interview_command,
     missing_interview_context,
 )
 
@@ -47,9 +49,15 @@ from .constants import (
     DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
     DEFAULT_STREAM_MAX_STEPS,
     DEFAULT_SUBTASK_MAX_STEPS,
+    DEFAULT_TOPIC_IDLE_TIMEOUT_MINUTES,
     DEFAULT_WORKING_MEMORY_CHAR_BUDGET,
     DEFAULT_WORKING_MEMORY_TURNS,
     PROVIDER_DEFAULTS,
+)
+from .context_runtime import (
+    ConversationHistoryStep,
+    PruningCodeAgent as CodeAgent,
+    prune_sandbox_state,
 )
 from .execution_guard import RepeatedActionGuard
 from .models import BotConfig, LLMConfig
@@ -57,6 +65,7 @@ from .tools import build_bot_tools
 
 DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS = 60.0
 _model_parsing.install_code_parser()
+_model_parsing.install_stream_optimizations()
 
 
 logger = logging.getLogger("tim.agent.engine")
@@ -76,6 +85,17 @@ def _close_agent_stream(stream) -> None:
         # smolagents yields its final ActionStep in a finally block. The first
         # close reaches that yield; a second close unwinds the suspended frame.
         stream.close()
+
+
+def _close_model_client(model: Any) -> None:
+    """Close underlying httpx2 client created by AgentEngine.create_model."""
+    if not getattr(model, "_owns_client", False):
+        return
+    client = getattr(model, "client", None)
+    close_fn = getattr(client, "close", None)
+    if callable(close_fn):
+        with suppress(Exception):
+            close_fn()
 
 
 class AgentEngine:
@@ -151,27 +171,53 @@ class AgentEngine:
         """获取智能体生效的 LLM 配置（智能体级别覆盖 > 全局配置）"""
         global_cfg = self.manager.get_llm_config()
         if bot.model_override:
-            # 合并覆盖
             data = global_cfg.model_dump()
-            data.update(
-                {
-                    k: v
-                    for k, v in bot.model_override.items()
-                    if v is not None and v != ""
-                }
-            )
+            override = {
+                k: v
+                for k, v in bot.model_override.items()
+                if v is not None and v != ""
+            }
+            override_provider = str(
+                override.get("provider") or global_cfg.provider or ""
+            ).strip().lower()
+            global_provider = str(global_cfg.provider or "").strip().lower()
+            global_base = (
+                str(global_cfg.base_url or "").strip()
+                or str(PROVIDER_DEFAULTS.get(global_provider, {}).get("base_url") or "")
+            ).rstrip("/")
+            override_base = str(override.get("base_url") or "").strip().rstrip("/")
+            if override_provider != global_provider or (
+                override_base and override_base != global_base
+            ):
+                # Never forward global admin credentials to a different provider or URL.
+                data["api_key"] = ""
+
+            data.update(override)
+            raw_override_key = str(override.get("api_key") or "").strip()
+            if (
+                not raw_override_key
+                or "..." in raw_override_key
+                or raw_override_key in {"[redacted]", "***"}
+            ):
+                if bot.model_override.get("api_key") == "":
+                    data["api_key"] = ""
+                else:
+                    saved_bot_key = self.manager.get_bot_model_api_key(bot.id)
+                    if saved_bot_key:
+                        data["api_key"] = saved_bot_key
             return LLMConfig(**data)
         return global_cfg
 
     def create_model(self, llm_cfg: LLMConfig) -> OpenAIServerModel:
         """根据配置实例化 smolagents OpenAIServerModel"""
-        provider = (llm_cfg.provider or "deepseek").lower()
-        provider_default = PROVIDER_DEFAULTS.get(provider, {})
+        from core.agent.providers import resolve_provider_connection
 
-        api_key = (llm_cfg.api_key or "").strip()
-        base_url = (llm_cfg.base_url or "").strip() or provider_default.get("base_url")
-        model_name = (llm_cfg.model_name or "").strip() or provider_default.get(
-            "default_model", "deepseek-chat"
+        provider, base_url, model_name, api_key = resolve_provider_connection(
+            llm_cfg.provider,
+            llm_cfg.base_url,
+            llm_cfg.model_name,
+            llm_cfg.api_key,
+            allow_localhost_no_key=True,
         )
 
         # 出站前统一走共享 SSRF 守卫（含历史存量配置的兜底校验）
@@ -186,33 +232,20 @@ class AgentEngine:
             except UnsafeModelUrlError as exc:
                 raise ValueError(f"模型 Base URL 被安全策略拒绝：{exc}") from exc
 
-        # 如果没有配置 API Key 且是本地 ollama，填默认占位
-        if not api_key and (
-            provider == "ollama" or (base_url and "localhost" in base_url)
-        ):
-            api_key = "ollama"
-
         if not api_key:
             raise ValueError(
                 f"大模型 API Key 尚未配置。请在 TC Studio 的 AI 智能体设置中配置 [{llm_cfg.provider}] 的 API Key 或接入 Ollama 本地模型。"
             )
 
-        # 归一化 base_url
-        if base_url:
-            base_url = base_url.rstrip("/")
-            if provider == "ollama" and not base_url.endswith("/v1"):
-                base_url = f"{base_url}/v1"
-            elif (
-                provider == "qwen"
-                and base_url in {
-                    "https://dashscope.aliyuncs.com",
-                    "https://dashscope.aliyuncs.com/compatible-mode",
-                }
-            ):
-                # Only expand known legacy endpoints; preserve regional/custom URLs.
-                base_url = provider_default["base_url"]
+        from core.agent.model_url_guard import create_guarded_httpx_client
 
-        return _model_streaming.RobustStreamingOpenAIServerModel(
+        http_client = create_guarded_httpx_client(
+            timeout=httpx2.Timeout(
+                DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS,
+                connect=5.0,
+            ),
+        )
+        model = _model_streaming.RobustStreamingOpenAIServerModel(
             model_id=model_name,
             api_base=base_url,
             api_key=api_key,
@@ -221,10 +254,23 @@ class AgentEngine:
             # Bound transport inactivity and leave retries to the cancellable
             # model wrapper instead of hidden SDK retries.
             client_kwargs={
-                "timeout": httpx2.Timeout(DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS, connect=5.0),
+                "http_client": http_client,
                 "max_retries": 0,
             },
         )
+        model._owns_client = True
+        return model
+
+    def create_summary_model(self, llm_cfg: LLMConfig) -> OpenAIServerModel:
+        """构造用于后台语义压缩的独立低温模型实例。"""
+        override_name = (getattr(llm_cfg, "summary_model_name", "") or "").strip()
+        summary_cfg = llm_cfg.model_copy(
+            update={
+                "model_name": override_name or llm_cfg.model_name,
+                "temperature": 0.1,
+            }
+        )
+        return self.create_model(summary_cfg)
 
     def assemble_system_prompt(
         self,
@@ -255,6 +301,8 @@ class AgentEngine:
             "   <code>",
             '   final_answer("你好！请问需要处理哪项腾讯云业务？")',
             "   </code>",
+            "   - 若最终报告中需要嵌入 Markdown 代码块（如 ```json / ```bash），外层仍必须使用 `<code>...</code>` 包裹 Python 代码；"
+            "且字符串内部**禁止**直接出现字面量结束标签（必要时拆写成 `\"</\" + \"code>\"`），避免提前截断代码块。",
             f"2. **沙箱允许导入的标准库仅限**：`{allowed_imports_text}`（常用 `json`/`re`/`math`/`datetime`/`time`/`csv` 已按白名单预置，使用其他白名单模块请显式 `import`）。",
             "3. **严禁导入 `os`、`sys`、`subprocess`、`pathlib`、`shutil`、`requests`、`urllib`、`socket` 等受限模块**，禁止尝试读取宿主机环境变量、遍历本地路径、执行系统命令或自行发起网络请求：",
         ]
@@ -287,13 +335,14 @@ class AgentEngine:
                 "## 核心使命与工具调度原则\n"
                 f"1. 你拥有直接调度腾讯云多业务全量接口的最高权限：完整涵盖{services_summary['prompt_text']}。\n"
                 "   - 【统一调度工具】: `cloud_call(action_or_path, payload)`（如 Action `DescribeLiveStreamState` 或 IM 路径 `openim/sendmsg`）；\n"
-                "   - 【统一检索与文档】: `cloud_search_apis(keyword, service)`（全量跨云搜索或按 service 筛选）与 `cloud_get_doc(action_or_path)`（提取字段规范、复杂结构体及入参样例）；\n"
+                "   - 【统一检索与文档】: `cloud_search_apis(keyword, service)`（全量跨云搜索或按 service 筛选）、`cloud_get_doc(action_or_path)`（提取字段规范与入参样例）、`cloud_get_common_specs(service, section, query)`（查询公共结构、错误码与附录）；\n"
+                "   - 【安全预览与演练】: `cloud_preview(action_or_path, payload, service=None)`（组装签名请求与脱敏 cURL，不发真实网络请求）；\n"
                 "2. Python 沙箱原生环境已为你内置了快捷函数与 SDK 驱动：\n"
                 "   - `cloud_call(action_or_path, payload, service=None)`：统一调度网关；\n"
                 "   - `live_call(action, payload=None)`：云直播 API 3.0 原生快捷调用（例如 `live_call('DescribeLiveStreamState', {'DomainName': '...'})`）；\n"
                 "   - `gen_live_push_url(domain, stream_name, key=None)` / `gen_live_play_url(...)`：快捷生成带防盗链签名的多协议推拉流地址；\n"
                 "   - `im_call(path, payload=None)`：即时通信 IM REST 原生快捷调用；\n"
-                "   - `search_apis(keyword, service='all')` / `get_doc(action_or_path)`：沙箱内即时查接口与文档结构；\n"
+                "   - `search_apis(...)` / `cloud_search_apis(...)`、`get_doc(...)` / `cloud_get_doc(...)`、`preview_api(...)` / `cloud_preview(...)`、`get_common_specs(...)` / `cloud_get_common_specs(...)`：沙箱内即时检索、预览、查文档与查公共规范；\n"
                 "   - 所有云调用必须经由 `cloud_call` / `{service}_call`，沙箱不会暴露底层客户端或签名凭据。\n"
                 "3. 当需要执行批量操作（如批量禁言、循环撤回、多流巡检、违规推流熔断清理、拉取多页群成员并清洗过滤）时，请直接编写并执行 Python 脚本，使用 for 循环和条件判断高效完成。\n"
                 "4. 编写 Python 脚本时，首行建议使用中文注释简短写出本步行动意图（例如 `# 1. 批量巡检活跃直播流推流状态` 或 `# 1. 获取群成员列表与禁言状态`），以便系统和用户直观追踪步骤进展。\n"
@@ -352,7 +401,7 @@ class AgentEngine:
             prompt_parts.append("关键业务实体与用户偏好可调用 `save_memory` 保存，并用 `recall_memory` 定向检索。\n")
 
         # 7. 内建全能助手独享的孵化与创建智能体特权 (自然语言即刻触发)
-        if enabled("bot_creation") and bot.id == "default_assistant":
+        if enabled("bot_creation") and bot.can_create_bots:
             prompt_parts.append(
                 "## 🤖 智能体孵化与创建专享特权 (create_bot)\n"
                 "作为系统内建唯一的腾讯云全能架构管家，你独享通过 `create_bot` 工具为用户创建新专属业务智能体的特权。\n"
@@ -366,7 +415,7 @@ class AgentEngine:
         if enabled("delegation"):
             other_bots = [
                 b
-                for b in self.manager.list_bots(user_id=effective_user_id)
+                for b in self.manager.list_bot_roster(user_id=effective_user_id)
                 if b.get("id") != bot.id
                 and (
                     effective_is_admin
@@ -552,8 +601,18 @@ class AgentEngine:
         # keep an immutable snapshot and callers cannot mutate the recursion
         # guard between validation and child-agent creation.
         chain = tuple(call_chain or (caller_bot_id,))
+        if len(chain) >= 5:
+            return f"⚠️ 检测到协同调用深度超过安全限制（{' -> '.join(chain)}），已自动阻断以避免级联递归。"
         if target_bot_id in chain:
             return f"⚠️ 检测到循环协同调用（{' -> '.join(chain)} -> {target_bot_id}），已自动阻断以避免死锁。"
+
+        # Clean control characters (except newlines/tabs) and bound delegated prompt length.
+        sanitized_task = "".join(
+            ch for ch in str(task or "") if ch in "\n\t" or (ord(ch) >= 32 and ord(ch) != 127)
+        ).strip()
+        if len(sanitized_task) > 16000:
+            sanitized_task = sanitized_task[:16000] + "\n…[已截断超长委派文本]"
+        task = sanitized_task or "请协助处理当前协同子任务。"
 
         target_bot = self.manager.get_bot(target_bot_id)
         if not target_bot:
@@ -615,6 +674,7 @@ class AgentEngine:
 
             llm_cfg = self.get_effective_llm_config(target_bot)
             model = self.create_model(llm_cfg)
+            resources.callback(_close_model_client, model)
             if isinstance(model, _model_streaming.RobustStreamingOpenAIServerModel):
                 resources.callback(model.cancel)
             new_chain = chain + (target_bot_id,)
@@ -684,7 +744,6 @@ class AgentEngine:
             system_prompt = self.assemble_system_prompt(target_bot, capability_snapshot=snapshot, kind="delegate") + "\n\n" + capabilities.prompt_description()
 
             task_prompt = (
-                f"{system_prompt}\n\n"
                 f"【协同调度任务】:\n"
                 f"你正作为专业智能体接受来自智能体 @{caller_name} 的协同任务委托。\n"
                 f"需求内容: {task}\n"
@@ -694,6 +753,7 @@ class AgentEngine:
             agent = CodeAgent(
                 tools=tools,
                 model=model,
+                instructions=system_prompt,
                 additional_authorized_imports=AUTHORIZED_IMPORTS,
                 max_print_outputs_length=DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
                 max_steps=DEFAULT_SUBTASK_MAX_STEPS,
@@ -794,11 +854,33 @@ class AgentEngine:
             yield {"event": "error", "data": {"error": f"智能体 '{bot_id}' 不存在"}}
             return
 
+        llm_cfg = self.get_effective_llm_config(bot)
+
         with self.manager._history_storage_lock(bot_id), commit_guard() as can_commit:
             if not can_commit or (stop_checker and stop_checker()):
                 return
             # 1. 保存用户提问与附件元数据到历史 (如果是重新生成，则复用原有用户提问，跳过追加)
             if not skip_user_append:
+                if not question_followup:
+                    from .memory import should_auto_cutover_topic
+
+                    pre_history = self.manager.get_history(bot_id, limit=20)
+                    idle_minutes = int(
+                        getattr(
+                            llm_cfg,
+                            "topic_idle_timeout_minutes",
+                            DEFAULT_TOPIC_IDLE_TIMEOUT_MINUTES,
+                        )
+                        or 0
+                    )
+                    if (
+                        not missing_interview_context(
+                            user_message, command, pre_history, has_attachments=bool(attachments)
+                        )
+                        and should_auto_cutover_topic(pre_history, idle_minutes)
+                    ):
+                        self.manager.start_new_topic(bot_id, reason="idle_timeout")
+
                 user_meta = {}
                 if command:
                     user_meta["command"] = command
@@ -818,8 +900,7 @@ class AgentEngine:
                     bot_id, "user", user_message, metadata=user_meta
                 )
 
-        # 2. 检查大模型配置
-        llm_cfg = self.get_effective_llm_config(bot)
+        # 2. 实例化大模型客户端
         try:
             model = self.create_model(llm_cfg)
         except Exception as e:
@@ -831,6 +912,7 @@ class AgentEngine:
             yield {"event": "error", "data": {"error": err_msg}}
             return
 
+        resources.callback(_close_model_client, model)
         cancel_model = (
             model.cancel
             if isinstance(model, _model_streaming.RobustStreamingOpenAIServerModel)
@@ -897,7 +979,7 @@ class AgentEngine:
 
         enforce_question_cards = bool(
             question_requester and any(tool.name == "ask_user" for tool in tools)
-            and (question_followup or (command and command.get("kind") == "skill" and command.get("name") == "grilling"))
+            and (question_followup or is_interview_command(command))
         )
 
         def require_question_cards(answer, memory, agent=None):
@@ -906,6 +988,7 @@ class AgentEngine:
         agent = CodeAgent(
             tools=tools,
             model=model,
+            instructions=system_prompt,
             additional_authorized_imports=AUTHORIZED_IMPORTS,
             max_print_outputs_length=DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
             max_steps=effective_max_steps,
@@ -1011,6 +1094,16 @@ class AgentEngine:
             capability_snapshot=snapshot,
         )
         task_prompt = hierarchical_ctx.task_prompt if hierarchical_ctx else user_message
+        background_summary = (
+            getattr(hierarchical_ctx, "background_summary", "") or ""
+            if hierarchical_ctx
+            else ""
+        )
+        working_messages = (
+            getattr(hierarchical_ctx, "working_messages", None) or []
+            if hierarchical_ctx
+            else []
+        )
         if command:
             with capability_cancellation(stop_checker or (lambda: False)):
                 task_prompt += capabilities.load_command(command)
@@ -1021,6 +1114,22 @@ class AgentEngine:
             "不能据此重新执行旧任务。用户要求继续访谈而找不到原问题或补答时，应明确说明缺失的上下文，"
             "通过 ask_user 澄清或请用户提供访谈背景；不要猜测主题后调用无关业务接口。"
         )
+
+        supports_native_history = (
+            not needs_interview_context
+            and bool(background_summary or working_messages)
+            and hasattr(getattr(agent, "memory", None), "reset")
+        )
+        if supports_native_history:
+            agent.memory.reset()
+            if hasattr(agent, "monitor") and hasattr(agent.monitor, "reset"):
+                agent.monitor.reset()
+            agent.memory.steps.append(
+                ConversationHistoryStep(
+                    background_summary=background_summary,
+                    messages=working_messages,
+                )
+            )
 
         final_answer = ""
         execution_guard = None
@@ -1039,14 +1148,22 @@ class AgentEngine:
 
         current_step = 1
         thought_buffer = ""
-        in_think_tag = False
-        is_in_code = False
+        total_thought_chars = 0
+        thought_splitter = _response_formatting.StreamThoughtSplitter()
         progress_guard = RepeatedActionGuard()
         seen_action_steps: set[int] = set()
 
         try:
-            # 采用 agent.run(task, stream=True) 触发真正的 Token 与事件级全流式输出
-            agent_stream = iter(()) if needs_interview_context else agent.run(task_prompt, stream=True)
+            # 采用 agent.run(task, stream=True, reset=...) 保留已装配的多轮原生对话与稳定 system 前缀
+            run_kwargs: dict[str, Any] = {"stream": True}
+            with suppress(TypeError, ValueError):
+                if "reset" in inspect.signature(agent.run).parameters:
+                    run_kwargs["reset"] = not supports_native_history
+            agent_stream = (
+                iter(())
+                if needs_interview_context
+                else agent.run(task_prompt, **run_kwargs)
+            )
             if hasattr(agent_stream, "close"):
                 resources.callback(_close_agent_stream, agent_stream)
             for step in cast(Iterable[Any], agent_stream):
@@ -1058,50 +1175,13 @@ class AgentEngine:
                 if isinstance(step, ChatMessageStreamDelta):
                     delta = step.content or ""
                     if delta:
-                        # 识别 <think> 思考链标签 (DeepSeek-R1 / Qwen 等)
-                        if "<think>" in delta and "</think>" in delta:
-                            clean = delta.replace("<think>", "").replace("</think>", "")
-                            if clean:
-                                thought_buffer += clean
-                                yield {
-                                    "event": "thought_chunk",
-                                    "data": {"delta": clean},
-                                }
-                        elif "<think>" in delta:
-                            in_think_tag = True
-                            clean = delta.replace("<think>", "")
-                            if clean:
-                                thought_buffer += clean
-                                yield {
-                                    "event": "thought_chunk",
-                                    "data": {"delta": clean},
-                                }
-                        elif "</think>" in delta:
-                            in_think_tag = False
-                            clean = delta.replace("</think>", "")
-                            if clean:
-                                thought_buffer += clean
-                                yield {
-                                    "event": "thought_chunk",
-                                    "data": {"delta": clean},
-                                }
-                        elif in_think_tag:
-                            thought_buffer += delta
-                            yield {"event": "thought_chunk", "data": {"delta": delta}}
-                        else:
-                            # 监测代码块标记
-                            if "<code>" in delta or "```python" in delta:
-                                is_in_code = True
-                            elif "</code>" in delta or "```" in delta:
-                                is_in_code = False
-
-                            # 只有在非代码块时才作为思考流推送，避免代码未解析前出现闪烁
-                            if not is_in_code and not delta.strip().startswith("```"):
-                                thought_buffer += delta
-                                yield {
-                                    "event": "thought_chunk",
-                                    "data": {"delta": delta},
-                                }
+                        visible_thought = thought_splitter.feed(delta)
+                        if visible_thought:
+                            thought_buffer += visible_thought
+                            yield {
+                                "event": "thought_chunk",
+                                "data": {"delta": visible_thought},
+                            }
 
                 # 2. 思考规划步 (PlanningStep)
                 elif isinstance(step, PlanningStep):
@@ -1113,6 +1193,14 @@ class AgentEngine:
 
                 # 3. 准备执行 Python 脚本 (ToolCall) -> 实时唤醒前端单卡并进入运行中动效
                 elif isinstance(step, ToolCall):
+                    tail_thought = thought_splitter.flush()
+                    if tail_thought:
+                        thought_buffer += tail_thought
+                        yield {
+                            "event": "thought_chunk",
+                            "data": {"delta": tail_thought},
+                        }
+                    thought_splitter.reset()
                     raw_code = (step.arguments or "").strip()
                     if raw_code.startswith("```python"):
                         raw_code = raw_code[9:]
@@ -1168,6 +1256,14 @@ class AgentEngine:
                     if step_identity in seen_action_steps:
                         continue
                     seen_action_steps.add(step_identity)
+                    tail_thought = thought_splitter.flush()
+                    if tail_thought:
+                        thought_buffer += tail_thought
+                        yield {
+                            "event": "thought_chunk",
+                            "data": {"delta": tail_thought},
+                        }
+                    thought_splitter.reset()
                     sync_generated_artifacts()
                     current_step = step.step_number + 1
 
@@ -1190,8 +1286,18 @@ class AgentEngine:
                         accumulated_execution_logs.append(log_item)
                         yield {"event": "execution_result", "data": log_item}
 
-                    # 补充思维链
-                    if step.model_output and not thought_buffer:
+                    # 补充思维链：优先冲洗本步流式缓冲，确保每个 ActionStep 独立留存
+                    if thought_buffer.strip():
+                        step_thought_md = (
+                            f"#### 💭 步骤 {step.step_number} 推理分析\n\n{thought_buffer.strip()}"
+                        )
+                        accumulated_thoughts.append(step_thought_md)
+                        total_thought_chars += len(thought_buffer)
+                        thought_buffer = ""
+                    elif thought_buffer:
+                        total_thought_chars += len(thought_buffer)
+                        thought_buffer = ""
+                    elif step.model_output:
                         clean_thought = _response_formatting.extract_clean_thought(
                             str(step.model_output),
                         )
@@ -1199,6 +1305,18 @@ class AgentEngine:
                             thought_md = f"#### 💭 步骤 {step.step_number} 推理分析\n\n{clean_thought.strip()}"
                             accumulated_thoughts.append(thought_md)
                             yield {"event": "thought", "data": {"content": thought_md}}
+
+                    if step.model_output is not None:
+                        step.model_output = _model_parsing.sanitize_step_model_output(
+                            str(step.model_output),
+                        )
+                    model_msg = getattr(step, "model_output_message", None)
+                    if model_msg is not None and isinstance(
+                        getattr(model_msg, "content", None), str
+                    ):
+                        model_msg.content = _model_parsing.sanitize_step_model_output(
+                            model_msg.content,
+                        )
 
                     # 若沙箱有额外 observations 输出，且尚未向前端派发
                     if step.observations and not any(
@@ -1363,8 +1481,9 @@ class AgentEngine:
             yield {"event": "message", "data": {"content": final_answer}}
 
             # 存入历史（完整持久化结构化思维链、Python 代码、执行日志与工具调用）
-            if thought_buffer and not accumulated_thoughts:
+            if thought_buffer.strip() and not accumulated_thoughts:
                 accumulated_thoughts.append(thought_buffer.strip())
+            total_thought_chars += len(thought_buffer)
 
             # A missing completion event is not evidence of successful execution.
             for c in accumulated_code_blocks:
@@ -1394,7 +1513,7 @@ class AgentEngine:
             if input_tokens == 0 and output_tokens == 0 and not needs_interview_context:
                 # 兼容未回传 token usage 的提供商的保底估算
                 input_tokens = max(10, len(task_prompt) // 2)
-                output_tokens = max(10, (len(final_answer) + len(thought_buffer)) // 2)
+                output_tokens = max(10, (len(final_answer) + total_thought_chars) // 2)
 
             total_tokens = input_tokens + output_tokens
             metrics = {
@@ -1462,7 +1581,10 @@ class AgentEngine:
                         if callable(v):
                             continue
                         persistent_vars[k] = v
-                    self._remember_sandbox(self._sandbox_key(bot_id), persistent_vars)
+                    self._remember_sandbox(
+                        self._sandbox_key(bot_id),
+                        prune_sandbox_state(persistent_vars),
+                    )
 
             # Summary work is outside the stop/commit critical section. It may
             # contact a provider and must never delay stop acknowledgement.
@@ -1470,6 +1592,11 @@ class AgentEngine:
                 from .memory import memory_manager
 
                 if not needs_interview_context and not (stop_checker and stop_checker()):
+                    summary_factory = (
+                        (lambda: self.create_summary_model(llm_cfg))
+                        if (getattr(llm_cfg, "api_key", "") and getattr(model, "_owns_client", False))
+                        else None
+                    )
                     memory_manager.on_turn_completed(
                         bot_id=bot_id,
                         bot_dir=self.manager._runtime_dir(bot_id),
@@ -1477,6 +1604,7 @@ class AgentEngine:
                         saved_state=self._get_sandbox(self._sandbox_key(bot_id)),
                         max_context_turns=effective_context_turns,
                         manager=self.manager,
+                        summary_model_factory=summary_factory,
                     )
             except Exception as mex:
                 logger.warning("Memory manager on_turn_completed error: %s", str(mex))

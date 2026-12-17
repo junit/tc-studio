@@ -607,3 +607,39 @@ def test_linux_production_allows_only_explicit_unconfined_spawn(monkeypatch, cap
     finally:
         executor.close()
     assert "不提供 nsjail" in caplog.text
+
+
+def test_readonly_bandwidth_and_unban_apis_are_not_misclassified_as_high_risk():
+    from core.registry import registry
+
+    safe_names = [
+        "live_DescribePushBandwidthAndFluxList",
+        "live_DescribeBillBandwidthAndFluxList",
+        "live_DescribeAreaBillBandwidthAndFluxList",
+        "live_DescribeDeliverBandwidthList",
+        "v4/group_open_http_svc/get_group_ban_member",
+        "v4/group_open_http_svc/unban_group_member",
+        "v4/im_cos_msg/allow_banned_object",
+    ]
+    for name in safe_names:
+        meta = registry.get_api(name)
+        assert is_high_risk_api(name, meta) is False, f"{name} should not require high-risk approval"
+
+    # Synthetic camelCase read-only query mentioning Bandwidth must also remain safe.
+    synthetic_query = SimpleNamespace(
+        api_id="live_DescribeCustomBandwidthStats",
+        command="DescribeCustomBandwidthStats",
+        action="DescribeCustomBandwidthStats",
+        service_name="live",
+    )
+    assert is_high_risk_api(synthetic_query.api_id, synthetic_query) is False
+
+    # Actual destructive/banning endpoints remain high risk.
+    for risky in (
+        "v4/group_open_http_svc/ban_group_member",
+        "live_DropLiveStream",
+        "live_ForbidLiveStream",
+        "v4/openim/admin_msgwithdraw",
+    ):
+        meta = registry.get_api(risky)
+        assert is_high_risk_api(risky, meta) is True, f"{risky} must remain high-risk"

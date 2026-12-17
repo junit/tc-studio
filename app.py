@@ -2,6 +2,8 @@
 腾讯云 IM 可视化管理控制台 - FastAPI 服务
 """
 
+import asyncio
+from collections import OrderedDict
 import csv
 import io
 import json
@@ -13,13 +15,14 @@ import sqlite3
 import threading
 import time
 import zipfile
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from typing import Any
 
 import openpyxl
 import anyio
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from mcp.server.transport_security import TransportSecuritySettings
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -27,6 +30,10 @@ from starlette.concurrency import run_in_threadpool
 
 from apis.agent import router as agent_router
 from apis.extensions import router as extensions_router
+from apis.mcp_server_routes import router as mcp_server_router, set_mcp_policy_refresh_hook
+from core.mcp_server.policy import load_policy
+from core.mcp_server.server import build_mcp_server
+from core.runtime_context import runtime_auth_scope
 from core.auth import (
     AuthenticationMiddleware,
     CurrentUser,
@@ -51,10 +58,15 @@ from core.live_util import (
     generate_live_push_url,
 )
 from core.registry import registry
-from core.agent.risk import is_high_risk_api, matching_confirmation_paths
+from core.agent.risk import (
+    get_configured_high_risk_keywords,
+    is_high_risk_api,
+    matching_confirmation_paths,
+)
 from core.task_runner import (
     IdempotencyConflict,
     InvalidIdempotencyKey,
+    MAX_EVENTS_PER_TASK,
     batch_request_fingerprint,
     clear_history,
     count_task_results,
@@ -88,6 +100,139 @@ ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 
+_MAX_MOUNTED_MCP_SCOPES = 64
+
+
+class _MountedMcpEntry:
+    def __init__(self, scope_key: tuple[str, str]) -> None:
+        scope_issuer, scope_tenant = scope_key
+        self.scope_key = scope_key
+        self.server, self.sync, self.gateway = build_mcp_server(
+            lambda: load_policy(
+                use_store=True,
+                issuer=scope_issuer,
+                tenant_id=scope_tenant,
+            ),
+            name="TC Studio Cloud Gateway (Mounted)",
+            enforce_operator_role=True,
+        )
+        # FastAPI CORS/Auth middleware and reverse proxies own host validation for /mcp.
+        self.http_app = self.server.streamable_http_app(
+            streamable_http_path="/",
+            stateless_http=True,
+            json_response=True,
+            transport_security=TransportSecuritySettings(
+                enable_dns_rebinding_protection=False
+            ),
+        )
+        self._stop_event: asyncio.Event | None = None
+        self._runner_task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        """Start the Starlette lifespan inside a dedicated task so enter/exit share one task."""
+        ready = asyncio.Event()
+        stop = asyncio.Event()
+        start_error: list[BaseException] = []
+        self._stop_event = stop
+
+        async def _runner() -> None:
+            try:
+                async with self.http_app.router.lifespan_context(self.http_app):
+                    ready.set()
+                    await stop.wait()
+            except BaseException as exc:
+                if not ready.is_set():
+                    start_error.append(exc)
+                    ready.set()
+
+        self._runner_task = asyncio.create_task(_runner())
+        await ready.wait()
+        if start_error:
+            raise start_error[0]
+
+    async def aclose(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._runner_task is not None:
+            with suppress(Exception):
+                await self._runner_task
+
+
+class _MountedMcpPool:
+    def __init__(self) -> None:
+        self._entries: OrderedDict[tuple[str, str], _MountedMcpEntry] = OrderedDict()
+        self._entries_lock = threading.Lock()
+        self._async_lock: asyncio.Lock | None = None
+        self._async_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_async_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._async_lock is None or self._async_loop is not loop:
+            self._async_loop = loop
+            self._async_lock = asyncio.Lock()
+        return self._async_lock
+
+    async def get_or_create(self, issuer: str, tenant_id: str) -> _MountedMcpEntry:
+        key = (str(issuer or ""), str(tenant_id or ""))
+        async with self._get_async_lock():
+            with self._entries_lock:
+                existing = self._entries.get(key)
+                if existing is not None:
+                    self._entries.move_to_end(key)
+                    return existing
+
+            entry = _MountedMcpEntry(key)
+            await entry.start()
+            evicted: _MountedMcpEntry | None = None
+            duplicate: _MountedMcpEntry | None = None
+            with self._entries_lock:
+                if key in self._entries:
+                    duplicate = entry
+                    existing = self._entries[key]
+                    self._entries.move_to_end(key)
+                else:
+                    if len(self._entries) >= _MAX_MOUNTED_MCP_SCOPES:
+                        _, evicted = self._entries.popitem(last=False)
+                    self._entries[key] = entry
+                    existing = entry
+
+            if duplicate is not None:
+                await duplicate.aclose()
+            if evicted is not None:
+                await evicted.aclose()
+            return existing
+
+    def refresh_scope(self, issuer: str = "", tenant_id: str = "") -> None:
+        key = (str(issuer or ""), str(tenant_id or ""))
+        with self._entries_lock:
+            entry = self._entries.get(key)
+        if entry is not None:
+            entry.sync()
+
+    async def aclose(self) -> None:
+        with self._entries_lock:
+            entries = list(self._entries.values())
+            self._entries.clear()
+        for entry in reversed(entries):
+            await entry.aclose()
+
+
+_mounted_mcp_pool = _MountedMcpPool()
+
+
+async def _mounted_mcp_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    auth_scope = runtime_auth_scope.get()
+    entry = await _mounted_mcp_pool.get_or_create(
+        auth_scope.issuer, auth_scope.tenant_id
+    )
+    if scope.get("type") == "http" and scope.get("path", "") == "":
+        scope = {**scope, "path": "/"}
+    await entry.http_app(scope, receive, send)
+
+
+set_mcp_policy_refresh_hook(_mounted_mcp_pool.refresh_scope)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Validate actual runtime capabilities with this server's interpreter.
@@ -95,43 +240,63 @@ async def lifespan(_app: FastAPI):
     await run_in_threadpool(check_model_runtime)
     await run_in_threadpool(check_pdf_runtime)
     from core.agent.bot_manager import bot_manager
+    from core.agent.durable_approvals import SqliteDurableApprovalStore
+    from core.persistence import SqliteSyncJobStore, SqliteTaskStore, cleanup_retention_records
     # Open the SQLite store during startup so storage failures stop startup.
     await run_in_threadpool(lambda: bot_manager.metadata_store)
-    docker_enabled = (os.getenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() == "true"
-                      or os.getenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "").lower() == "true")
-    gc_enabled = os.getenv("TC_STUDIO_EXTENSION_GC_ENABLED", "true").lower() == "true"
-    observation_enabled = os.getenv("TC_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true").lower() == "true"
-    if docker_enabled or gc_enabled or observation_enabled:
-        from core.extensions.bundles import BundleStore
-        from core.extensions.maintenance import blob_janitor
-        from core.extensions.stdio import container_janitor
-        from core.extensions.store import ExtensionStore
-        from core.extensions.observation import observation_worker
-        from core.extensions.secrets import SecretConfigurationError, SecretVault
-        store = ExtensionStore(bot_manager.metadata_store.path)
-        try:
-            vault = SecretVault(store)
-        except SecretConfigurationError:
-            vault = None
-        async with anyio.create_task_group() as tasks:
-            if observation_enabled:
-                tasks.start_soon(observation_worker, store, vault)
-            if gc_enabled:
-                tasks.start_soon(blob_janitor, store, BundleStore(Path(store.path).parent / "extension-blobs"))
-            if docker_enabled:
-                tasks.start_soon(container_janitor, store)
-                from core.extensions.build_specs import available as builds_available
-                if builds_available():
-                    from core.extensions.build_worker import build_worker
-                    from core.extensions.build_maintenance import build_cache_janitor
-                    tasks.start_soon(build_worker, store)
-                    tasks.start_soon(build_cache_janitor, store)
+    await run_in_threadpool(
+        lambda: (
+            SqliteDurableApprovalStore(
+                bot_manager.metadata_store.path
+            ).reconcile_orphaned_pending_on_startup(),
+            SqliteTaskStore(
+                bot_manager.metadata_store.path
+            ).reconcile_orphaned_on_startup(),
+            SqliteSyncJobStore(
+                bot_manager.metadata_store.path
+            ).reconcile_orphaned_on_startup(),
+            cleanup_retention_records(bot_manager.metadata_store.path),
+        )
+    )
+
+    async with AsyncExitStack() as stack:
+        stack.push_async_exit(lambda *_exc: _mounted_mcp_pool.aclose())
+        await _mounted_mcp_pool.get_or_create("", "")
+        docker_enabled = (os.getenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() == "true"
+                          or os.getenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "").lower() == "true")
+        gc_enabled = os.getenv("TC_STUDIO_EXTENSION_GC_ENABLED", "true").lower() == "true"
+        observation_enabled = os.getenv("TC_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true").lower() == "true"
+        if docker_enabled or gc_enabled or observation_enabled:
+            from core.extensions.bundles import BundleStore
+            from core.extensions.maintenance import blob_janitor
+            from core.extensions.stdio import container_janitor
+            from core.extensions.store import ExtensionStore
+            from core.extensions.observation import observation_worker
+            from core.extensions.secrets import SecretConfigurationError, SecretVault
+            store = ExtensionStore(bot_manager.metadata_store.path)
             try:
-                yield
-            finally:
-                tasks.cancel_scope.cancel()
-    else:
-        yield
+                vault = SecretVault(store)
+            except SecretConfigurationError:
+                vault = None
+            async with anyio.create_task_group() as tasks:
+                if observation_enabled:
+                    tasks.start_soon(observation_worker, store, vault)
+                if gc_enabled:
+                    tasks.start_soon(blob_janitor, store, BundleStore(Path(store.path).parent / "extension-blobs"))
+                if docker_enabled:
+                    tasks.start_soon(container_janitor, store)
+                    from core.extensions.build_specs import available as builds_available
+                    if builds_available():
+                        from core.extensions.build_worker import build_worker
+                        from core.extensions.build_maintenance import build_cache_janitor
+                        tasks.start_soon(build_worker, store)
+                        tasks.start_soon(build_cache_janitor, store)
+                try:
+                    yield
+                finally:
+                    tasks.cancel_scope.cancel()
+        else:
+            yield
 
 
 app = FastAPI(title="TC Studio (Nova) - Tencent Cloud Multi-Service Architecture Studio", version="2.0.0", lifespan=lifespan)
@@ -148,6 +313,8 @@ app.add_middleware(
 
 app.include_router(agent_router)
 app.include_router(extensions_router)
+app.include_router(mcp_server_router)
+app.mount("/mcp", _mounted_mcp_asgi)
 
 # Both catalog operations rewrite files consumed by the shared registry. Keep
 # their file-write/reload critical section serialized even though they have
@@ -191,32 +358,40 @@ def _safe_csv_cell(value: Any) -> Any:
 
 
 def require_batch_task(task_id: str, user: CurrentUser = Depends(current_user)):
-    task = task_runner.get_task(task_id)
+    task = task_runner.tasks.get(task_id)
+    record = None if task is not None else task_runner.get_task_record(task_id)
+    if task is None and record is None:
+        task = task_runner.get_task(task_id)
     history_match = None
-    if task is None:
+    if task is None and record is None:
         history_match = next((item for item in load_history() if item.get("task_id") == task_id), None)
         if history_match is None:
             raise HTTPException(status_code=404, detail="Task not found")
 
-    scoped_record = (
-        {
+    if task is not None:
+        scoped_record = {
             "issuer": getattr(task, "issuer", ""),
             "tenant_id": getattr(task, "tenant_id", ""),
             "owner_id": getattr(task, "owner_id", None),
         }
-        if task is not None
-        else (history_match or {})
-    )
+    elif record is not None:
+        scoped_record = {
+            "issuer": record.get("issuer", ""),
+            "tenant_id": record.get("tenant_id", ""),
+            "owner_id": record.get("owner_subject") or None,
+        }
+    else:
+        scoped_record = history_match or {}
     record_issuer = str(scoped_record.get("issuer") or "")
     record_tenant = str(scoped_record.get("tenant_id") or "")
     if record_issuer != user.issuer or record_tenant != user.tenant_id:
         raise HTTPException(status_code=403, detail="无权访问该批处理任务")
     owner_id = scoped_record.get("owner_id")
     if user.is_admin:
-        return task or history_match
+        return task or record or history_match
     if not user.is_operator or not owner_id or owner_id != user.subject:
         raise HTTPException(status_code=403, detail="无权访问该批处理任务")
-    return task or history_match
+    return task or record or history_match
 
 
 @app.get("/api/auth/me")
@@ -266,6 +441,13 @@ app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
 
 # ---------------- 多环境配置管理与鉴权 ----------------
+from core.config import (
+    DEFAULT_ADMIN_USER,
+    DEFAULT_TC_REGION,
+    DEFAULT_TIM_DOMAIN,
+)
+
+
 class EnvironmentItem(BaseModel):
     id: str | None = None
     name: str = "未命名环境"
@@ -274,12 +456,12 @@ class EnvironmentItem(BaseModel):
     # 腾讯云 IM 专属配置
     sdkappid: int = 0
     secret_key: str | None = ""
-    admin_user: str = "administrator"
-    domain: str = "console.tim.qq.com"
+    admin_user: str = DEFAULT_ADMIN_USER
+    domain: str = DEFAULT_TIM_DOMAIN
     # 腾讯云 API 3.0 通用凭据 (云直播 / TRTC / VOD / COS 等通用)
     tc_secret_id: str | None = ""
     tc_secret_key: str | None = ""
-    tc_region: str | None = "ap-guangzhou"
+    tc_region: str | None = DEFAULT_TC_REGION
     tc_endpoint: str | None = "live.tencentcloudapi.com"
     # 云直播 (CSS) 专属配置 (推拉流域名与鉴权防盗链 Key)
     live_push_domain: str | None = ""
@@ -340,7 +522,7 @@ def api_save_environment(
     user: CurrentUser = Depends(require_admin),
 ):
     try:
-        data = save_environment(req.dict())
+        data = save_environment(req.model_dump())
         saved_env = data.get("saved_env") or {}
         _write_audit(
             user,
@@ -400,12 +582,11 @@ def test_connectivity(req: TestConnRequest | None = None, _user=Depends(require_
         target = cfg
     client = UniversalCloudClient(config=target)
 
-    req_service = (req.service if req and req.service else "").lower()
-    has_im = bool(target.get("sdkappid") and target.get("secret_key"))
-    has_tc = bool(target.get("tc_secret_id") and target.get("tc_secret_key"))
+    from core.service_registry import infer_default_service_from_config
 
+    req_service = (req.service if req and req.service else "").lower()
     if not req_service:
-        req_service = "live" if (has_tc and not has_im) else "im"
+        req_service = infer_default_service_from_config(target)
 
     try:
         res = client.test_connection(service=req_service)
@@ -431,7 +612,13 @@ def get_supported_services():
 
 @app.get("/api/apis")
 def get_registered_apis(service: str | None = None):
-    return {"status": "success", "data": registry.list_apis(service_type=service)}
+    keywords = get_configured_high_risk_keywords()
+    apis = registry.list_apis(service_type=service)
+    for item in apis:
+        api_id = str(item.get("api_id") or "")
+        api_meta = registry.get_api(api_id)
+        item["is_high_risk"] = is_high_risk_api(api_id, api_meta, keywords=keywords)
+    return {"status": "success", "data": apis}
 
 
 class LiveSignUrlRequest(BaseModel):
@@ -447,8 +634,16 @@ class LiveSignUrlRequest(BaseModel):
 def api_generate_live_url(req: LiveSignUrlRequest):
     """生成腾讯云直播推流与播放防盗链鉴权地址 (txSecret & txTime)"""
     cfg = load_config()
-    push_domain = req.domain or cfg.get("live_push_domain") or "push.yourdomain.com"
-    play_domain = req.domain or cfg.get("live_play_domain") or "play.yourdomain.com"
+    push_domain = (
+        req.domain
+        or cfg.get("live_push_domain")
+        or get_env("LIVE_DEFAULT_PUSH_DOMAIN", default="push.yourdomain.com")
+    )
+    play_domain = (
+        req.domain
+        or cfg.get("live_play_domain")
+        or get_env("LIVE_DEFAULT_PLAY_DOMAIN", default="play.yourdomain.com")
+    )
     push_key = req.key or cfg.get("live_push_key")
     play_key = req.key or cfg.get("live_play_key")
 
@@ -527,7 +722,7 @@ def invoke_single_api(api_id: str, req: ApiInvokeRequest, user: CurrentUser = De
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=f"入参不合法: {exc}") from exc
 
-    if not req.dry_run and is_high_risk_api(api_id, api_meta):
+    if not req.dry_run and is_high_risk_api(api_id, api_meta, keywords=get_configured_high_risk_keywords()):
         approved = {
             str(path).strip().lower()
             for path in req.approved_high_risk_paths
@@ -547,7 +742,10 @@ def invoke_single_api(api_id: str, req: ApiInvokeRequest, user: CurrentUser = De
                 detail="高危接口需要显式二次确认：confirm_high_risk=true 且 approved_high_risk_paths 包含该接口的 canonical ID 或 command",
             )
 
-    preview_data = client.generate_preview(api_meta, payload)
+    try:
+        preview_data = client.generate_preview(api_meta, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"接口配置或端点不合法: {exc}") from exc
     credentials_redacted = not user.is_admin
     if credentials_redacted:
         preview_data = _redact_preview_credentials(preview_data)
@@ -587,7 +785,10 @@ def invoke_single_api(api_id: str, req: ApiInvokeRequest, user: CurrentUser = De
             "cost_ms": 1
         }
 
-    resp = client.invoke_api(api_meta, payload)
+    try:
+        resp = client.invoke_api(api_meta, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"接口配置或端点不合法: {exc}") from exc
     _write_audit(
         user,
         action="api.invoke",
@@ -625,22 +826,48 @@ class BatchSyncRequest(BaseModel):
 
 
 @app.get("/api/docs/summary")
-def get_docs_summary(service: str | None = Query(None)):
+def get_docs_summary(
+    service: str | None = Query(None),
+    user: CurrentUser = Depends(current_user),
+):
+    user = _sync_request_user(user)
     apis_list = registry.list_apis()
     if service and service != "all":
         apis_list = [a for a in apis_list if (a.get("service_type") or "im") == service]
-    summary = doc_sync_manager.get_summary(apis_list)
+    try:
+        summary = doc_sync_manager.get_summary(
+            apis_list,
+            owner_id=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            is_admin=user.is_admin,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     return {"status": "success", "data": summary}
 
 
 @app.get("/api/docs/sync/status", dependencies=[Depends(require_operator)])
-def get_docs_sync_status():
-    status = doc_sync_manager.get_status()
+def get_docs_sync_status(user: CurrentUser = Depends(current_user)):
+    user = _sync_request_user(user)
+    try:
+        status = doc_sync_manager.get_status(
+            owner_id=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            is_admin=user.is_admin,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     return {"status": "success", "data": status}
 
 
 @app.post("/api/docs/sync/batch", dependencies=[Depends(require_operator)])
-def start_batch_docs_sync(req: BatchSyncRequest = BatchSyncRequest()):
+def start_batch_docs_sync(
+    req: BatchSyncRequest = BatchSyncRequest(),
+    user: CurrentUser = Depends(current_user),
+):
+    user = _sync_request_user(user)
     all_apis = registry.list_apis()
     if req.api_ids:
         target_set = set(req.api_ids)
@@ -650,13 +877,33 @@ def start_batch_docs_sync(req: BatchSyncRequest = BatchSyncRequest()):
     else:
         target_apis = all_apis
 
-    res = doc_sync_manager.start_batch_sync(target_apis, force=req.force, mode=req.mode or "auto")
+    try:
+        res = doc_sync_manager.start_batch_sync(
+            target_apis,
+            force=req.force,
+            mode=req.mode or "auto",
+            owner_id=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            is_admin=user.is_admin,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     return {"status": "success", "data": res}
 
 
 @app.post("/api/docs/sync/cancel", dependencies=[Depends(require_operator)])
-def cancel_batch_docs_sync():
-    res = doc_sync_manager.cancel_batch_sync()
+def cancel_batch_docs_sync(user: CurrentUser = Depends(current_user)):
+    user = _sync_request_user(user)
+    try:
+        res = doc_sync_manager.cancel_batch_sync(
+            owner_id=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            is_admin=user.is_admin,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     return {"status": "success", "data": res}
 
 
@@ -851,9 +1098,28 @@ def sync_single_api_doc(api_id: str, mode: str = Query("auto")):
 
 
 # ---------------- 腾讯云 API 3.0 公共规范与数据结构 ----------------
+_SUPPORTED_COMMON_SPECS_SERVICES = frozenset({"live"})
+
+
+def _normalize_common_specs_service(service: str) -> str:
+    normalized = str(service or "live").strip().lower()
+    if normalized not in _SUPPORTED_COMMON_SPECS_SERVICES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的公共规范服务 '{service}'，当前仅支持：{', '.join(sorted(_SUPPORTED_COMMON_SPECS_SERVICES))}",
+        )
+    return normalized
+
+
 @app.get("/api/common-specs")
 def get_common_specs(service: str = Query("live"), category: str | None = Query(None)):
-    specs = common_specs_manager.get_specs(service=service)
+    normalized_service = _normalize_common_specs_service(service)
+    specs = common_specs_manager.get_specs(service=normalized_service, allow_sync=False)
+    if not specs:
+        raise HTTPException(
+            status_code=503,
+            detail=f"服务 '{normalized_service}' 公共规范尚未同步，请由操作员执行同步",
+        )
     if category:
         if category in specs:
             return {"status": "success", "data": specs[category]}
@@ -871,56 +1137,95 @@ def lookup_common_error(code: str = Query(..., description="错误码，如 Fail
     return {"status": "success", "data": err}
 
 
-@app.post("/api/common-specs/sync", dependencies=[Depends(require_operator)])
-def sync_common_specs(service: str = Query("live")):
-    try:
-        specs = common_specs_manager.sync_all(service=service)
-        return {
-            "status": "success",
-            "message": "公共规范同步完成",
-            "data": {
-                "service": service,
-                "updated_at": specs.get("updated_at"),
-                "total_docs": specs.get("total_docs"),
-                "structs_count": specs.get("structs", {}).get("total_count", 0),
-                "errors_count": specs.get("errors", {}).get("total_count", 0),
-                "countries_count": specs.get("mappings", {}).get("countries_count", 0),
-            },
-        }
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"同步公共规范失败: {exc!s}") from exc
+def _run_common_specs_sync(service: str) -> dict[str, Any]:
+    """Run blocking official common-specs synchronization inside sync_task_manager."""
+    specs = common_specs_manager.sync_all(service=service)
+    return {
+        "service": service,
+        "updated_at": specs.get("updated_at"),
+        "total_docs": specs.get("total_docs"),
+        "structs_count": specs.get("structs", {}).get("total_count", 0),
+        "errors_count": specs.get("errors", {}).get("total_count", 0),
+        "countries_count": specs.get("mappings", {}).get("countries_count", 0),
+    }
 
+
+@app.post("/api/common-specs/sync", status_code=202, dependencies=[Depends(require_operator)])
+def sync_common_specs(
+    service: str = Query("live"),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    user: CurrentUser = Depends(current_user),
+):
+    """Start asynchronous synchronization of service common specs."""
+    normalized_service = _normalize_common_specs_service(service)
+    user = _sync_request_user(user)
+    if not isinstance(idempotency_key, str):
+        idempotency_key = None
+    result = sync_task_manager.start(
+        f"common_specs:{normalized_service}",
+        lambda svc=normalized_service: _run_common_specs_sync(svc),
+        owner_id=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        is_admin=user.is_admin,
+        idempotency_key=idempotency_key,
+    )
+    _write_audit(
+        user,
+        action="sync.common_specs.start",
+        resource_type="sync_job",
+        resource_id=result.get("task_id"),
+        metadata={"service": normalized_service, "status": result.get("status")},
+    )
+    return _sync_task_response(result)
+
+
+@app.get("/api/common-specs/sync/status", dependencies=[Depends(require_operator)])
+def get_common_specs_sync_status(
+    service: str = Query("live"),
+    task_id: str | None = Query(default=None),
+    user: CurrentUser = Depends(current_user),
+):
+    """Poll asynchronous common-specs sync task status."""
+    normalized_service = _normalize_common_specs_service(service)
+    user = _sync_request_user(user)
+    if not isinstance(task_id, str):
+        task_id = None
+    try:
+        status = sync_task_manager.get_status(
+            f"common_specs:{normalized_service}",
+            task_id,
+            owner_id=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            is_admin=user.is_admin,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if task_id and status.get("task_id") is None:
+        raise HTTPException(status_code=404, detail="公共规范同步任务不存在")
+    return {"status": "success", "data": status}
+
+
+from core.agent.file_parser import (
+    MAX_OFFICE_ZIP_MEMBERS as MAX_SPREADSHEET_ZIP_MEMBERS,
+    MAX_SPREADSHEET_EXPANDED_BYTES,
+    validate_zip_archive,
+)
 
 MAX_BATCH_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_BATCH_INPUT_BYTES = 32 * 1024 * 1024
-MAX_SPREADSHEET_EXPANDED_BYTES = 64 * 1024 * 1024
 MAX_SPREADSHEET_ROWS = 100_000
 MAX_SPREADSHEET_COLUMNS = 200
-MAX_SPREADSHEET_ZIP_MEMBERS = 10_000
-MIN_SPREADSHEET_ZIP_RATIO_CHECK_BYTES = 512 * 1024
 
 
 def _validate_xlsx_archive(content: bytes) -> None:
-    try:
-        with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            members = archive.infolist()
-            if len(members) > MAX_SPREADSHEET_ZIP_MEMBERS:
-                raise ValueError("Excel 压缩包成员数量超过安全上限")
-            total_size = 0
-            for info in members:
-                if info.file_size > MAX_SPREADSHEET_EXPANDED_BYTES:
-                    raise ValueError("Excel 压缩成员解压后超过限制")
-                total_size += info.file_size
-                if total_size > MAX_SPREADSHEET_EXPANDED_BYTES:
-                    raise ValueError("Excel 文件解压后总大小超过限制")
-                if (
-                    info.compress_size
-                    and info.file_size > MIN_SPREADSHEET_ZIP_RATIO_CHECK_BYTES
-                    and info.file_size / info.compress_size > 200
-                ):
-                    raise ValueError("检测到异常高压缩比，拒绝可能的压缩炸弹")
-    except (OSError, zipfile.BadZipFile) as exc:
-        raise ValueError("Excel 压缩包结构无效") from exc
+    """Delegate Excel ZIP bomb validation to the shared core archive validator."""
+    validate_zip_archive(
+        content,
+        max_expanded_bytes=MAX_SPREADSHEET_EXPANDED_BYTES,
+        max_members=MAX_SPREADSHEET_ZIP_MEMBERS,
+    )
 
 def _spreadsheet_cell(value: Any) -> Any:
     """保留 Excel 已识别的数字和布尔值；其余类型仍按字符串传递。"""
@@ -967,11 +1272,15 @@ def _parse_batch_upload(filename: str, content: bytes) -> tuple[list[dict], str 
             return [], str(exc)
     elif filename.endswith(".csv"):
         text = content.decode("utf-8-sig", errors="ignore")
-        reader = csv.DictReader(io.StringIO(text))
+        reader = csv.DictReader(io.StringIO(text), restval="")
         for row_index, row in enumerate(reader, start=1):
             if row_index > MAX_SPREADSHEET_ROWS:
                 return [], "CSV 行数超过限制"
-            rows.append({k.strip(): str(v).strip() for k, v in row.items() if k})
+            rows.append({
+                str(k).strip(): ("" if v is None else str(v).strip())
+                for k, v in row.items()
+                if k is not None and str(k).strip()
+            })
     elif filename.endswith(".json"):
         try:
             data = json.loads(content.decode("utf-8", errors="ignore"))
@@ -996,9 +1305,12 @@ async def upload_batch_file(file: UploadFile = File(...)):
     filename = raw_filename.lower()
     if not filename:
         raise HTTPException(status_code=400, detail="上传文件名不能为空")
-    raw_content = await file.read(10 * 1024 * 1024 + 1)
-    if len(raw_content) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="批处理文件超过 10 MiB 限制")
+    raw_content = await file.read(MAX_BATCH_UPLOAD_BYTES + 1)
+    if len(raw_content) > MAX_BATCH_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"批处理文件超过 {MAX_BATCH_UPLOAD_BYTES // (1024 * 1024)} MiB 限制",
+        )
     rows, error_message = await run_in_threadpool(_parse_batch_upload, filename, raw_content)
     if error_message:
         return {"status": "fail", "message": error_message}
@@ -1058,7 +1370,7 @@ class CreateBatchRequest(BaseModel):
     api_id: str
     # Keep task/result persistence and CSV exports bounded even when callers
     # bypass the spreadsheet upload endpoint and submit JSON directly.
-    items: list[dict] = Field(..., max_length=100_000)
+    items: list[dict] = Field(..., max_length=MAX_SPREADSHEET_ROWS)
     delay_sec: float | None = 0.05
     dry_run: bool | None = False
     confirm_high_risk: bool = False
@@ -1100,7 +1412,7 @@ def create_batch_task(
             metadata={"api_id": req.api_id, "reason": "api_not_registered"},
         )
         raise HTTPException(status_code=404, detail=f"API {req.api_id} 未注册")
-    if not req.dry_run and is_high_risk_api(req.api_id, api_meta):
+    if not req.dry_run and is_high_risk_api(req.api_id, api_meta, keywords=get_configured_high_risk_keywords()):
         approved = {
             str(path).strip().lower()
             for path in req.approved_high_risk_paths
@@ -1273,12 +1585,13 @@ def stream_batch_events(task_id: str):
         raise HTTPException(status_code=404, detail="Task not found")
 
     if getattr(task, "persistent", False):
-        def persistent_event_generator():
+        async def persistent_event_generator():
             last_sequence = -1
             terminal_status = {"COMPLETED", "CANCELLED", "FAILED", "UNKNOWN"}
             terminal_events = {"complete", "error"}
             while True:
-                events = task_runner.list_task_events(
+                events = await run_in_threadpool(
+                    task_runner.list_task_events,
                     task_id,
                     after_sequence=last_sequence,
                 )
@@ -1288,24 +1601,50 @@ def stream_batch_events(task_id: str):
                         yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
                         if evt.get("type") in terminal_events:
                             return
+                    if len(events) >= MAX_EVENTS_PER_TASK:
+                        continue
 
-                record = task_runner.get_task_record(task_id)
+                record = await run_in_threadpool(task_runner.get_task_record, task_id)
                 if record is None:
                     return
-                if str(record.get("status")) in terminal_status:
+                status_text = str(record.get("status") or "")
+                if status_text in terminal_status:
                     # A terminal row without an event can happen if a worker
-                    # died between the two commits.  Do not keep a client
-                    # connected forever; the task detail endpoint remains the
-                    # source of truth for that incomplete event stream.
-                    trailing = task_runner.list_task_events(
+                    # died between the two commits. Drain any late event first,
+                    # then synthesize one terminal frame so EventSource closes cleanly.
+                    trailing = await run_in_threadpool(
+                        task_runner.list_task_events,
                         task_id,
                         after_sequence=last_sequence,
                     )
-                    if not trailing:
-                        return
-                    continue
-                yield ": keep-alive\n\n"
-                time.sleep(1.0)
+                    if trailing:
+                        continue
+                    synthetic_event = (
+                        {
+                            "type": "error",
+                            "data": {
+                                "message": record.get("error_message") or "批量任务未能完成",
+                                "status": status_text,
+                            },
+                            "timestamp": time.time(),
+                        }
+                        if status_text in {"FAILED", "UNKNOWN"}
+                        else {
+                            "type": "complete",
+                            "data": {
+                                "status": status_text,
+                                "total": int(record.get("total") or 0),
+                                "success": int(record.get("success_count") or 0),
+                                "failed": int(record.get("failed_count") or 0),
+                            },
+                            "timestamp": time.time(),
+                        }
+                    )
+                    yield f"data: {json.dumps(synthetic_event, ensure_ascii=False)}\n\n"
+                    return
+                if not events:
+                    yield ": keep-alive\n\n"
+                await anyio.sleep(1.0)
 
         return StreamingResponse(
             persistent_event_generator(),
@@ -1498,8 +1837,11 @@ def export_csv(task_id: str, only_failed: bool = False):
         else:
             raise HTTPException(status_code=404, detail="Task results not found")
 
-    if result_count > 100_000:
-        raise HTTPException(status_code=413, detail="批处理导出行数超过 100000 条安全上限")
+    if result_count > MAX_SPREADSHEET_ROWS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"批处理导出行数超过 {MAX_SPREADSHEET_ROWS} 条安全上限",
+        )
 
     def include_result(row: dict) -> bool:
         return not only_failed or row.get("_status") != "OK" or row.get("_err_code") != 0
@@ -1614,23 +1956,24 @@ def get_history_detail(
     offset: int = Query(default=0, ge=0, description="结果行起始偏移"),
     limit: int = Query(default=1000, ge=1, le=5000, description="单页结果行数"),
 ):
-    history = load_history()
-    match = next((h for h in history if h.get("task_id") == task_id), None)
-    if match is None:
-        record = task_runner.get_task_record(task_id)
-        if record is not None:
-            match = {
-                "task_id": record["task_id"],
-                "api_id": record["api_id"],
-                "owner_id": record.get("owner_subject") or None,
-                "status": record["status"],
-                "total": int(record.get("total") or 0),
-                "success": int(record.get("success_count") or 0),
-                "failed": int(record.get("failed_count") or 0),
-                "result_count": int(record.get("success_count") or 0)
-                + int(record.get("failed_count") or 0),
-                "results_path": record.get("result_location"),
-            }
+    match = None
+    record = task_runner.get_task_record(task_id)
+    if record is not None:
+        match = {
+            "task_id": record["task_id"],
+            "api_id": record["api_id"],
+            "owner_id": record.get("owner_subject") or None,
+            "status": record["status"],
+            "total": int(record.get("total") or 0),
+            "success": int(record.get("success_count") or 0),
+            "failed": int(record.get("failed_count") or 0),
+            "result_count": int(record.get("success_count") or 0)
+            + int(record.get("failed_count") or 0),
+            "results_path": record.get("result_location"),
+        }
+    else:
+        history = load_history()
+        match = next((h for h in history if h.get("task_id") == task_id), None)
     if not match:
         raise HTTPException(status_code=404, detail="History record not found")
     # Keep the file backed format for now, but do not send an entire large
@@ -1699,7 +2042,7 @@ def delete_single_history(
 
 @app.delete("/api/history", dependencies=[Depends(require_admin)])
 def delete_all_history(user: CurrentUser = Depends(current_user)):
-    if not clear_history():
+    if not clear_history(issuer=user.issuer, tenant_id=user.tenant_id):
         raise HTTPException(status_code=503, detail="历史清理暂时失败，请稍后重试")
     _write_audit(
         user,
@@ -1723,8 +2066,11 @@ if __name__ == "__main__":
     set_default_env("AUTH_ENABLED", "false")
     reload_auth_settings()
 
+    host = get_env("HOST", default="127.0.0.1") or "127.0.0.1"
+    port = int(get_env("PORT", default="8000") or "8000")
+
     print("\n" + "=" * 60)
     print("🚀 TC Studio (Nova) - 腾讯云多业务云架构控制台启动中...")
-    print("👉 请在浏览器打开: http://127.0.0.1:8000")
+    print(f"👉 请在浏览器打开: http://{host}:{port}")
     print("=" * 60 + "\n")
-    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("app:app", host=host, port=port, reload=True)

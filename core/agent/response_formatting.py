@@ -160,7 +160,116 @@ def format_execution_observation(
     return f"```bash\n{text}\n```"
 
 
+_STREAM_THINK_TAGS = ("<think>", "</think>")
+_STREAM_OUTSIDE_TAGS = ("<think>", "</think>", "<code>", "</code>", "```")
+_STREAM_TAG_RE = re.compile(r"</?(?:think|code)>|```", re.IGNORECASE)
+_STREAM_THINK_CLOSE_RE = re.compile(r"</?think>", re.IGNORECASE)
+
+
+def _longest_suffix_prefix(buf: str, candidates: tuple[str, ...]) -> int:
+    max_len = max((len(c) for c in candidates), default=0) - 1
+    if max_len <= 0 or not buf:
+        return 0
+    lowered = buf.lower()
+    limit = min(len(buf), max_len)
+    for k in range(limit, 0, -1):
+        suffix = lowered[-k:]
+        if any(c.startswith(suffix) for c in candidates):
+            return k
+    return 0
+
+
+class StreamThoughtSplitter:
+    """Stateful stream parser that separates thought text from split tags/code blocks."""
+
+    def __init__(self) -> None:
+        self.in_think = False
+        self.in_code = False
+        self._code_fence = ""
+        self._pending = ""
+
+    def reset(self) -> None:
+        self.in_think = False
+        self.in_code = False
+        self._code_fence = ""
+        self._pending = ""
+
+    def feed(self, delta: str) -> str:
+        if not delta:
+            return ""
+        buf = self._pending + delta
+        self._pending = ""
+        out_parts: list[str] = []
+
+        while buf:
+            if self.in_think:
+                match = _STREAM_THINK_CLOSE_RE.search(buf)
+                if match:
+                    out_parts.append(buf[: match.start()])
+                    if match.group(0).lower() == "</think>":
+                        self.in_think = False
+                    buf = buf[match.end() :]
+                    continue
+                hold = _longest_suffix_prefix(buf, _STREAM_THINK_TAGS)
+                if hold > 0:
+                    out_parts.append(buf[:-hold])
+                    self._pending = buf[-hold:]
+                else:
+                    out_parts.append(buf)
+                break
+
+            if self.in_code:
+                close_token = self._code_fence or "```"
+                idx = (
+                    buf.lower().find(close_token)
+                    if close_token == "</code>"
+                    else buf.find(close_token)
+                )
+                if idx != -1:
+                    self.in_code = False
+                    self._code_fence = ""
+                    buf = buf[idx + len(close_token) :]
+                    continue
+                hold = _longest_suffix_prefix(buf, (close_token,))
+                if hold > 0:
+                    self._pending = buf[-hold:]
+                break
+
+            match = _STREAM_TAG_RE.search(buf)
+            if match:
+                out_parts.append(buf[: match.start()])
+                token = match.group(0).lower()
+                if token == "<think>":
+                    self.in_think = True
+                elif token == "<code>":
+                    self.in_code = True
+                    self._code_fence = "</code>"
+                elif token == "```":
+                    self.in_code = True
+                    self._code_fence = "```"
+                buf = buf[match.end() :]
+                continue
+
+            hold = _longest_suffix_prefix(buf, _STREAM_OUTSIDE_TAGS)
+            if hold > 0:
+                out_parts.append(buf[:-hold])
+                self._pending = buf[-hold:]
+            else:
+                out_parts.append(buf)
+            break
+
+        return "".join(out_parts)
+
+    def flush(self) -> str:
+        rem = self._pending
+        self._pending = ""
+        if self.in_code or not rem:
+            return ""
+        return _STREAM_TAG_RE.sub("", rem)
+
+
 __all__ = [
+    "StreamThoughtSplitter",
     "clean_final_answer",
     "extract_clean_thought",
     "format_execution_observation",

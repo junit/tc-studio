@@ -214,6 +214,16 @@ async def test_remote_deadline_opens_the_circuit(runtime_probe, phase):
 @pytest.mark.parametrize("kind", ["tool", "prompt"])
 async def test_interactive_rpc_deadline_counts_once_without_replaying(runtime_probe, monkeypatch, kind):
     probe = runtime_probe
+    short_config = probe.config.model_copy(update={"connect_timeout": 1, "call_timeout": 1})
+    probe.asset = probe.store.save_asset(
+        probe.scope,
+        kind="mcp",
+        asset_id=probe.asset["id"],
+        name="runtime probe",
+        config=short_config.model_dump(),
+        expected_version=probe.asset["version"],
+    )
+    probe.config = short_config
     tool = types.Tool.model_validate({"name": "hang", "inputSchema": {"type": "object"}})
     prompt = types.Prompt(name="hang")
     definition = tool.model_dump(mode="json", by_alias=True, exclude_none=True)

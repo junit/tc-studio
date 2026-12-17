@@ -105,9 +105,10 @@ def _secure_file(path: Path) -> None:
         pass
 
 
-def _connection(path: str) -> sqlite3.Connection:
+def _connection(path: str, *, configure_wal: bool = False) -> sqlite3.Connection:
     target = Path(path)
-    _secure_directory(target.parent)
+    if configure_wal:
+        _secure_directory(target.parent)
     connection = sqlite3.connect(
         str(target),
         timeout=SQLITE_BUSY_TIMEOUT_MS / 1000,
@@ -116,23 +117,24 @@ def _connection(path: str) -> sqlite3.Connection:
     connection.row_factory = sqlite3.Row
     connection.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
     connection.execute("PRAGMA foreign_keys = ON")
-    # WAL lets readers continue while a writer commits. It is appropriate for
-    # the supported single-host local-disk deployment; PostgreSQL is required
-    # when the database file must be shared across hosts.
-    journal_mode_error: sqlite3.OperationalError | None = None
-    for attempt in range(SQLITE_JOURNAL_MODE_RETRIES):
-        try:
-            connection.execute("PRAGMA journal_mode = WAL")
-            journal_mode_error = None
-            break
-        except sqlite3.OperationalError as exc:
-            message = str(exc).lower()
-            if "locked" not in message or attempt == SQLITE_JOURNAL_MODE_RETRIES - 1:
-                raise
-            journal_mode_error = exc
-            time.sleep(SQLITE_JOURNAL_MODE_RETRY_DELAY_SECONDS)
-    if journal_mode_error is not None:
-        raise journal_mode_error
+    if configure_wal:
+        # WAL lets readers continue while a writer commits. It is appropriate for
+        # the supported single-host local-disk deployment; PostgreSQL is required
+        # when the database file must be shared across hosts.
+        journal_mode_error: sqlite3.OperationalError | None = None
+        for attempt in range(SQLITE_JOURNAL_MODE_RETRIES):
+            try:
+                connection.execute("PRAGMA journal_mode = WAL")
+                journal_mode_error = None
+                break
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if "locked" not in message or attempt == SQLITE_JOURNAL_MODE_RETRIES - 1:
+                    raise
+                journal_mode_error = exc
+                time.sleep(SQLITE_JOURNAL_MODE_RETRY_DELAY_SECONDS)
+        if journal_mode_error is not None:
+            raise journal_mode_error
     # Task reservations, idempotency rows and audit facts must survive a
     # process or host power loss as far as SQLite can guarantee on the local
     # filesystem.  NORMAL is faster but can lose the newest WAL commits after
@@ -194,6 +196,7 @@ CREATE TABLE IF NOT EXISTS batch_tasks (
     request_hash TEXT,
     items_json TEXT,
     environment_id TEXT,
+    delay_sec REAL,
     worker_id TEXT,
     lease_until REAL,
     last_heartbeat REAL,
@@ -520,6 +523,57 @@ CREATE TABLE IF NOT EXISTS rag_chunks (
     PRIMARY KEY (document_key, chunk_index),
     FOREIGN KEY (document_key) REFERENCES rag_documents(document_key) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS durable_approvals (
+    approval_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    run_id TEXT NOT NULL DEFAULT '',
+    issuer TEXT NOT NULL DEFAULT '',
+    tenant_id TEXT NOT NULL DEFAULT '',
+    owner_subject TEXT NOT NULL DEFAULT 'local',
+    kind TEXT NOT NULL DEFAULT 'cloud_api',
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    api_path TEXT NOT NULL DEFAULT '',
+    api_id TEXT NOT NULL DEFAULT '',
+    canonical_action TEXT NOT NULL DEFAULT '',
+    service TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    action_digest TEXT NOT NULL DEFAULT '',
+    environment_id TEXT NOT NULL DEFAULT '',
+    warning TEXT NOT NULL DEFAULT '',
+    target_summary TEXT NOT NULL DEFAULT '',
+    original_prompt TEXT NOT NULL DEFAULT '',
+    context_summary TEXT NOT NULL DEFAULT '',
+    decision TEXT,
+    decided_by TEXT NOT NULL DEFAULT '',
+    decided_at REAL,
+    resumed_run_id TEXT,
+    execution_result_json TEXT,
+    created_at REAL NOT NULL,
+    expires_at REAL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_durable_approvals_scope
+    ON durable_approvals(bot_id, issuer, tenant_id, owner_subject, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_events_issuer_tenant_created
+    ON audit_events(issuer, tenant_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_audit_events_created_at
+    ON audit_events(created_at);
+
+CREATE INDEX IF NOT EXISTS idx_sync_jobs_scope_created
+    ON sync_jobs(kind, issuer, tenant_id, owner_subject, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_sync_jobs_status_lease
+    ON sync_jobs(status, lease_until);
+
+CREATE INDEX IF NOT EXISTS idx_batch_task_tombstones_deleted_at
+    ON batch_task_tombstones(deleted_at);
+
+CREATE INDEX IF NOT EXISTS idx_durable_approvals_status_updated
+    ON durable_approvals(status, updated_at);
 """
 
 
@@ -583,6 +637,33 @@ _AUDIT_SENSITIVE_TOKEN_KEYS = frozenset(
 )
 
 
+def _strip_bot_definition_secrets(value: Any) -> Any:
+    """Deep-copy a BOT definition while stripping secret values without truncating text."""
+    if isinstance(value, Mapping):
+        result: dict[str, Any] = {}
+        for raw_key, raw_value in value.items():
+            key = str(raw_key)
+            if key == "model_override" and isinstance(raw_value, Mapping):
+                cleaned_override: dict[str, Any] = {}
+                for ov_key, ov_val in raw_value.items():
+                    ov_name = str(ov_key)
+                    lowered = ov_name.lower().replace("-", "_")
+                    if (
+                        any(part in lowered for part in _AUDIT_SENSITIVE_KEY_PARTS)
+                        or lowered in _AUDIT_SENSITIVE_TOKEN_KEYS
+                        or lowered.endswith("_token")
+                    ):
+                        continue
+                    cleaned_override[ov_name] = _strip_bot_definition_secrets(ov_val)
+                result[key] = cleaned_override
+            else:
+                result[key] = _strip_bot_definition_secrets(raw_value)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_strip_bot_definition_secrets(item) for item in value]
+    return value
+
+
 def _sanitize_audit_metadata(value: Any, *, depth: int = 0) -> Any:
     """Keep audit metadata useful without turning it into a secret sink."""
     if depth > 3:
@@ -634,7 +715,7 @@ class SqliteWebRequestLimiter:
         lease = uuid.uuid4().hex
         connection = open_database(self.path)
         try:
-            connection.execute("PRAGMA busy_timeout = 250")
+            connection.execute("PRAGMA busy_timeout = 2000")
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("DELETE FROM web_request_leases WHERE expires_at <= ?", (now,))
             connection.execute("DELETE FROM web_request_rates WHERE window_start < ?", (window - 60,))
@@ -674,7 +755,7 @@ class SqliteWebRequestLimiter:
     def release(self, lease: str) -> None:
         connection = open_database(self.path)
         try:
-            connection.execute("PRAGMA busy_timeout = 250")
+            connection.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
             connection.execute("DELETE FROM web_request_leases WHERE lease_id = ?", (lease,))
         finally:
             connection.close()
@@ -686,6 +767,14 @@ class SqliteAppSettingsStore:
     这里保存的是非机密、需要被多个进程共同看到的配置事实。密钥、Token
     和私钥仍然必须留在环境变量、受限文件或外部 Secret Store 中。
     """
+
+    _BATCH_TASK_SUMMARY_COLUMNS = (
+        "task_id, issuer, tenant_id, owner_subject, api_id, status, "
+        "current_index, total, success_count, failed_count, dry_run, "
+        "request_hash, environment_id, delay_sec, worker_id, lease_until, "
+        "last_heartbeat, attempt, error_message, result_location, "
+        "created_at, started_at, finished_at, updated_at"
+    )
 
     def __init__(self, path: str | None = None):
         self.path = database_path(path)
@@ -811,6 +900,14 @@ class SqliteAppSettingsStore:
 class SqliteAuditStore:
     """Append-only audit event adapter shared by API and worker boundaries."""
 
+    _BATCH_TASK_SUMMARY_COLUMNS = (
+        "task_id, issuer, tenant_id, owner_subject, api_id, status, "
+        "current_index, total, success_count, failed_count, dry_run, "
+        "request_hash, environment_id, delay_sec, worker_id, lease_until, "
+        "last_heartbeat, attempt, error_message, result_location, "
+        "created_at, started_at, finished_at, updated_at"
+    )
+
     def __init__(self, path: str | None = None):
         self.path = database_path(path)
 
@@ -897,6 +994,14 @@ class SqliteOrchestrationStore:
 
     MAX_EVENTS = 500
     MAX_RECORD_BYTES = 64 * 1024
+
+    _BATCH_TASK_SUMMARY_COLUMNS = (
+        "task_id, issuer, tenant_id, owner_subject, api_id, status, "
+        "current_index, total, success_count, failed_count, dry_run, "
+        "request_hash, environment_id, delay_sec, worker_id, lease_until, "
+        "last_heartbeat, attempt, error_message, result_location, "
+        "created_at, started_at, finished_at, updated_at"
+    )
 
     def __init__(self, path: str | None = None):
         self.path = database_path(path)
@@ -1086,6 +1191,14 @@ class SqliteBotMetadataStore:
     integrity references live in SQLite, while uploaded documents and skill
     source code remain addressed through ``blob_uri``/``code_uri``.
     """
+
+    _BATCH_TASK_SUMMARY_COLUMNS = (
+        "task_id, issuer, tenant_id, owner_subject, api_id, status, "
+        "current_index, total, success_count, failed_count, dry_run, "
+        "request_hash, environment_id, delay_sec, worker_id, lease_until, "
+        "last_heartbeat, attempt, error_message, result_location, "
+        "created_at, started_at, finished_at, updated_at"
+    )
 
     def __init__(self, path: str | None = None):
         self.path = database_path(path)
@@ -1495,6 +1608,30 @@ class SqliteBotMetadataStore:
             rows = connection.execute(
                 "SELECT * FROM bots ORDER BY updated_at DESC, bot_id ASC"
             ).fetchall()
+            if not rows:
+                return []
+            bot_ids = sorted({str(row["bot_id"]) for row in rows})
+            placeholders = ", ".join("?" for _ in bot_ids)
+            guideline_map: dict[tuple[str, str, str, str], list[sqlite3.Row]] = {}
+            all_guideline_rows = connection.execute(
+                f"""
+                SELECT bot_id, issuer, tenant_id, owner_subject,
+                       guideline_id, instruction, reason, created_at
+                FROM bot_guidelines
+                WHERE bot_id IN ({placeholders})
+                ORDER BY created_at ASC, guideline_id ASC
+                """,
+                tuple(bot_ids),
+            ).fetchall()
+            for g_row in all_guideline_rows:
+                g_key = (
+                    str(g_row["bot_id"]),
+                    str(g_row["issuer"] or ""),
+                    str(g_row["tenant_id"] or ""),
+                    str(g_row["owner_subject"] or ""),
+                )
+                guideline_map.setdefault(g_key, []).append(g_row)
+
             result: list[dict[str, Any]] = []
             for row in rows:
                 definition = _json_load_object(row["definition_json"])
@@ -1505,23 +1642,24 @@ class SqliteBotMetadataStore:
                 definition["tenant_id"] = str(row["tenant_id"] or "")
                 definition["created_at"] = str(row["created_at"])
                 definition["updated_at"] = str(row["updated_at"])
-                guideline_owner = "" if row["visibility"] != "public" and row["owner_subject"] == "local" and not row["issuer"] and not row["tenant_id"] else str(row["owner_subject"] or "")
-                guideline_rows = connection.execute(
-                    """
-                    SELECT guideline_id, instruction, reason, created_at
-                    FROM bot_guidelines
-                    WHERE bot_id = ? AND issuer = ? AND tenant_id = ?
-                      AND owner_subject = ?
-                    ORDER BY created_at ASC, guideline_id ASC
-                    """,
+                guideline_owner = (
+                    ""
+                    if row["visibility"] != "public"
+                    and row["owner_subject"] == "local"
+                    and not row["issuer"]
+                    and not row["tenant_id"]
+                    else str(row["owner_subject"] or "")
+                )
+                g_rows = guideline_map.get(
                     (
                         str(row["bot_id"]),
                         str(row["issuer"] or ""),
                         str(row["tenant_id"] or ""),
                         guideline_owner,
                     ),
-                ).fetchall()
-                definition["learned_guidelines"] = self._decode_guidelines(guideline_rows)
+                    [],
+                )
+                definition["learned_guidelines"] = self._decode_guidelines(g_rows)
                 result.append(definition)
             return result
         finally:
@@ -1557,7 +1695,7 @@ class SqliteBotMetadataStore:
     def upsert_bot(self, record: Mapping[str, Any]) -> None:
         now = str(record.get("updated_at") or datetime.now(timezone.utc).isoformat())
         created = str(record.get("created_at") or now)
-        definition = dict(_sanitize_audit_metadata(record.get("definition") or {}))
+        definition = dict(_strip_bot_definition_secrets(record.get("definition") or {}))
         # Guidelines are a child table so independent processes can append or
         # remove one row without replacing the complete BOT definition.
         definition.pop("learned_guidelines", None)
@@ -1602,7 +1740,7 @@ class SqliteBotMetadataStore:
         """Insert a new BOT without allowing a concurrent creator to overwrite it."""
         now = str(record.get("updated_at") or datetime.now(timezone.utc).isoformat())
         created = str(record.get("created_at") or now)
-        definition = dict(_sanitize_audit_metadata(record.get("definition") or {}))
+        definition = dict(_strip_bot_definition_secrets(record.get("definition") or {}))
         definition.pop("learned_guidelines", None)
         owner_subject = record.get("owner_subject")
         connection = self._open()
@@ -2491,6 +2629,47 @@ class SqliteBotMetadataStore:
         finally:
             connection.close()
 
+    def get_latest_topic_id(
+        self,
+        bot_id: str,
+        *,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "",
+    ) -> tuple[int, str]:
+        """Return (total_message_count, latest_topic_id) for the conversation session."""
+        session_id = self.session_id(
+            bot_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+        )
+        connection = self._open()
+        try:
+            count_row = connection.execute(
+                "SELECT COUNT(*) FROM conversation_messages WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            total_count = int(count_row[0] or 0) if count_row is not None else 0
+            if total_count == 0:
+                return 0, ""
+            rows = connection.execute(
+                """
+                SELECT metadata_json
+                FROM conversation_messages
+                WHERE session_id = ? AND role = 'system'
+                ORDER BY sequence DESC
+                """,
+                (session_id,),
+            ).fetchall()
+            for row in rows:
+                meta = _json_load_value(row["metadata_json"], default={})
+                if isinstance(meta, dict) and meta.get("kind") == "topic_boundary":
+                    return total_count, str(meta.get("topic_id") or "")
+            return total_count, ""
+        finally:
+            connection.close()
+
     def truncate_conversation(
         self,
         *,
@@ -2919,16 +3098,18 @@ class SqliteBotMetadataStore:
         issuer: str = "",
         tenant_id: str = "",
         owner_subject: str = "",
+        enabled_only: bool = False,
     ) -> list[dict[str, Any]]:
         connection = self._open()
         try:
+            enabled_clause = " AND d.status = 'ENABLED'" if enabled_only else ""
             rows = connection.execute(
-                """
+                f"""
                 SELECT c.*, d.name
                 FROM rag_chunks c
                 JOIN rag_documents d ON d.document_key = c.document_key
                 WHERE d.bot_id = ? AND d.issuer = ? AND d.tenant_id = ?
-                  AND d.owner_subject = ?
+                  AND d.owner_subject = ?{enabled_clause}
                 ORDER BY d.document_id ASC, c.chunk_index ASC
                 """,
                 (str(bot_id), issuer, tenant_id, owner_subject),
@@ -3202,6 +3383,14 @@ class SqliteTaskStore:
         }
     )
 
+    _BATCH_TASK_SUMMARY_COLUMNS = (
+        "task_id, issuer, tenant_id, owner_subject, api_id, status, "
+        "current_index, total, success_count, failed_count, dry_run, "
+        "request_hash, environment_id, delay_sec, worker_id, lease_until, "
+        "last_heartbeat, attempt, error_message, result_location, "
+        "created_at, started_at, finished_at, updated_at"
+    )
+
     def __init__(self, path: str | None = None):
         self.path = database_path(path)
 
@@ -3232,13 +3421,13 @@ class SqliteTaskStore:
                 INSERT OR IGNORE INTO batch_tasks (
                     task_id, issuer, tenant_id, owner_subject, api_id, status,
                     current_index, total, success_count, failed_count, dry_run,
-                    request_hash, items_json, environment_id, worker_id,
-                    lease_until, last_heartbeat, attempt, error_message,
-                    result_location, created_at, started_at, finished_at,
-                    updated_at
+                    request_hash, items_json, environment_id, delay_sec,
+                    worker_id, lease_until, last_heartbeat, attempt,
+                    error_message, result_location, created_at, started_at,
+                    finished_at, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -3256,6 +3445,7 @@ class SqliteTaskStore:
                     record.get("request_hash"),
                     record.get("items_json"),
                     record.get("environment_id"),
+                    record.get("delay_sec"),
                     record.get("worker_id"),
                     record.get("lease_until"),
                     record.get("last_heartbeat"),
@@ -3295,14 +3485,15 @@ class SqliteTaskStore:
         task_id: str,
         *,
         reconcile_expired: bool = True,
+        include_items: bool = True,
     ) -> dict[str, Any] | None:
+        cols = "*" if include_items else self._BATCH_TASK_SUMMARY_COLUMNS
         connection = self._open()
         try:
             if reconcile_expired:
                 self._reconcile_expired_locked(connection, task_id, time.time())
-                connection.commit()
             row = connection.execute(
-                "SELECT * FROM batch_tasks WHERE task_id = ?",
+                f"SELECT {cols} FROM batch_tasks WHERE task_id = ?",
                 (str(task_id),),
             ).fetchone()
             return dict(row) if row is not None else None
@@ -3327,44 +3518,60 @@ class SqliteTaskStore:
             return False
         lease_until = row["lease_until"]
         if (
-            row["status"] != "RUNNING"
+            row["status"] not in {"RUNNING", "PAUSED"}
             or lease_until is None
             or float(lease_until) > now
         ):
             return False
-        connection.execute(
-            """
-            UPDATE batch_tasks
-            SET status = 'UNKNOWN',
-                worker_id = NULL,
-                lease_until = NULL,
-                error_message = COALESCE(
-                    error_message,
-                    'worker lease expired; execution outcome unknown'
-                ),
-                finished_at = COALESCE(finished_at, ?),
-                updated_at = ?
-            WHERE task_id = ? AND status = 'RUNNING'
-            """,
-            (now, now, str(task_id)),
-        )
-        connection.execute(
-            """
-            UPDATE idempotency_keys
-            SET state = 'UNKNOWN',
-                worker_id = NULL,
-                lease_until = NULL,
-                last_error = COALESCE(
-                    last_error,
-                    'worker lease expired; execution outcome unknown'
-                ),
-                finished_at = COALESCE(finished_at, ?),
-                updated_at = ?
-            WHERE task_id = ? AND state = 'RUNNING'
-            """,
-            (now, now, str(task_id)),
-        )
-        return True
+        started_tx = not connection.in_transaction
+        try:
+            if started_tx:
+                connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE batch_tasks
+                SET status = 'UNKNOWN',
+                    worker_id = NULL,
+                    lease_until = NULL,
+                    items_json = NULL,
+                    error_message = COALESCE(
+                        error_message,
+                        'worker lease expired; execution outcome unknown'
+                    ),
+                    finished_at = COALESCE(finished_at, ?),
+                    updated_at = ?
+                WHERE task_id = ?
+                  AND status IN ('RUNNING', 'PAUSED')
+                  AND lease_until IS NOT NULL
+                  AND lease_until <= ?
+                """,
+                (now, now, str(task_id), now),
+            )
+            if cursor.rowcount > 0:
+                connection.execute(
+                    """
+                    UPDATE idempotency_keys
+                    SET state = 'UNKNOWN',
+                        worker_id = NULL,
+                        lease_until = NULL,
+                        last_error = COALESCE(
+                            last_error,
+                            'worker lease expired; execution outcome unknown'
+                        ),
+                        finished_at = COALESCE(finished_at, ?),
+                        updated_at = ?
+                    WHERE task_id = ? AND state IN ('RUNNING', 'PAUSED')
+                    """,
+                    (now, now, str(task_id)),
+                )
+            if started_tx:
+                connection.commit()
+            return cursor.rowcount > 0
+        except Exception:
+            if started_tx:
+                with _safe_rollback(connection):
+                    pass
+            raise
 
     def update_batch_task(
         self,
@@ -3559,6 +3766,7 @@ class SqliteTaskStore:
                 UPDATE batch_tasks
                 SET status = ?, current_index = ?, success_count = ?,
                     failed_count = ?, error_message = ?, result_location = ?,
+                    items_json = NULL,
                     finished_at = COALESCE(finished_at, ?),
                     started_at = COALESCE(started_at, ?),
                     worker_id = NULL, lease_until = NULL,
@@ -3610,7 +3818,13 @@ class SqliteTaskStore:
         finally:
             connection.close()
 
-    def request_control(self, task_id: str, action: str) -> dict[str, Any] | None:
+    def request_control(
+        self,
+        task_id: str,
+        action: str,
+        *,
+        result_location: str | None = None,
+    ) -> dict[str, Any] | None:
         """Persist pause/resume/cancel so a different worker can observe it."""
         now = time.time()
         transitions = {
@@ -3638,11 +3852,13 @@ class SqliteTaskStore:
                     f"""
                     UPDATE batch_tasks
                     SET status = ?, worker_id = NULL, lease_until = NULL,
+                        items_json = NULL,
+                        result_location = COALESCE(result_location, ?),
                         finished_at = COALESCE(finished_at, ?),
                         updated_at = ?
                     WHERE task_id = ? AND {predicate}
                     """,
-                    (status, now, now, str(task_id)),
+                    (status, result_location, now, now, str(task_id)),
                 )
             else:
                 cursor = connection.execute(
@@ -3661,11 +3877,12 @@ class SqliteTaskStore:
                         SET state = 'CANCELLED',
                             worker_id = NULL,
                             lease_until = NULL,
+                            result_location = COALESCE(result_location, ?),
                             finished_at = COALESCE(finished_at, ?),
                             updated_at = ?
                         WHERE task_id = ?
                         """,
-                        (now, now, str(task_id)),
+                        (result_location, now, now, str(task_id)),
                     )
                 else:
                     connection.execute(
@@ -3682,6 +3899,43 @@ class SqliteTaskStore:
                 (str(task_id),),
             ).fetchone()
             return dict(row) if row is not None else None
+        except Exception:
+            with _safe_rollback(connection):
+                pass
+            raise
+        finally:
+            connection.close()
+
+    def attach_result_location(self, task_id: str, result_location: str) -> bool:
+        """Attach partial/final result_location on CANCELLED/UNKNOWN tasks and clear items_json."""
+        if not result_location:
+            return False
+        now = time.time()
+        connection = self._open()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE batch_tasks
+                SET result_location = COALESCE(result_location, ?),
+                    items_json = NULL,
+                    updated_at = ?
+                WHERE task_id = ? AND status IN ('CANCELLED', 'UNKNOWN')
+                """,
+                (str(result_location), now, str(task_id)),
+            )
+            if cursor.rowcount:
+                connection.execute(
+                    """
+                    UPDATE idempotency_keys
+                    SET result_location = COALESCE(result_location, ?),
+                        updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (str(result_location), now, str(task_id)),
+                )
+            connection.commit()
+            return cursor.rowcount > 0
         except Exception:
             with _safe_rollback(connection):
                 pass
@@ -3869,6 +4123,14 @@ class SqliteTaskStore:
         finally:
             connection.close()
 
+    def list_batch_task_ids(self) -> list[str]:
+        connection = self._open()
+        try:
+            rows = connection.execute("SELECT task_id FROM batch_tasks").fetchall()
+            return [str(row["task_id"]) for row in rows if row["task_id"]]
+        finally:
+            connection.close()
+
     def list_batch_tasks(
         self,
         *,
@@ -3876,6 +4138,7 @@ class SqliteTaskStore:
         issuer: str | None = None,
         tenant_id: str | None = None,
         include_all: bool = False,
+        include_items: bool = False,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         connection = self._open()
@@ -3892,10 +4155,11 @@ class SqliteTaskStore:
                 predicates.append("owner_subject = ?")
                 values.append(str(owner_subject or ""))
             where_sql = f"WHERE {' AND '.join(predicates)}" if predicates else ""
+            cols = "*" if include_items else self._BATCH_TASK_SUMMARY_COLUMNS
             values.append(max(1, int(limit)))
             rows = connection.execute(
                 f"""
-                SELECT * FROM batch_tasks
+                SELECT {cols} FROM batch_tasks
                 {where_sql}
                 ORDER BY created_at DESC
                 LIMIT ?
@@ -3941,33 +4205,178 @@ class SqliteTaskStore:
         finally:
             connection.close()
 
-    def delete_all_batch_tasks(self) -> int:
+    def delete_all_batch_tasks_scoped(
+        self,
+        *,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> list[str]:
+        scoped = issuer is not None or tenant_id is not None
+        where_clause = "status IN ('COMPLETED', 'FAILED', 'CANCELLED')"
+        params: tuple[Any, ...] = ()
+        if scoped:
+            where_clause += " AND issuer = ? AND tenant_id = ?"
+            params = (str(issuer or ""), str(tenant_id or ""))
         connection = self._open()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                """
-                INSERT OR REPLACE INTO batch_task_tombstones(task_id, deleted_at)
-                SELECT task_id, ?
-                FROM batch_tasks
-                WHERE status IN ('COMPLETED', 'FAILED', 'CANCELLED')
-                """,
-                (time.time(),),
+            rows = connection.execute(
+                f"SELECT task_id FROM batch_tasks WHERE {where_clause}",
+                params,
+            ).fetchall()
+            deleted_ids = [str(row["task_id"]) for row in rows if row["task_id"]]
+            if not deleted_ids:
+                connection.commit()
+                return []
+            now = time.time()
+            placeholders = ",".join("?" for _ in deleted_ids)
+            connection.executemany(
+                "INSERT OR REPLACE INTO batch_task_tombstones(task_id, deleted_at) VALUES (?, ?)",
+                [(task_id, now) for task_id in deleted_ids],
             )
-            cursor = connection.execute(
-                """
-                DELETE FROM batch_tasks
-                WHERE status IN ('COMPLETED', 'FAILED', 'CANCELLED')
-                """
+            connection.execute(
+                f"DELETE FROM batch_tasks WHERE task_id IN ({placeholders})",
+                tuple(deleted_ids),
             )
             connection.execute(
-                """
-                DELETE FROM batch_task_items
-                WHERE task_id NOT IN (SELECT task_id FROM batch_tasks)
-                """
+                f"DELETE FROM batch_task_items WHERE task_id IN ({placeholders})",
+                tuple(deleted_ids),
             )
             connection.commit()
-            return int(cursor.rowcount)
+            return deleted_ids
+        except Exception:
+            with _safe_rollback(connection):
+                pass
+            raise
+        finally:
+            connection.close()
+
+    def delete_all_batch_tasks(
+        self,
+        *,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> int:
+        return len(
+            self.delete_all_batch_tasks_scoped(
+                issuer=issuer,
+                tenant_id=tenant_id,
+            )
+        )
+
+    def reconcile_orphaned_on_startup(
+        self,
+        *,
+        reserved_timeout_seconds: int = BATCH_TASK_LEASE_SECONDS,
+    ) -> int:
+        """Reconcile expired RUNNING/PAUSED tasks and abandoned RESERVED tasks on startup."""
+        now = time.time()
+        reserved_cutoff = now - max(1, int(reserved_timeout_seconds))
+        connection = self._open()
+        updated = 0
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            expired_ids = [
+                str(r["task_id"])
+                for r in connection.execute(
+                    """
+                    SELECT task_id FROM batch_tasks
+                    WHERE status IN ('RUNNING', 'PAUSED')
+                      AND lease_until IS NOT NULL AND lease_until <= ?
+                    """,
+                    (now,),
+                ).fetchall()
+            ]
+            if expired_ids:
+                placeholders = ",".join("?" for _ in expired_ids)
+                cur_exp = connection.execute(
+                    f"""
+                    UPDATE batch_tasks
+                    SET status = 'UNKNOWN',
+                        worker_id = NULL,
+                        lease_until = NULL,
+                        items_json = NULL,
+                        error_message = COALESCE(
+                            error_message,
+                            'worker lease expired; execution outcome unknown'
+                        ),
+                        finished_at = COALESCE(finished_at, ?),
+                        updated_at = ?
+                    WHERE task_id IN ({placeholders})
+                      AND status IN ('RUNNING', 'PAUSED')
+                    """,
+                    (now, now, *expired_ids),
+                )
+                updated += int(cur_exp.rowcount or 0)
+                connection.execute(
+                    f"""
+                    UPDATE idempotency_keys
+                    SET state = 'UNKNOWN',
+                        worker_id = NULL,
+                        lease_until = NULL,
+                        last_error = COALESCE(
+                            last_error,
+                            'worker lease expired; execution outcome unknown'
+                        ),
+                        finished_at = COALESCE(finished_at, ?),
+                        updated_at = ?
+                    WHERE task_id IN ({placeholders})
+                      AND state IN ('RUNNING', 'PAUSED')
+                    """,
+                    (now, now, *expired_ids),
+                )
+
+            stale_reserved_ids = [
+                str(r["task_id"])
+                for r in connection.execute(
+                    """
+                    SELECT task_id FROM batch_tasks
+                    WHERE status = 'RESERVED' AND created_at <= ?
+                    """,
+                    (reserved_cutoff,),
+                ).fetchall()
+            ]
+            if stale_reserved_ids:
+                placeholders = ",".join("?" for _ in stale_reserved_ids)
+                cur_res = connection.execute(
+                    f"""
+                    UPDATE batch_tasks
+                    SET status = 'FAILED',
+                        worker_id = NULL,
+                        lease_until = NULL,
+                        items_json = NULL,
+                        error_message = COALESCE(
+                            error_message,
+                            'reserved batch task expired before worker claim'
+                        ),
+                        finished_at = COALESCE(finished_at, ?),
+                        updated_at = ?
+                    WHERE task_id IN ({placeholders})
+                      AND status = 'RESERVED'
+                    """,
+                    (now, now, *stale_reserved_ids),
+                )
+                updated += int(cur_res.rowcount or 0)
+                connection.execute(
+                    f"""
+                    UPDATE idempotency_keys
+                    SET state = 'FAILED',
+                        worker_id = NULL,
+                        lease_until = NULL,
+                        last_error = COALESCE(
+                            last_error,
+                            'reserved batch task expired before worker claim'
+                        ),
+                        finished_at = COALESCE(finished_at, ?),
+                        updated_at = ?
+                    WHERE task_id IN ({placeholders})
+                      AND state IN ('RESERVED', 'PENDING')
+                    """,
+                    (now, now, *stale_reserved_ids),
+                )
+
+            connection.commit()
+            return updated
         except Exception:
             with _safe_rollback(connection):
                 pass
@@ -3978,6 +4387,14 @@ class SqliteTaskStore:
 
 class SqliteSyncJobStore:
     """Durable status/idempotency adapter for catalog synchronization jobs."""
+
+    _BATCH_TASK_SUMMARY_COLUMNS = (
+        "task_id, issuer, tenant_id, owner_subject, api_id, status, "
+        "current_index, total, success_count, failed_count, dry_run, "
+        "request_hash, environment_id, delay_sec, worker_id, lease_until, "
+        "last_heartbeat, attempt, error_message, result_location, "
+        "created_at, started_at, finished_at, updated_at"
+    )
 
     def __init__(self, path: str | None = None):
         self.path = database_path(path)
@@ -4192,18 +4609,31 @@ class SqliteSyncJobStore:
     def get(self, task_id: str) -> dict[str, Any] | None:
         connection = self._open()
         try:
-            connection.execute("BEGIN IMMEDIATE")
-            self._reconcile_expired_locked(
-                connection,
-                task_id=str(task_id),
-                now=time.time(),
-            )
-            connection.commit()
             row = connection.execute(
                 "SELECT * FROM sync_jobs WHERE task_id = ?",
                 (str(task_id),),
             ).fetchone()
-            return dict(row) if row is not None else None
+            if row is None:
+                return None
+            now = time.time()
+            if (
+                str(row["status"]) == "RUNNING"
+                and row["lease_until"] is not None
+                and float(row["lease_until"]) <= now
+            ):
+                connection.execute("BEGIN IMMEDIATE")
+                self._reconcile_expired_locked(
+                    connection,
+                    task_id=str(task_id),
+                    now=now,
+                )
+                connection.commit()
+                row = connection.execute(
+                    "SELECT * FROM sync_jobs WHERE task_id = ?",
+                    (str(task_id),),
+                ).fetchone()
+                return dict(row) if row is not None else None
+            return dict(row)
         finally:
             connection.close()
 
@@ -4219,13 +4649,23 @@ class SqliteSyncJobStore:
         connection = self._open()
         try:
             now = time.time()
-            connection.execute("BEGIN IMMEDIATE")
-            self._reconcile_expired_locked(
-                connection,
-                kind=str(kind),
-                now=now,
-            )
-            connection.commit()
+            stale = connection.execute(
+                """
+                SELECT 1 FROM sync_jobs
+                WHERE kind = ? AND status = 'RUNNING'
+                  AND lease_until IS NOT NULL AND lease_until <= ?
+                LIMIT 1
+                """,
+                (str(kind), now),
+            ).fetchone()
+            if stale is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                self._reconcile_expired_locked(
+                    connection,
+                    kind=str(kind),
+                    now=now,
+                )
+                connection.commit()
             issuer_value, tenant_value, owner = self._scope_values(
                 issuer,
                 tenant_id,
@@ -4598,6 +5038,104 @@ class SqliteSyncJobStore:
         finally:
             connection.close()
 
+    def reconcile_orphaned_on_startup(
+        self,
+        *,
+        pending_timeout_seconds: int = SYNC_JOB_LEASE_SECONDS,
+    ) -> int:
+        """Mark lease-expired RUNNING jobs and abandoned PENDING jobs UNKNOWN on startup."""
+        now = time.time()
+        pending_cutoff = now - max(1, int(pending_timeout_seconds))
+        connection = self._open()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            expired_count = self._reconcile_expired_locked(connection, now=now)
+            pending_cur = connection.execute(
+                """
+                UPDATE sync_jobs
+                SET status = 'UNKNOWN',
+                    worker_id = NULL,
+                    lease_until = NULL,
+                    error_message = COALESCE(
+                        error_message,
+                        'pending sync job expired before worker claim'
+                    ),
+                    finished_at = COALESCE(finished_at, ?),
+                    updated_at = ?
+                WHERE status = 'PENDING' AND created_at <= ?
+                """,
+                (now, now, pending_cutoff),
+            )
+            connection.commit()
+            return int(expired_count) + int(pending_cur.rowcount or 0)
+        except Exception:
+            with _safe_rollback(connection):
+                pass
+            raise
+        finally:
+            connection.close()
+
+
+def cleanup_retention_records(
+    path: str | None = None,
+    *,
+    audit_retention_days: int = 90,
+    sync_job_retention_days: int = 30,
+    approval_retention_days: int = 90,
+    tombstone_retention_days: int = 30,
+) -> dict[str, int]:
+    """Prune expired terminal metadata/audit rows under bounded retention windows."""
+    now = time.time()
+    deleted: dict[str, int] = {
+        "audit_events": 0,
+        "sync_jobs": 0,
+        "durable_approvals": 0,
+        "batch_task_tombstones": 0,
+    }
+    connection = open_database(path)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        if audit_retention_days > 0:
+            cur = connection.execute(
+                "DELETE FROM audit_events WHERE created_at < ?",
+                (now - int(audit_retention_days) * 86400.0,),
+            )
+            deleted["audit_events"] = int(cur.rowcount or 0)
+        if sync_job_retention_days > 0:
+            cur = connection.execute(
+                """
+                DELETE FROM sync_jobs
+                WHERE status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'UNKNOWN')
+                  AND updated_at < ?
+                """,
+                (now - int(sync_job_retention_days) * 86400.0,),
+            )
+            deleted["sync_jobs"] = int(cur.rowcount or 0)
+        if approval_retention_days > 0:
+            cur = connection.execute(
+                """
+                DELETE FROM durable_approvals
+                WHERE status IN ('EXECUTED', 'FAILED', 'REJECTED', 'CANCELLED', 'EXPIRED')
+                  AND updated_at < ?
+                """,
+                (now - int(approval_retention_days) * 86400.0,),
+            )
+            deleted["durable_approvals"] = int(cur.rowcount or 0)
+        if tombstone_retention_days > 0:
+            cur = connection.execute(
+                "DELETE FROM batch_task_tombstones WHERE deleted_at < ?",
+                (now - int(tombstone_retention_days) * 86400.0,),
+            )
+            deleted["batch_task_tombstones"] = int(cur.rowcount or 0)
+        connection.commit()
+        return deleted
+    except Exception:
+        with _safe_rollback(connection):
+            pass
+        raise
+    finally:
+        connection.close()
+
 
 def _database_file_identity(path: str) -> tuple[int, int, int] | None:
     try:
@@ -4616,9 +5154,15 @@ def initialize_database(path: str | None = None) -> str:
         identity = _database_file_identity(target_path)
         if identity is not None and _initialized_paths.get(target_path) == identity:
             return target_path
-        connection = _connection(target_path)
+        connection = _connection(target_path, configure_wal=True)
         try:
             connection.executescript(SCHEMA_SQL)
+            batch_cols = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(batch_tasks)").fetchall()
+            }
+            if "delay_sec" not in batch_cols:
+                connection.execute("ALTER TABLE batch_tasks ADD COLUMN delay_sec REAL")
             connection.commit()
             _secure_file(Path(target_path))
             _secure_file(Path(f"{target_path}-wal"))
@@ -4647,8 +5191,4 @@ def _safe_rollback(connection: sqlite3.Connection) -> Iterator[None]:
 def open_database(path: str | None = None) -> sqlite3.Connection:
     """Return a configured connection to the unified SQLite database."""
     target_path = initialize_database(path)
-    connection = _connection(target_path)
-    _secure_file(Path(target_path))
-    _secure_file(Path(f"{target_path}-wal"))
-    _secure_file(Path(f"{target_path}-shm"))
-    return connection
+    return _connection(target_path, configure_wal=False)

@@ -45,10 +45,6 @@ def skill_states(extensions, scope):
     return result
 
 
-def skill_state(extensions, scope, candidate):
-    return skill_states(extensions, scope).get((candidate.repository.casefold(), candidate.skill))
-
-
 def install_known_skill(extensions, scope, state):
     asset = extensions.store.get_asset(scope, state["asset_id"])
     if not asset["enabled"]:

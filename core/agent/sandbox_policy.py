@@ -2,7 +2,17 @@
 
 import ast
 import importlib
-from types import MappingProxyType
+from typing import Any
+from types import (
+    AsyncGeneratorType,
+    CodeType,
+    CoroutineType,
+    FrameType,
+    GeneratorType,
+    MappingProxyType,
+    ModuleType,
+    TracebackType,
+)
 
 AGENT_IMPORTS = (
     "collections", "csv", "datetime", "itertools", "json", "math", "queue",
@@ -36,6 +46,70 @@ BLOCKED_INTROSPECTION_ATTRIBUTES = frozenset({
     "co_consts", "func_globals", "func_code", "im_func", "im_self", "im_class",
 })
 
+_BLOCKED_INTROSPECTION_TYPES = (
+    FrameType,
+    CodeType,
+    TracebackType,
+    GeneratorType,
+    CoroutineType,
+    AsyncGeneratorType,
+    ModuleType,
+)
+_SENTINEL = object()
+
+
+def _is_blocked_attr_name(name: str) -> bool:
+    return (
+        name in BLOCKED_INTROSPECTION_ATTRIBUTES
+        or name.startswith("_")
+        or (name.startswith("__") and name.endswith("__"))
+    )
+
+
+def _safe_getattr(obj: Any, name: str, default: Any = _SENTINEL):
+    from smolagents.local_python_executor import InterpreterError
+
+    if not isinstance(name, str):
+        raise InterpreterError("getattr 属性名必须是字符串")
+    if isinstance(obj, _BLOCKED_INTROSPECTION_TYPES):
+        raise InterpreterError(f"安全拦截：禁止对内部运行时对象调用 getattr('{name}')")
+    if _is_blocked_attr_name(name):
+        raise InterpreterError(f"安全拦截：禁止访问内省或私有属性 '{name}'")
+    try:
+        value = getattr(obj, name)
+    except AttributeError:
+        if default is not _SENTINEL:
+            return default
+        raise
+    if isinstance(value, _BLOCKED_INTROSPECTION_TYPES):
+        raise InterpreterError(f"安全拦截：禁止通过 getattr 获取内部运行时对象 '{name}'")
+    return value
+
+
+def _safe_hasattr(obj: Any, name: str) -> bool:
+    try:
+        _safe_getattr(obj, name)
+        return True
+    except AttributeError:
+        return False
+
+
+def _blocked_setattr(*_args, **_kwargs):
+    from smolagents.local_python_executor import InterpreterError
+
+    raise InterpreterError("安全拦截：禁止在沙箱中调用 setattr")
+
+
+def harden_static_tools(static_tools: dict | None) -> dict:
+    """Replace dunder-only getattr/hasattr/setattr with introspection-safe wrappers."""
+    if static_tools is None:
+        return {}
+    static_tools["getattr"] = _safe_getattr
+    static_tools["hasattr"] = _safe_hasattr
+    static_tools["setattr"] = _blocked_setattr
+    static_tools.pop("delattr", None)
+    return static_tools
+
 
 def reject_blocked_introspection(code: str) -> None:
     """Reject non-dunder frame/code introspection attributes before evaluation."""
@@ -52,6 +126,10 @@ def create_local_evaluator(imports, **kwargs):
     from smolagents.local_python_executor import InterpreterError, LocalPythonExecutor
 
     class _GuardedLocalPythonExecutor(LocalPythonExecutor):
+        def send_tools(self, tools):
+            super().send_tools(tools)
+            harden_static_tools(self.static_tools)
+
         def __call__(self, code_action: str):
             try:
                 reject_blocked_introspection(code_action)
@@ -63,7 +141,9 @@ def create_local_evaluator(imports, **kwargs):
             return super().__call__(code_action)
 
     # LocalPythonExecutor adds BASE_BUILTIN_MODULES itself. Replace its resolved
-    # list as well, so a dependency upgrade cannot add an unreviewed module.
+    # list with an immutable tuple so runtime introspection cannot mutate it.
     evaluator = _GuardedLocalPythonExecutor(list(imports), **kwargs)
-    evaluator.authorized_imports = list(dict.fromkeys((*AGENT_BASE_IMPORTS, *imports)))
+    evaluator.authorized_imports = tuple(dict.fromkeys((*AGENT_BASE_IMPORTS, *imports)))
+    if getattr(evaluator, "static_tools", None) is not None:
+        harden_static_tools(evaluator.static_tools)
     return evaluator

@@ -401,18 +401,13 @@ class McpConnectionRun(BoundAssetRun):
                 "next_offset": offset + 32 if len(prompts) > offset + 32 else None,
             }
         if action == "call-tool":
-            catalog = self.service.store.get_catalog(self.scope, extension_id)
-            definition = next((item for item in (catalog["catalog"] or {}).get("tools", []) if item["name"] == resource), None)
-
             async def invoke():
-                nonlocal definition
+                current = self.service.store.get_catalog(self.scope, extension_id)
+                if current["catalog"] is None or current["stale"]:
+                    raise AuthorizationRequired("请先完成个人授权、同步目录并审核工具")
+                definition = next((item for item in current["catalog"].get("tools", []) if item["name"] == resource), None)
                 if definition is None:
-                    current = self.service.store.get_catalog(self.scope, extension_id)
-                    if current["catalog"] is None or current["stale"]:
-                        raise AuthorizationRequired("请先完成个人授权、同步目录并审核工具")
-                    definition = next((item for item in current["catalog"].get("tools", []) if item["name"] == resource), None)
-                    if definition is None:
-                        raise ExtensionPermissionError("此工具不存在于已同步目录")
+                    raise ExtensionPermissionError("此工具不存在于已同步目录")
                 from .bot_tool_scopes import BotToolScopes
                 def tool_guard():
                     self.check(extension_id)

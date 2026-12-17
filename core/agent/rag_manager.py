@@ -13,6 +13,7 @@ import time
 import uuid
 from contextlib import contextmanager, suppress
 from typing import Any, Dict, List, Optional
+import weakref
 
 try:
     import fcntl
@@ -39,6 +40,9 @@ MAX_RAG_TEXT_CHARS = 2_000_000
 MAX_RAG_CHUNKS = 5_000
 MAX_RAG_PDF_PAGES = MAX_PDF_PAGES
 MAX_RAG_QUERY_CHARS = 4_096
+MAX_RAG_DOCS_PER_SCOPE = 100
+MAX_RAG_BYTES_PER_SCOPE = 50 * 1024 * 1024
+MAX_RAG_CHUNK_CHARS = 650
 
 
 def tokenize(text: str) -> List[str]:
@@ -90,7 +94,17 @@ class RagManager:
         self.database_path = resolve_database_path(database_target)
         self.metadata_store = SqliteBotMetadataStore(self.database_path)
         self._lock = threading.RLock()
+        self._partition_locks_guard = threading.Lock()
+        self._partition_locks: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
         self._file_lock_state = threading.local()
+
+    def _get_partition_lock(self, lock_key: str) -> threading.RLock:
+        with self._partition_locks_guard:
+            lock = self._partition_locks.get(lock_key)
+            if lock is None:
+                lock = threading.RLock()
+                self._partition_locks[lock_key] = lock
+            return lock
 
     def _metadata_scope(self, bot_id: str) -> dict[str, str]:
         """Resolve BOT ownership or the public BOT requester's personal scope."""
@@ -199,7 +213,7 @@ class RagManager:
 
     @contextmanager
     def _storage_lock(self, bot_id: str):
-        """Serialize one BOT's RAG read/modify/write transaction across workers."""
+        """Serialize one BOT partition's RAG read/modify/write transaction across threads and workers."""
         kb_dir = self._get_kb_dir(bot_id)
         lock_path = os.path.join(kb_dir, ".rag.lock")
         lock_key = os.path.abspath(lock_path)
@@ -208,23 +222,23 @@ class RagManager:
             yield
             return
 
-        with self._lock:
+        partition_lock = self._get_partition_lock(lock_key)
+        with partition_lock:
             if fcntl is None:
                 yield
                 return
-            with suppress(OSError):
-                os.chmod(lock_path, 0o600)
             with open(lock_path, "a+", encoding="utf-8") as lock_file:
+                with suppress(OSError):
+                    os.chmod(lock_path, 0o600)
                 try:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
                 except OSError as exc:
                     raise RuntimeError(f"无法获取知识库文件锁: {lock_path}") from exc
-                held.add(lock_key)
-                self._file_lock_state.held = held
+                self._file_lock_state.held = held | {lock_key}
                 try:
                     yield
                 finally:
-                    held.discard(lock_key)
+                    self._file_lock_state.held = held
                     with suppress(OSError):
                         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
@@ -329,10 +343,17 @@ class RagManager:
         if not text.strip():
             return chunks
 
-        # 检查是否包含 Markdown 标题
-        lines = text.split("\n")
+        # 检查是否包含 Markdown 标题；超长单行（如无换行 JSON）强制切分为有界片段
+        lines: list[str] = []
+        for raw_line in text.split("\n"):
+            if len(raw_line) <= MAX_RAG_CHUNK_CHARS:
+                lines.append(raw_line)
+            else:
+                for start in range(0, len(raw_line), MAX_RAG_CHUNK_CHARS):
+                    lines.append(raw_line[start : start + MAX_RAG_CHUNK_CHARS])
+
         current_header = doc_title
-        current_chunk_lines = []
+        current_chunk_lines: list[str] = []
         current_chunk_len = 0
 
         for line in lines:
@@ -353,18 +374,21 @@ class RagManager:
             current_chunk_lines.append(line)
             current_chunk_len += len(line) + 1
 
-            # 超过阈值 (700 字符) 切割一块
-            if current_chunk_len >= 650:
+            # 超过阈值 (650 字符) 切割一块；超长强制行切片不做重复叠加
+            if current_chunk_len >= MAX_RAG_CHUNK_CHARS:
                 chunk_text = "\n".join(current_chunk_lines).strip()
                 if chunk_text:
                     chunks.append({
                         "title": current_header,
                         "content": chunk_text
                     })
-                # 保留最后 2 行作为重叠上下文 (sliding overlap)
-                overlap = current_chunk_lines[-2:] if len(current_chunk_lines) >= 2 else []
-                current_chunk_lines = list(overlap)
-                current_chunk_len = sum(len(l) + 1 for l in overlap)
+                if len(line) >= MAX_RAG_CHUNK_CHARS:
+                    current_chunk_lines = []
+                    current_chunk_len = 0
+                else:
+                    overlap = current_chunk_lines[-2:] if len(current_chunk_lines) >= 2 else []
+                    current_chunk_lines = list(overlap)
+                    current_chunk_len = sum(len(l) + 1 for l in overlap)
 
         if current_chunk_lines:
             chunk_text = "\n".join(current_chunk_lines).strip()
@@ -436,6 +460,15 @@ class RagManager:
         with self._storage_lock(bot_id):
             if not self._bot_scope_matches_runtime(bot_id):
                 raise PermissionError("当前认证范围无权访问该智能体的知识库")
+            scope = self._metadata_scope(bot_id)
+            existing_docs = self.metadata_store.list_rag_documents(bot_id, **scope)
+            if len(existing_docs) >= MAX_RAG_DOCS_PER_SCOPE:
+                raise ValueError(f"当前知识库文档数量已达到上限 ({MAX_RAG_DOCS_PER_SCOPE})")
+            existing_bytes = sum(int(d.get("size", 0) or 0) for d in existing_docs)
+            if existing_bytes + len(content) > MAX_RAG_BYTES_PER_SCOPE:
+                raise ValueError(
+                    f"当前知识库存储空间超过上限 ({MAX_RAG_BYTES_PER_SCOPE // (1024 * 1024)} MiB)"
+                )
             self._get_kb_dir(bot_id)
             stored_path = self._safe_document_file_path(bot_id, stored_name)
             if stored_path is None:
@@ -552,17 +585,12 @@ class RagManager:
         if not clean_query:
             return []
 
-        # 1. 获取有效文档映射
-        docs = self.list_documents(bot_id)
-        enabled_doc_ids = {d["id"] for d in docs if d.get("enabled", True)}
-        if not enabled_doc_ids:
-            return []
-
-        all_chunks = self.metadata_store.list_rag_chunks(
+        # 1. SQL 层直接过滤已启用的文档切片
+        active_chunks = self.metadata_store.list_rag_chunks(
             bot_id,
+            enabled_only=True,
             **self._metadata_scope(bot_id),
         )
-        active_chunks = [c for c in all_chunks if c.get("doc_id") in enabled_doc_ids]
         if not active_chunks:
             return []
 

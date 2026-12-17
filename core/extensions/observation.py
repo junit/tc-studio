@@ -65,6 +65,23 @@ class McpObserver:
         self.runtime = runtime
         self.observations = McpObservations(runtime.store)
 
+    def _require_mcp_enabled(self, scope) -> None:
+        from core.agent.capabilities import CAPABILITY_CATALOG, parse_capability_policy
+        from core.network_rules import CAPABILITY_POLICY_KEY
+        from core.persistence import SqliteAppSettingsStore
+
+        row = SqliteAppSettingsStore(self.runtime.store.path).get(
+            CAPABILITY_POLICY_KEY,
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+        )
+        disabled, _enabled, _web_read, _ext_net = parse_capability_policy(
+            row["value"] if row else None,
+            CAPABILITY_CATALOG,
+        )
+        if "mcp" in disabled:
+            raise ExtensionPermissionError("管理员已关闭 MCP 连接能力")
+
     async def _snapshot(self, client, uris, config, check):
         with anyio.fail_after(config.call_timeout):
             capabilities = client.server_capabilities
@@ -103,7 +120,7 @@ class McpObserver:
     async def _connection(self, scope, job_id, owner, result, *, on_connected=None):
         observations = self.observations
         payload = await anyio.to_thread.run_sync(observations.check, scope, job_id, owner)
-        asset_id = observations.store.get_job(scope, job_id)["asset_id"]
+        asset_id = (await anyio.to_thread.run_sync(observations.store.get_job, scope, job_id))["asset_id"]
         pending, lost, initialized, cleanup = set(), False, False, False
         result["honored"] = None
 
@@ -115,6 +132,7 @@ class McpObserver:
             # request, but do not let the already-cancelled observation job
             # block its own remote cleanup.
             if not cleanup:
+                self._require_mcp_enabled(scope)
                 observations.check(scope, job_id, owner, credentials=initialized)
             self.runtime.asset(scope, asset_id)
 
@@ -141,7 +159,7 @@ class McpObserver:
         async with self.runtime.connect(scope, asset_id, lifetime=max(1, payload["expires_at"] - time.time()),
                                         message_handler=notify, guard=check) as (client, _http, _storage, _asset, config):
             initialized = True
-            observations.check(scope, job_id, owner)
+            await anyio.to_thread.run_sync(lambda: observations.check(scope, job_id, owner))
             if on_connected:
                 on_connected()
             result["protocol"] = client.protocol_version
@@ -199,7 +217,7 @@ class McpObserver:
                 # queued and processed after this baseline, not silently lost.
                 active_uris = result["honored"].get("resource_subscriptions", [])
                 summary, resources = await self._snapshot(client, active_uris, config, check)
-                approved = self.runtime.store.get_catalog(scope, asset_id)
+                approved = await anyio.to_thread.run_sync(self.runtime.store.get_catalog, scope, asset_id)
                 approved_catalog = {
                     field: approved["catalog"].get(field, [])
                     for field in ("tools", "resources", "resource_templates", "prompts")
@@ -207,8 +225,11 @@ class McpObserver:
                 approved_text = encode(approved_catalog, limit=2 * 1024 * 1024).encode()
                 catalog_changed = hashlib.sha256(approved_text).hexdigest() != summary["digest"]
                 result.update(catalog_snapshot=summary, resource_snapshots=resources)
-                observations.record(scope, job_id, owner, result, invalidate=catalog_changed,
-                                    disable_tools=catalog_changed)
+                await anyio.to_thread.run_sync(
+                    lambda: observations.record(
+                        scope, job_id, owner, result, invalidate=catalog_changed, disable_tools=catalog_changed
+                    )
+                )
 
                 async def modern_events():
                     nonlocal lost, clean_end
@@ -234,8 +255,7 @@ class McpObserver:
                     try:
                         while True:
                             await anyio.sleep(0.25)
-                            observations.check(scope, job_id, owner)
-                            self.runtime.asset(scope, asset_id)  # Template fencing, including stdio.
+                            await anyio.to_thread.run_sync(check)
                             if pending:
                                 batch = set(pending)
                                 pending.clear()
@@ -245,21 +265,37 @@ class McpObserver:
                                 changed_catalog = any(kind != "resource" for kind, _ in batch)
                                 # Persist the final notice before honoring a
                                 # graceful close or reconnecting a lost stream.
-                                observations.record(scope, job_id, owner, result, invalidate=changed_catalog,
-                                                    disable_tools=any(kind == "tools" for kind, _ in batch))
+                                await anyio.to_thread.run_sync(
+                                    lambda: observations.record(
+                                        scope,
+                                        job_id,
+                                        owner,
+                                        result,
+                                        invalidate=changed_catalog,
+                                        disable_tools=any(kind == "tools" for kind, _ in batch),
+                                    )
+                                )
                                 if not lost and not clean_end:
                                     previous = result["catalog_snapshot"]
                                     summary, resources = await self._snapshot(client, active_uris, config, check)
                                     catalog_changed = summary["digest"] != previous["digest"]
                                     tools_changed = summary["tools_digest"] != previous.get("tools_digest")
                                     result.update(catalog_snapshot=summary, resource_snapshots=resources)
-                                    observations.record(scope, job_id, owner, result,
-                                                        invalidate=catalog_changed, disable_tools=tools_changed)
+                                    await anyio.to_thread.run_sync(
+                                        lambda: observations.record(
+                                            scope,
+                                            job_id,
+                                            owner,
+                                            result,
+                                            invalidate=catalog_changed,
+                                            disable_tools=tools_changed,
+                                        )
+                                    )
                                     last_snapshot = time.monotonic()
                             if lost or clean_end:
                                 raise WatchDisconnected()
                             if not subscription and time.monotonic() - last_ping >= LEGACY_PING_SECONDS:
-                                check()
+                                await anyio.to_thread.run_sync(check)
                                 with anyio.fail_after(min(3, config.call_timeout)):
                                     await client.session.send_ping()
                                 last_ping = time.monotonic()
@@ -272,7 +308,16 @@ class McpObserver:
                                 changed_catalog = summary["digest"] != previous["digest"]
                                 changed_tools = summary["tools_digest"] != previous.get("tools_digest")
                                 result.update(catalog_snapshot=summary, resource_snapshots=resources)
-                                observations.record(scope, job_id, owner, result, invalidate=changed_catalog, disable_tools=changed_tools)
+                                await anyio.to_thread.run_sync(
+                                    lambda: observations.record(
+                                        scope,
+                                        job_id,
+                                        owner,
+                                        result,
+                                        invalidate=changed_catalog,
+                                        disable_tools=changed_tools,
+                                    )
+                                )
                                 last_snapshot = time.monotonic()
                     finally:
                         tasks.cancel_scope.cancel()
@@ -316,7 +361,7 @@ class McpObserver:
                             # Only reconnect this bounded listener; never replay
                             # a tool invocation. Heartbeat and owner/cancel/config
                             # checks continue throughout admission cooldown.
-                            self.observations.check(scope, job_id, owner)
+                            await anyio.to_thread.run_sync(self.observations.check, scope, job_id, owner)
                             await anyio.sleep(min(1, busy.retry_after))
                     done = True
                 finally:
@@ -336,7 +381,7 @@ class McpObserver:
     async def run(self, scope, job_id, owner):
         succeeded, code = False, "interrupted"
         try:
-            job = self.observations.store.get_job(scope, job_id)
+            job = await anyio.to_thread.run_sync(self.observations.store.get_job, scope, job_id)
             previous = job["result"] or {}
             result = {"event_count": previous.get("event_count", 0), "reconnects": previous.get("reconnects", 0),
                       "protocol": previous.get("protocol"), "honored": previous.get("honored")}
@@ -345,7 +390,11 @@ class McpObserver:
                     code = "reconnect_exhausted"
                     return
                 result["reconnects"] += 1
-                self.observations.record(scope, job_id, owner, result, state="reconnecting", invalidate=True, disable_tools=True)
+                await anyio.to_thread.run_sync(
+                    lambda: self.observations.record(
+                        scope, job_id, owner, result, state="reconnecting", invalidate=True, disable_tools=True
+                    )
+                )
             while True:
                 try:
                     await self._attempt(scope, job_id, owner, result)
@@ -363,7 +412,11 @@ class McpObserver:
                 if result["reconnects"] > 3:
                     code = "reconnect_exhausted"
                     break
-                self.observations.record(scope, job_id, owner, result, state="reconnecting", invalidate=True, disable_tools=True)
+                await anyio.to_thread.run_sync(
+                    lambda: self.observations.record(
+                        scope, job_id, owner, result, state="reconnecting", invalidate=True, disable_tools=True
+                    )
+                )
                 await anyio.sleep(0.25 * 2 ** (result["reconnects"] - 1))
         except AuthorizationRequired:
             code = "authorization_required"
@@ -381,7 +434,12 @@ class McpObserver:
             code = "protocol_error"
         finally:
             with suppress(sqlite3.Error, OSError):
-                self.observations.finish(scope, job_id, owner, error_code=code, succeeded=succeeded)
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(
+                        lambda: self.observations.finish(
+                            scope, job_id, owner, error_code=code, succeeded=succeeded
+                        )
+                    )
 
 
 async def observation_worker(store, vault):
@@ -389,8 +447,11 @@ async def observation_worker(store, vault):
     running = set()
 
     async def run(scope, job_id, owner):
+        from core.network_settings import network_context
+
         try:
-            await observer.run(scope, job_id, owner)
+            with network_context(scope, store.path):
+                await observer.run(scope, job_id, owner)
         except Exception:  # noqa: BLE001 - isolate one failed listener from sibling workers
             # One failed initial read or final write must not cancel sibling
             # listeners or the application's lifespan group. The lease and
@@ -403,9 +464,10 @@ async def observation_worker(store, vault):
         try:
             while True:
                 try:
-                    for scope, job_id in observer.observations.candidates():
+                    candidates = await anyio.to_thread.run_sync(observer.observations.candidates)
+                    for scope, job_id in candidates:
                         if job_id not in running:
-                            owner = observer.observations.claim(scope, job_id)
+                            owner = await anyio.to_thread.run_sync(observer.observations.claim, scope, job_id)
                             if owner:
                                 running.add(job_id)
                                 tasks.start_soon(run, scope, job_id, owner)

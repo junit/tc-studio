@@ -160,3 +160,42 @@ def test_package_python_is_independent_reads_only_pinned_files_and_observes_revo
             assert connection.execute("SELECT count(*) FROM extension_package_run_pins").fetchone()[0] == 0
     finally:
         for var, token in reversed(tokens): var.reset(token)
+
+
+def test_skill_safe_type_allows_typename_and_blocks_dynamic_class_creation(tmp_path):
+    from core.agent.bot_manager import BotManager
+    from core.agent.tools import RunScriptSkillTool
+    from core.tim_client import TimClient
+
+    mgr = BotManager(data_dir=str(tmp_path / "data"))
+    bot = mgr.create_bot("safe_type_bot", "Safe type test bot")
+    runner = RunScriptSkillTool(bot.id, mgr, TimClient())
+
+    mgr.save_script_skill(
+        bot.id,
+        "type_name_only",
+        "Check type(tim_client).__name__",
+        "def execute(tim_client):\n    return type(tim_client).__name__",
+    )
+    ok = runner.forward("type_name_only")
+    assert ok["success"] is True
+    assert ok["result"] == "TimClient"
+
+    mgr.save_script_skill(
+        bot.id,
+        "type_dynamic_cls",
+        "Reject 3-arg type()",
+        "def execute():\n    return type('Evil', (), {})",
+    )
+    blocked = runner.forward("type_dynamic_cls")
+    assert blocked["success"] is False
+    assert "多参数 type()" in blocked["error"]
+
+    mgr.save_script_skill(
+        bot.id,
+        "type_no_mro",
+        "Ensure type(1) does not expose mro()",
+        "def execute():\n    return type(1).mro()",
+    )
+    no_mro = runner.forward("type_no_mro")
+    assert no_mro["success"] is False

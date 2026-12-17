@@ -19,6 +19,17 @@ from core.runtime_context import AuthScope
 from .store import ExtensionConflict, ExtensionPermissionError, ExtensionStore, encode, scope_values
 
 
+def validate_credential_entry(field: str, value: str) -> None:
+    """Validate one credential field consistently across API, import, build and candidate flows."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("凭据值必须是非空字符串")
+    if "\0" in value:
+        raise ValueError("凭据值不能包含 NUL 字符")
+    if field in {"token", "api_key"} or field.startswith("header."):
+        if any(not 32 <= ord(char) < 127 for char in value):
+            raise ValueError("请求头凭据必须是可见 ASCII，环境变量不能含 NUL")
+
+
 class SecretConfigurationError(ValueError):
     pass
 

@@ -328,9 +328,15 @@ class SyncTaskManager:
             if reservation["status"] == "recoverable":
                 with self._lock:
                     existing_job = self._jobs.get(str(reservation["task_id"]))
-                if existing_job is not None:
+                if existing_job is not None and existing_job.status not in TERMINAL_STATUSES:
                     return {
                         "status": "already_running",
+                        "task_id": existing_job.task_id,
+                        "sync_status": existing_job.snapshot(),
+                    }
+                if existing_job is not None:
+                    return {
+                        "status": "idempotent_replay",
                         "task_id": existing_job.task_id,
                         "sync_status": existing_job.snapshot(),
                     }

@@ -14,6 +14,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import Completion
 import pytest
 import pytest_asyncio
+
+pytestmark = pytest.mark.slow
 import uvicorn
 
 from core.extensions.admission import McpBusy

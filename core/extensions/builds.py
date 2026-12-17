@@ -164,6 +164,8 @@ class PackageBuilds:
                 "cancelled",
                 "removed",
             }:
+                if secret_values:
+                    raise ExtensionConflict("该扩展包已在队列或已安装，请在对应连接的凭据设置中更新密钥")
                 return self._public(connection, previous)
             counts = connection.execute(
                 "SELECT count(*),sum(issuer=? AND tenant_id=? AND owner_subject=?) FROM extension_build_intents WHERE state='queued'",
@@ -246,6 +248,10 @@ class PackageBuilds:
             if secret_values:
                 if targeted or not vault or set(secret_values) - {"env." + name for name in request.package.secret_env_names}:
                     raise ValueError("导入凭据必须使用已声明的环境变量和扩展主密钥")
+                from .secrets import validate_credential_entry
+
+                for field, value in secret_values.items():
+                    validate_credential_entry(field, value)
                 key_id, sealed = vault.seal(scope, intent_id, "import.env", encode(secret_values, limit=128 * 1024))
                 connection.execute(
                     "INSERT INTO extension_build_inputs VALUES(?,?,?,?,?,?,?) ON CONFLICT(intent_id) DO UPDATE SET key_id=excluded.key_id,ciphertext=excluded.ciphertext,expires_at=excluded.expires_at",

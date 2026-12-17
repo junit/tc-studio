@@ -198,7 +198,9 @@ class HierarchicalMemoryManager:
             return "", {}
 
         if omitted:
-            lines.append(f"- *(另有 {omitted} 个较早活跃变量未全量展开，可在脚本中按需检查 `globals()`)*")
+            lines.append(
+                f"- *(另有 {omitted} 个较早活跃变量未全量展开；沙箱禁用 globals()/dir()，请优先复用上方已列变量或重新拉取)*"
+            )
 
         prompt_block = (
             "## ⚡ Python 沙箱常驻运行时变量 (Layer 4: Execution Runtime Memory)\n"

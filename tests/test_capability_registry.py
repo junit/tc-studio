@@ -267,7 +267,7 @@ def test_stream_and_delegate_cleanup_when_agent_constructor_fails(manager, monke
         raise RuntimeError("synthetic constructor failure")
 
     monkeypatch.setattr(executor_module, "_create_code_executor", factory)
-    monkeypatch.setattr(engine_module, "CodeAgent", fail)
+    monkeypatch.setattr(engine_module, "NativeToolCallingAgent", fail)
     events = list(engine.run_agent_stream("default_assistant", "probe"))
     assert events[-1]["event"] == "error"
     assert "synthetic constructor" in events[-1]["data"]["error"]
@@ -346,9 +346,9 @@ def execute(create_pdf_report):
             disable(manager, "files", "script_skills")
             result = self.tools["run_script_skill"].forward("shared_report")
             assert result["success"], result
-            yield engine_module.FinalAnswerStep("报告已生成")
+            yield engine_module.FinalAnswerEvent(content="报告已生成")
 
-    monkeypatch.setattr(engine_module, "CodeAgent", ReplayAgent)
+    monkeypatch.setattr(engine_module, "NativeToolCallingAgent", ReplayAgent)
     events = list(engine.run_agent_stream("default_assistant", "生成报告"))
     assert not [event for event in events if event["event"] == "error"]
     done = next(event["data"] for event in events if event["event"] == "done")
@@ -373,7 +373,7 @@ def test_call_agent_passes_snapshot_through_actual_delegated_setup(manager, monk
             assert "create_pdf_report" in self.python_executor.additional_functions
             return "delegated-snapshot-ok"
 
-    monkeypatch.setattr(engine_module, "CodeAgent", ReplayAgent)
+    monkeypatch.setattr(engine_module, "NativeToolCallingAgent", ReplayAgent)
     old = load_capability_snapshot(manager)
     with CapabilitySession(CapabilityContext("default_assistant", manager, TimClient(), engine=engine, snapshot=old)) as session:
         tool = next(tool for tool in session.tools if tool.name == "call_agent")
@@ -408,9 +408,9 @@ def test_disabled_capabilities_cannot_resurrect_from_previous_sandbox_state(mana
             assert self.state["user_data"] == {"count": 7}
             assert not {"save_file", "live_call", "OUTPUT_DIR"} & set(self.state)
             assert "save_file" not in self.python_executor.additional_functions
-            yield engine_module.FinalAnswerStep("state-policy-ok")
+            yield engine_module.FinalAnswerEvent(content="state-policy-ok")
 
-    monkeypatch.setattr(engine_module, "CodeAgent", ReplayAgent)
+    monkeypatch.setattr(engine_module, "NativeToolCallingAgent", ReplayAgent)
     events = list(engine.run_agent_stream("default_assistant", "probe"))
     assert not [event for event in events if event["event"] == "error"]
     assert events[-1]["event"] == "done"

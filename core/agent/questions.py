@@ -235,7 +235,7 @@ QUESTION_FOLLOWUP_PROMPT = (
     "用户已补答原来的超时问题。本次是新的运行：此前的 timeout 和不要再次提问只适用于原运行，"
     "不禁止本次继续访谈。将这次真实回答作为依据，明确修正或替代此前不一致的假设；"
     "未回答的其他事项仍未确认。若还有待决策问题，必须调用 ask_user 展示下一批 1-4 个选项题，"
-    "等待作答后再继续，不能只在 final_answer 正文中列题或把推荐项当作定案。"
+    "等待作答后再继续，不能只在最终回复正文中列题或把推荐项当作定案。"
     "问题有依赖时先问前提；没有待决策问题时才汇总结论。"
 )
 
@@ -306,7 +306,7 @@ def check_interview_answer(answer: Any, interactions: list[dict[str, Any]]) -> b
         return True
     if re.search(r"(?m)^\s*❓\s*\*{0,2}Q\d+\b", str(answer)):
         raise ValueError(
-            "访谈中的待回答问题必须通过 ask_user 展示选项并等待用户回答，不能仅在 final_answer 中列题。"
+            "访谈中的待回答问题必须通过 ask_user 展示选项并等待用户回答，不能仅在最终回复正文中列题。"
             "请按依赖拆成每批 1-4 题调用 ask_user；若访谈已完成，最终只总结已确认结论。"
         )
     return True

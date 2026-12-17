@@ -511,7 +511,7 @@ def test_code_parsing_error_prompt_and_friendly_observation(tmp_path):
     bot = manager.get_bot("default_assistant")
     assert bot is not None
     prompt = engine.assemble_system_prompt(bot)
-    assert "<code>" in prompt and "final_answer(" in prompt
+    assert "run_python" in prompt and "自然语言" in prompt
 
     dummy_logger = SimpleNamespace(log_error=lambda _msg: None)
     err = AgentParsingError(
@@ -583,7 +583,7 @@ def test_sandbox_coding_rules_respect_capability_toggles(tmp_path):
     )
     snap_none = load_capability_snapshot(manager)
     prompt_none = engine.assemble_system_prompt(bot, capability_snapshot=snap_none)
-    assert "<code>" in prompt_none and "final_answer(" in prompt_none
+    assert "run_python" in prompt_none and "自然语言" in prompt_none
     assert "严禁导入 `os`" in prompt_none
     for forbidden in ("read_file", "save_file", "publish_file", "cloud_call", "im_call", "live_call", "read_web_page", "use_mcp_connection"):
         assert forbidden not in prompt_none

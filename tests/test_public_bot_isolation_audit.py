@@ -375,9 +375,9 @@ def test_turn_completion_summary_stays_in_canonical_scoped_database(resources, m
             self.memory = SimpleNamespace(steps=[])
 
         def run(self, _prompt, stream=True):
-            yield engine_module.FinalAnswerStep('current user response')
+            yield engine_module.FinalAnswerEvent(content='current user response')
 
-    monkeypatch.setattr(engine_module, 'CodeAgent', ReplayAgent)
+    monkeypatch.setattr(engine_module, 'NativeToolCallingAgent', ReplayAgent)
     with acting_as(state.user):
         config = manager.get_llm_config()
         config.max_context_turns = 1

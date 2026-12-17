@@ -30,22 +30,54 @@ def runtime(tmp_path, monkeypatch):
     service.install(scope, created["asset"]["id"], created["version"]["id"], expected_generation=0)
     service.store.replace_bindings(scope, "default_assistant", [created["asset"]["id"]])
 
-    class RepeatingModel(Model):
+    import json as _json
+    from core.agent.model_streaming import NativeModelResponse, NativeStreamDelta, NativeToolCall, NativeToolCallDelta, TokenUsage
+
+    class RepeatingModel:
         def __init__(self):
-            super().__init__(model_id="scripted-task-boundary")
+            self.model_id = "scripted-task-boundary"
             self.calls = 0
-            self.reply = '<code>print("unchanged unrelated cloud state")</code>'
+            self.reply: Any = ""
+            self.script: Any = None
 
-        def generate(self, messages, **kwargs):
+        def _next_response(self, messages):
             self.calls += 1
-            return ChatMessage(role=MessageRole.ASSISTANT, content=self.reply,
-                               token_usage=TokenUsage(input_tokens=1, output_tokens=1))
+            if callable(self.script):
+                spec = self.script(self.calls, messages)
+            elif isinstance(self.reply, NativeModelResponse):
+                spec = self.reply
+            elif callable(self.reply):
+                spec = self.reply(self.calls, messages)
+            else:
+                spec = NativeModelResponse(
+                    content=str(self.reply),
+                    token_usage=TokenUsage(input_tokens=1, output_tokens=1),
+                )
+            return spec
 
-        def generate_stream(self, messages, **kwargs):
-            message = self.generate(messages, **kwargs)
-            yield ChatMessageStreamDelta(content=message.content, token_usage=message.token_usage)
+        def generate_native(self, messages, **kwargs):
+            return self._next_response(messages)
+
+        def generate_native_stream(self, messages, **kwargs):
+            resp = self._next_response(messages)
+            if resp.reasoning:
+                yield NativeStreamDelta(reasoning=resp.reasoning)
+            if resp.tool_calls:
+                yield NativeStreamDelta(
+                    tool_calls=[
+                        NativeToolCallDelta(index=i, id=tc.id, name=tc.name, arguments=tc.arguments)
+                        for i, tc in enumerate(resp.tool_calls)
+                    ],
+                    token_usage=resp.token_usage,
+                )
+            else:
+                yield NativeStreamDelta(content=resp.content, token_usage=resp.token_usage)
 
     model = RepeatingModel()
+    model._python_call = lambda code, call_id="c1": NativeModelResponse(
+        tool_calls=[NativeToolCall(id=call_id, name="run_python", arguments=_json.dumps({"code": code}))],
+        token_usage=TokenUsage(input_tokens=1, output_tokens=1),
+    )
     model.command = resolve_command(manager, "default_assistant", "/grilling 继续第二轮访谈")
     monkeypatch.setattr(engine, "create_model", lambda _: model)
     monkeypatch.setattr(engine, "get_effective_llm_config", lambda _: SimpleNamespace(
@@ -73,14 +105,24 @@ def test_orphan_interview_continuation_never_runs_old_cloud_task(runtime):
     assert done["message_id"] == result["id"]
 
 
-@pytest.mark.parametrize("reply", [
-    '<code>print("unchanged unrelated cloud state")</code>',
-    '<code>print(undefined_value)</code>',
-    'malformed protocol without a code block',
+@pytest.mark.parametrize("mode", [
+    "unchanged_python",
+    "python_name_error",
+    "invalid_tool_args",
 ])
-def test_unchanged_actions_and_errors_stop_before_max_steps(runtime, reply):
+def test_unchanged_actions_and_errors_stop_before_max_steps(runtime, mode):
+    from core.agent.model_streaming import NativeModelResponse, NativeToolCall, TokenUsage
+
     engine, manager, model = runtime
-    model.reply = reply
+    if mode == "unchanged_python":
+        model.reply = model._python_call('print("unchanged unrelated cloud state")')
+    elif mode == "python_name_error":
+        model.reply = model._python_call('print(undefined_value)')
+    else:
+        model.reply = NativeModelResponse(
+            tool_calls=[NativeToolCall(id="bad", name="run_python", arguments="{bad json")],
+            token_usage=TokenUsage(input_tokens=1, output_tokens=1),
+        )
     events = list(engine.run_agent_stream("default_assistant", "查询一次当前状态"))
     assert model.calls == 3, "Three identical outcomes must stop without another model fallback"
     result = manager.get_history("default_assistant")[-1]
@@ -91,9 +133,16 @@ def test_unchanged_actions_and_errors_stop_before_max_steps(runtime, reply):
 
 
 def test_same_code_with_changing_observations_can_complete(runtime):
+    from core.agent.model_streaming import NativeModelResponse, TokenUsage
+
     engine, manager, model = runtime
     engine._remember_sandbox(engine._sandbox_key("default_assistant"), {"counter": 0})
-    model.reply = '<code>counter = counter + 1\nprint(counter)\nif counter == 5:\n    final_answer("完成五步")</code>'
+    def script(call_num, _messages):
+        if call_num < 5:
+            return model._python_call("counter = counter + 1\nprint(counter)", call_id=f"c{call_num}")
+        return NativeModelResponse(content="完成五步", token_usage=TokenUsage(input_tokens=1, output_tokens=1))
+
+    model.script = script
     list(engine.run_agent_stream("default_assistant", "执行五步计数"))
     assert model.calls == 5
     assert manager.get_history("default_assistant")[-1]["content"] == "完成五步"
@@ -101,7 +150,7 @@ def test_same_code_with_changing_observations_can_complete(runtime):
 
 def test_repeated_interview_validation_failure_also_stops(runtime):
     engine, manager, model = runtime
-    model.reply = '<code>final_answer("❓ **Q1** 下一步怎么做？")</code>'
+    model.reply = "❓ **Q1** 下一步怎么做？"
     list(engine.run_agent_stream(
         "default_assistant", "/grilling 评审会议直播方案", command=model.command,
         question_requester=lambda _: {"status": "unavailable"},
@@ -217,13 +266,19 @@ def test_real_agent_cannot_reask_after_question_timeout(runtime, monkeypatch):
     import core.agent.questions as questions
     from core.agent.run_manager import AgentRunManager
 
+    from core.agent.model_streaming import NativeModelResponse, TokenUsage
+
     engine, manager, model = runtime
     monkeypatch.setattr(questions, "DEFAULT_QUESTION_TIMEOUT_SECONDS", 0.001)
-    model.reply = '''<code>
-first = ask_user(questions=[{"question": "选择哪个环境？", "options": ["测试", "预发"]}])
-second = ask_user(questions=[{"question": "选择哪个报告？", "options": ["日报", "周报"]}])
-final_answer(first["status"] + "/" + second["status"])
-</code>'''
+    model.script = lambda call_num, messages: (
+        model._python_call(
+            'first = ask_user(questions=[{"question": "选择哪个环境？", "options": ["测试", "预发"]}])\n'
+            'second = ask_user(questions=[{"question": "选择哪个报告？", "options": ["日报", "周报"]}])\n'
+            'print(first["status"] + "/" + second["status"])'
+        )
+        if call_num == 1
+        else NativeModelResponse(content=messages[-1]["content"], token_usage=TokenUsage(input_tokens=1, output_tokens=1))
+    )
     finished = threading.Event()
     original_stream = engine.run_agent_stream
 
@@ -265,11 +320,14 @@ def test_stop_blocks_cloud_calls_at_execution_boundaries(runtime, monkeypatch, b
         calls.append((args, kwargs))
         return {"ActionStatus": "OK"}
 
+    from core.agent.model_streaming import NativeModelResponse, TokenUsage
+
     engine.cloud_client = SimpleNamespace(invoke_api=invoke, tc3_client=SimpleNamespace(invoke=invoke))
-    model.reply = '''<code>
-cloud_call("live_DescribeLiveStreamOnlineList", {})
-final_answer("查询完成")
-</code>'''
+    model.script = lambda call_num, _msgs: (
+        model._python_call('cloud_call("live_DescribeLiveStreamOnlineList", {})')
+        if call_num == 1
+        else NativeModelResponse(content="查询完成", token_usage=TokenUsage(input_tokens=1, output_tokens=1))
+    )
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     method = "__call__" if boundary == "executor_entry" else "_dispatch_child_tool_request"
     original_call = getattr(module.KillablePythonExecutor, method)
@@ -318,8 +376,14 @@ def test_stop_during_worker_restart_cannot_publish_a_live_worker(runtime, monkey
 
     engine, manager, model = runtime
     calls = []
+    from core.agent.model_streaming import NativeModelResponse, TokenUsage
+
     engine.cloud_client = SimpleNamespace(invoke_api=lambda *args, **kwargs: calls.append(args))
-    model.reply = '<code>cloud_call("live_DescribeLiveStreamOnlineList", {})\nfinal_answer("完成")</code>'
+    model.script = lambda call_num, _msgs: (
+        model._python_call('cloud_call("live_DescribeLiveStreamOnlineList", {})')
+        if call_num == 1
+        else NativeModelResponse(content="完成", token_usage=TokenUsage(input_tokens=1, output_tokens=1))
+    )
     restarting, starting, release = threading.Event(), threading.Event(), threading.Event()
     cancelling, finished = threading.Event(), threading.Event()
     processes = []
@@ -398,14 +462,14 @@ def test_stop_interrupts_running_python_before_its_next_cloud_call(runtime, monk
         value.additional_functions["execution_entered"] = entered.set
         return value
 
+    from core.agent.model_streaming import NativeModelResponse, TokenUsage
+
     monkeypatch.setattr(module, "_create_code_executor", executor)
-    model.reply = '''<code>
-execution_entered()
-import time
-time.sleep(30)
-cloud_call("live_DescribeLiveStreamOnlineList", {})
-final_answer("完成")
-</code>'''
+    model.script = lambda call_num, _msgs: (
+        model._python_call('execution_entered()\nimport time\ntime.sleep(30)\ncloud_call("live_DescribeLiveStreamOnlineList", {})')
+        if call_num == 1
+        else NativeModelResponse(content="完成", token_usage=TokenUsage(input_tokens=1, output_tokens=1))
+    )
     original_stream = engine.run_agent_stream
 
     def stream(*args, **kwargs):
@@ -435,8 +499,14 @@ def test_stop_between_worker_stop_check_and_dispatch_keeps_terminal_snapshot(run
     engine, manager, model = runtime
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     calls = []
+    from core.agent.model_streaming import NativeModelResponse, TokenUsage
+
     engine.cloud_client = SimpleNamespace(invoke_api=lambda *args, **kwargs: calls.append(args))
-    model.reply = '<code>cloud_call("live_DescribeLiveStreamOnlineList", {})\nfinal_answer("完成")</code>'
+    model.script = lambda call_num, _msgs: (
+        model._python_call('cloud_call("live_DescribeLiveStreamOnlineList", {})')
+        if call_num == 1
+        else NativeModelResponse(content="完成", token_usage=TokenUsage(input_tokens=1, output_tokens=1))
+    )
     dispatch = AgentRun.dispatch_event
 
     def pause_dispatch(run, name, data):

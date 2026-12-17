@@ -15,12 +15,29 @@ from types import (
 )
 
 AGENT_IMPORTS = (
-    "collections", "csv", "datetime", "itertools", "json", "math", "queue",
-    "random", "re", "stat", "statistics", "time", "unicodedata",
+    "base64", "bisect", "collections", "copy", "csv", "datetime",
+    "decimal", "difflib", "hashlib", "heapq", "hmac", "itertools",
+    "json", "math", "queue", "random", "re", "stat", "statistics",
+    "textwrap", "time", "unicodedata",
 )
 # Preserve the locked evaluator's historical baseline for low-level callers
 # passing [], but do not inherit new defaults from future dependency versions.
-AGENT_BASE_IMPORTS = tuple(name for name in AGENT_IMPORTS if name not in {"csv", "json"})
+AGENT_BASE_IMPORTS = (
+    "collections", "datetime", "itertools", "math", "queue",
+    "random", "re", "stat", "statistics", "time", "unicodedata",
+)
+# Pure-data built-ins audited to expose no file/network/frame introspection.
+SAFE_EXTRA_BUILTINS = MappingProxyType({
+    "bin": bin,
+    "bytearray": bytearray,
+    "bytes": bytes,
+    "format": format,
+    "frozenset": frozenset,
+    "hex": hex,
+    "oct": oct,
+    "repr": repr,
+    "slice": slice,
+})
 # Pure standard-library modules preloaded into evaluator state ONLY when also
 # present in evaluator.authorized_imports. Never widens the import allowlist.
 PRELOADED_SAFE_MODULES = ("json", "re", "math", "datetime", "time", "csv")
@@ -101,9 +118,11 @@ def _blocked_setattr(*_args, **_kwargs):
 
 
 def harden_static_tools(static_tools: dict | None) -> dict:
-    """Replace dunder-only getattr/hasattr/setattr with introspection-safe wrappers."""
+    """Replace dunder-only getattr/hasattr/setattr and inject safe pure builtins."""
     if static_tools is None:
         return {}
+    for name, fn in SAFE_EXTRA_BUILTINS.items():
+        static_tools.setdefault(name, fn)
     static_tools["getattr"] = _safe_getattr
     static_tools["hasattr"] = _safe_hasattr
     static_tools["setattr"] = _blocked_setattr

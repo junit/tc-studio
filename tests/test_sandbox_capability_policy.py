@@ -92,3 +92,38 @@ def test_skill_ast_rejects_match_case_and_format_introspection():
     builtins_map = _skill_safe_builtins()
     for name in ("object", "type", "super", "format", "dir", "id", "hasattr"):
         assert name not in builtins_map
+
+
+def test_main_agent_allows_audited_pure_modules_and_builtins_while_blocking_escapes():
+    executor = KillablePythonExecutor(AUTHORIZED_IMPORTS, force_spawn=True, timeout_seconds=5)
+    try:
+        executor.send_tools({})
+        result = executor(
+            "import base64, hashlib, hmac, decimal, textwrap, difflib, heapq, bisect, copy\n"
+            "encoded = base64.b64encode(bytes([65, 66, 67])).decode('ascii')\n"
+            "digest = hashlib.sha256(b'tim').hexdigest()[:8]\n"
+            "mac = hmac.new(b'k', b'v', hashlib.sha256).hexdigest()[:8]\n"
+            "total = str(decimal.Decimal('0.1') + decimal.Decimal('0.2'))\n"
+            "dedented = textwrap.dedent('  ok')\n"
+            "diff = len(list(difflib.unified_diff(['a'], ['b'])))\n"
+            "top = heapq.nlargest(2, [1, 5, 3])\n"
+            "pos = bisect.bisect_left([1, 3, 5], 3)\n"
+            "cloned = copy.deepcopy({'x': [1]})\n"
+            "print(encoded, digest, mac, total, dedented, diff > 0, top, pos, cloned)\n"
+            "print(repr('x'), format(255, 'x'), hex(16), bin(5), oct(9), len(bytearray(b'ab')), len(frozenset([1, 2])), 'abcd'[slice(1, 3)])"
+        )
+        lines = result.logs.strip().splitlines()
+        assert len(lines) == 2
+        assert lines[0].startswith("QUJD ")
+        assert "0.3 ok True [5, 3] 1 {'x': [1]}" in lines[0]
+        assert lines[1] == "'x' ff 0x10 0b101 0o11 2 2 bc"
+
+        for risky_mod in ("operator", "string", "functools", "uuid", "os", "sys", "urllib", "socket"):
+            with pytest.raises(Exception, match="not allowed|Forbidden|InterpreterError"):
+                executor(f"import {risky_mod}")
+
+        for risky_call in ("dir()", "globals()", "locals()", "vars()", "eval('1')", "exec('x=1')"):
+            with pytest.raises(Exception, match="Forbidden|InterpreterError"):
+                executor(risky_call)
+    finally:
+        executor.close()

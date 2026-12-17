@@ -1,5 +1,5 @@
 """
-智能体核心执行引擎：基于 smolagents.CodeAgent 的流式执行与多模型调度
+智能体核心执行引擎：基于原生 Tool-Calling 与 Python 沙箱工具的流式执行与多模型调度
 """
 
 import inspect
@@ -14,12 +14,7 @@ from contextlib import ExitStack, nullcontext, suppress
 from typing import Any, cast
 
 import httpx2
-from smolagents import AgentMaxStepsError, OpenAIServerModel
-from smolagents.agents import ActionOutput
-from smolagents.memory import ActionStep, FinalAnswerStep, PlanningStep, ToolCall
-from smolagents.models import (
-    ChatMessageStreamDelta,
-)
+from smolagents import OpenAIServerModel
 from core.agent.questions import (
     QUESTION_FOLLOWUP_PROMPT,
     check_interview_answer,
@@ -56,11 +51,20 @@ from .constants import (
 )
 from .context_runtime import (
     ConversationHistoryStep,
-    PruningCodeAgent as CodeAgent,
     prune_sandbox_state,
 )
 from .execution_guard import RepeatedActionGuard
 from .models import BotConfig, LLMConfig
+from .native_agent import (
+    AnswerDelta,
+    AnswerStart,
+    FinalAnswerEvent,
+    NativeToolCallingAgent,
+    ReasoningDelta,
+    StepCompleted,
+    ToolCallResult,
+    ToolCallStart,
+)
 from .tools import build_bot_tools
 
 DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS = 60.0
@@ -291,20 +295,19 @@ class AgentEngine:
         # 1. 基础人设
         prompt_parts.append(f"# 角色设定\n{bot.base_prompt}\n")
 
-        # 1.5 CodeAgent 统一输出协议与沙箱编码约束
+        # 1.5 原生工具调用与 run_python 沙箱规范
         allowed_imports_text = ", ".join(AUTHORIZED_IMPORTS)
         sandbox_rules = [
-            "## 输出协议与沙箱编码规范（必遵）",
-            "1. 你在 CodeAgent 沙箱环境中运行。每一轮回答（包括简单问候、纯文本解释或无需调用工具的直接答复）"
-            "都**必须**通过 `<code>...</code>` 代码块调用 `final_answer(...)` 输出最终内容，禁止不带代码块直接输出纯文本。",
-            "   直接答复示例：",
-            "   <code>",
-            '   final_answer("你好！请问需要处理哪项腾讯云业务？")',
-            "   </code>",
-            "   - 若最终报告中需要嵌入 Markdown 代码块（如 ```json / ```bash），外层仍必须使用 `<code>...</code>` 包裹 Python 代码；"
-            "且字符串内部**禁止**直接出现字面量结束标签（必要时拆写成 `\"</\" + \"code>\"`），避免提前截断代码块。",
-            f"2. **沙箱允许导入的标准库仅限**：`{allowed_imports_text}`（常用 `json`/`re`/`math`/`datetime`/`time`/`csv` 已按白名单预置，使用其他白名单模块请显式 `import`）。",
-            "3. **严禁导入 `os`、`sys`、`subprocess`、`pathlib`、`shutil`、`requests`、`urllib`、`socket` 等受限模块**，禁止尝试读取宿主机环境变量、遍历本地路径、执行系统命令或自行发起网络请求：",
+            "## 工具调度与输出协议（必遵）",
+            "1. **最终回复直接输出自然语言 / Markdown**：普通对话、业务分析、故障排查报告均直接以自然语言文本回复，"
+            "**禁止**用 `<code>...</code>` 或 `final_answer(...)` 包裹回复正文。",
+            "2. **单步操作优先原生工具调用**：当只需查询单个云接口、检索 API、阅读文档、保存记忆、向用户提问（`ask_user`）、"
+            "调用外部 MCP / 技能包或委托子智能体时，直接发起对应的原生 Tool Calling 工具调用即可。",
+            "3. **批量/计算任务调用 `run_python` 沙箱**：当需要编写循环批量处理、多页聚合清洗、复杂统计计算、"
+            "生成图表/PDF/导出文件或跨轮复用内存变量时，调用 `run_python(code=...)` 工具执行纯 Python 代码（不要包含 Markdown ``` 包裹），并调用 `print(...)` 打印关键结果。",
+            f"4. **沙箱允许导入的标准库仅限**：`{allowed_imports_text}`（常用 `json`/`re`/`math`/`datetime`/`time`/`csv` 已按白名单预置，使用其他白名单模块请显式 `import`）。",
+            "5. **严禁导入 `os`、`sys`、`subprocess`、`pathlib`、`shutil`、`requests`、`urllib`、`socket` 等受限模块**，禁止尝试读取宿主机环境变量、遍历本地路径、执行系统命令或自行发起网络请求：",
+            "6. **沙箱禁止内省内置函数**：不支持 `dir()`、`globals()`、`locals()`、`vars()`、`eval()`、`exec()`；请直接以系统提示及 `run_python` 工具说明中列出的函数与变量为准，不要编写探测脚本枚举沙箱命名空间。",
         ]
         if enabled("files"):
             sandbox_rules.append(
@@ -351,7 +354,7 @@ class AgentEngine:
                 "7. 高危破坏性操作安全防线：当涉及直播断流与禁推 (`DropLiveStream`, `ForbidLiveStream`, `DeleteLiveRecordRule`, `DeleteLiveTranscodeRule`)、解散群组 (`destroy_group`)、注销/删除账号 (`account_delete`)、清空漫游消息 (`clean_roam_msg`) 或批量踢人时，必须在回答中首先向用户清晰列出受影响的目标流名、域名、群 ID、账号范围以及潜在不可逆后果，并要求二次确认，严禁未经告知即大范围批量销毁生产数据。\n"
                 "8. 高效批量执行与收敛准则（关键）：\n"
                 "   - 在处理复杂任务（如「拉取 TOP5 群并拉取各自最近10条消息」或「扫描在线直播流并对帧率异常流做统计告警」）时，应在一个完整的 Python 脚本中通过循环和函数紧凑完成，严禁将单一流程拆分为过多单行探索脚本，以免耗尽步数配额；\n"
-                "   - 当已通过 print 获得核心数据后，必须在脚本最后调用 `final_answer(markdown_report)` 直接输出完整的结构化业务报告。\n"
+                "   - 当已通过 `run_python` 的 print 或工具返回获得核心数据后，直接输出清晰完整的结构化 Markdown 业务报告，无需再写多余代码。\n"
                 "9. 数据结构防御式编程规范：\n"
                 "   - 【IM 消息体兼容】：在拉取历史消息时（如 `group_msg_get_simple`），普通聊天消息的 `MsgBody` 是列表 (`list`)，但在群组系统通知/事件中部分群类型返回字典 (`dict`) 或空；务必同时兼容 `isinstance(body, list)` 与 `isinstance(body, dict)`；\n"
                 "   - 【Live API 3.0 应答规范】：云直播 API 3.0 应答标准结构为 `Response: { ... , RequestId: '...' }`，在脚本中解析时优先读取 `res.get('Response', res)`，并做好空键防御。\n\n"
@@ -364,7 +367,7 @@ class AgentEngine:
                 "1. `save_file(filename, data)` 默认只保存临时工作文件，不出现在下载卡片中；最终文件必须显式调用 `save_file(filename, data, publish=True)` 或 `publish_file(filename)` 发布。使用返回的 download_url，禁止自行拼接地址；\n"
                 "   - XLSX/CSV 使用对象列表或二维列表；DOCX 使用 Markdown 文本；JSON 使用 JSON 数据；TXT/MD 使用文本。服务端生成真实格式，不要把 JSON 或文本改后缀冒充 Office 文件。旧版 XLS 不支持。\n"
                 "2. 文件解析统一交给 `read_file`，Python 沙箱不提供第三方文件解析库或宿主机绝对路径访问；\n"
-                "3. 【会话下载链接规范】：final_answer 中使用发布结果的 download_url 生成 Markdown 下载链接；真实存储名包含版本 ID，不能用展示名称自行推算地址。\n"
+                "3. 【会话下载链接规范】：最终回复正文中使用发布结果的 download_url 生成 Markdown 下载链接；真实存储名包含版本 ID，不能用展示名称自行推算地址。\n"
                 "4. 只有已发布的正式产物才会生成下载卡片并同步至当前用户的文件中心；open 写入及普通 save_file 都是临时文件，会话结束自动删除。同名正式文件生成新版本，旧下载地址保持原内容。\n"
             )
         if enabled("pdf"):
@@ -750,7 +753,7 @@ class AgentEngine:
                 f"请充分发挥你的专业定位与专属工具，高效完成该需求并给出结构化结论与关键数据。"
             )
 
-            agent = CodeAgent(
+            agent = NativeToolCallingAgent(
                 tools=tools,
                 model=model,
                 instructions=system_prompt,
@@ -985,7 +988,7 @@ class AgentEngine:
         def require_question_cards(answer, memory, agent=None):
             return check_interview_answer(answer, accumulated_interactions)
 
-        agent = CodeAgent(
+        agent = NativeToolCallingAgent(
             tools=tools,
             model=model,
             instructions=system_prompt,
@@ -1035,23 +1038,6 @@ class AgentEngine:
                 logger.warning(
                     "Failed to restore sandbox state for %s: %s", bot_id, str(e)
                 )
-
-        # 定制 final_answer 兜底 Prompt 模板，严禁输出代码和内部调用标记
-        if (
-            hasattr(agent, "prompt_templates")
-            and "final_answer" in agent.prompt_templates
-        ):
-            agent.prompt_templates["final_answer"]["pre_messages"] = (
-                "智能体在执行任务时达到了步数上限。请你作为资深架构师和业务助手，基于前面各步骤已收集到的所有数据、输出和日志（Observation），直接向用户给出最终的结构化 Markdown 业务汇报。\n"
-                "【严格禁令与输出格式规范】：\n"
-                "1. 严禁输出任何 Python 代码块、严禁使用 <code> 标签、严禁输出 ```python 继续写脚本；\n"
-                "2. 严禁输出任何 'Calling tools:' 等系统内部工具调用内容；\n"
-                "3. 必须直接使用专业清晰的 Markdown 格式（表格、列表、要点汇总）向用户呈现已获取到的结果；\n"
-                "4. 若因步数限制导致部分数据尚未拉全，请如实向用户汇总已获取部分，并给出后续指引。"
-            )
-            agent.prompt_templates["final_answer"]["post_messages"] = (
-                "请基于上述全部执行记录与数据结果，直接向用户给出针对需求「{{task}}」的最终 Markdown 专业报告（切记：只输出面向用户的文字/表格结论，绝不要输出代码）："
-            )
 
         uploads_dir = capabilities.uploads_dir
         tracked_output_files = capabilities.files
@@ -1149,9 +1135,11 @@ class AgentEngine:
         current_step = 1
         thought_buffer = ""
         total_thought_chars = 0
-        thought_splitter = _response_formatting.StreamThoughtSplitter()
         progress_guard = RepeatedActionGuard()
-        seen_action_steps: set[int] = set()
+        call_ui_steps: dict[str, int] = {}
+        is_max_steps_reached = False
+        live_streamed_answer = False
+        answer_started = False
 
         try:
             # 采用 agent.run(task, stream=True, reset=...) 保留已装配的多轮原生对话与稳定 system 前缀
@@ -1171,122 +1159,71 @@ class AgentEngine:
                     logger.info("Agent run %s was stopped by user request.", bot_id)
                     return
 
-                # 1. 模型原始 Token 流式增量 (ChatMessageStreamDelta)
-                if isinstance(step, ChatMessageStreamDelta):
-                    delta = step.content or ""
-                    if delta:
-                        visible_thought = thought_splitter.feed(delta)
-                        if visible_thought:
-                            thought_buffer += visible_thought
-                            yield {
-                                "event": "thought_chunk",
-                                "data": {"delta": visible_thought},
-                            }
-
-                # 2. 思考规划步 (PlanningStep)
-                elif isinstance(step, PlanningStep):
-                    plan_text = getattr(step, "plan", "") or str(step)
-                    if plan_text:
-                        plan_md = f"#### 📋 任务规划与路径拆解\n\n{plan_text.strip()}"
-                        accumulated_thoughts.append(plan_md)
-                        yield {"event": "thought", "data": {"content": plan_md}}
-
-                # 3. 准备执行 Python 脚本 (ToolCall) -> 实时唤醒前端单卡并进入运行中动效
-                elif isinstance(step, ToolCall):
-                    tail_thought = thought_splitter.flush()
-                    if tail_thought:
-                        thought_buffer += tail_thought
+                # 1. 模型推理思考增量 (ReasoningDelta)
+                if isinstance(step, ReasoningDelta):
+                    if step.delta:
+                        thought_buffer += step.delta
                         yield {
                             "event": "thought_chunk",
-                            "data": {"delta": tail_thought},
+                            "data": {"delta": step.delta},
                         }
-                    thought_splitter.reset()
-                    raw_code = (step.arguments or "").strip()
-                    if raw_code.startswith("```python"):
-                        raw_code = raw_code[9:]
-                    elif raw_code.startswith("```"):
-                        raw_code = raw_code[3:]
-                    raw_code = raw_code.removesuffix("```")
-                    raw_code = raw_code.strip()
 
+                # 2. 原生最终回复开始 / 增量 (AnswerStart / AnswerDelta)
+                elif isinstance(step, AnswerStart):
+                    answer_started = True
+                    yield {
+                        "event": "answer_start",
+                        "data": {"timestamp": time.time(), "reset": step.reset},
+                    }
+                elif isinstance(step, AnswerDelta):
+                    if step.delta:
+                        live_streamed_answer = True
+                        yield {"event": "chunk", "data": {"delta": step.delta}}
+
+                # 3. 发起工具调用或 run_python (ToolCallStart)
+                elif isinstance(step, ToolCallStart):
+                    ui_step = current_step
+                    current_step += 1
+                    call_ui_steps[step.call_id] = ui_step
                     code_item = {
-                        "step": current_step,
-                        "code": raw_code,
+                        "step": ui_step,
+                        "tool_name": step.tool_name,
+                        "code": step.display_code,
                         "status": "running",
                     }
                     accumulated_code_blocks.append(code_item)
+                    accumulated_tool_calls.append(
+                        {
+                            "id": step.call_id,
+                            "name": step.tool_name,
+                            "step": ui_step,
+                        }
+                    )
                     yield {"event": "code_start", "data": code_item}
 
-                # 4. 代码执行返回结果 (ActionOutput)
-                elif isinstance(step, ActionOutput):
+                # 4. 工具调用或沙箱代码返回结果 (ToolCallResult)
+                elif isinstance(step, ToolCallResult):
                     sync_generated_artifacts()
-                    if step.is_final_answer:
-                        final_answer = str(step.output)
-                        for code in accumulated_code_blocks:
-                            if code.get("step") == current_step and code.get("status") == "running":
-                                code["status"] = "success"
-                    elif step.output is not None:
-                        # ActionOutput carries the expression result, not
-                        # print logs. When it is None, wait for ActionStep's
-                        # observations instead of masking real output with a
-                        # premature "no stdout" record for the same step.
-                        obs_md = _response_formatting.format_execution_observation(
-                            step.output,
-                            current_step,
-                        )
-                        log_item = {
-                            "step": current_step,
-                            "output": obs_md,
-                            "status": "success",
-                        }
-                        accumulated_execution_logs.append(log_item)
-                        for c in accumulated_code_blocks:
-                            if (
-                                c.get("step") == current_step
-                                and c.get("status") == "running"
-                            ):
-                                c["status"] = "success"
-                        yield {"event": "execution_result", "data": log_item}
+                    ui_step = call_ui_steps.get(step.call_id, max(1, current_step - 1))
+                    status = "error" if step.is_error else "success"
+                    for c in accumulated_code_blocks:
+                        if c.get("step") == ui_step and c.get("status") == "running":
+                            c["status"] = status
+                    obs_md = _response_formatting.format_execution_observation(
+                        step.output,
+                        ui_step,
+                    )
+                    log_item = {
+                        "step": ui_step,
+                        "output": obs_md,
+                        "status": status,
+                    }
+                    accumulated_execution_logs.append(log_item)
+                    yield {"event": "execution_result", "data": log_item}
 
-                # 5. 代码执行完成步 (ActionStep)
-                elif isinstance(step, ActionStep):
-                    # smolagents' MultiStepAgent._run_stream yields the final
-                    # ActionStep a second time when max_steps is reached.
-                    step_identity = id(step)
-                    if step_identity in seen_action_steps:
-                        continue
-                    seen_action_steps.add(step_identity)
-                    tail_thought = thought_splitter.flush()
-                    if tail_thought:
-                        thought_buffer += tail_thought
-                        yield {
-                            "event": "thought_chunk",
-                            "data": {"delta": tail_thought},
-                        }
-                    thought_splitter.reset()
+                # 5. 单步收尾与重复死循环守护 (StepCompleted)
+                elif isinstance(step, StepCompleted):
                     sync_generated_artifacts()
-                    current_step = step.step_number + 1
-
-                    for code in accumulated_code_blocks:
-                        if code.get("step") == step.step_number and code.get("status") == "running":
-                            code["status"] = "error" if step.error else "success"
-                    if step.error:
-                        is_format_retry = _response_formatting.is_code_parsing_error(
-                            step.error,
-                        )
-                        log_item = {
-                            "step": step.step_number,
-                            "output": _response_formatting.format_execution_observation(
-                                step.error,
-                                step.step_number,
-                            ),
-                            "status": "error",
-                            **({"kind": "format_retry"} if is_format_retry else {}),
-                        }
-                        accumulated_execution_logs.append(log_item)
-                        yield {"event": "execution_result", "data": log_item}
-
-                    # 补充思维链：优先冲洗本步流式缓冲，确保每个 ActionStep 独立留存
                     if thought_buffer.strip():
                         step_thought_md = (
                             f"#### 💭 步骤 {step.step_number} 推理分析\n\n{thought_buffer.strip()}"
@@ -1297,74 +1234,29 @@ class AgentEngine:
                     elif thought_buffer:
                         total_thought_chars += len(thought_buffer)
                         thought_buffer = ""
-                    elif step.model_output:
-                        clean_thought = _response_formatting.extract_clean_thought(
-                            str(step.model_output),
-                        )
-                        if clean_thought:
-                            thought_md = f"#### 💭 步骤 {step.step_number} 推理分析\n\n{clean_thought.strip()}"
-                            accumulated_thoughts.append(thought_md)
-                            yield {"event": "thought", "data": {"content": thought_md}}
-
-                    if step.model_output is not None:
-                        step.model_output = _model_parsing.sanitize_step_model_output(
-                            str(step.model_output),
-                        )
-                    model_msg = getattr(step, "model_output_message", None)
-                    if model_msg is not None and isinstance(
-                        getattr(model_msg, "content", None), str
-                    ):
-                        model_msg.content = _model_parsing.sanitize_step_model_output(
-                            model_msg.content,
-                        )
-
-                    # 若沙箱有额外 observations 输出，且尚未向前端派发
-                    if step.observations and not any(
-                        log["step"] == step.step_number
-                        for log in accumulated_execution_logs
-                    ):
-                        obs_md = _response_formatting.format_execution_observation(
-                            step.observations,
-                            step.step_number,
-                        )
-                        log_item = {
-                            "step": step.step_number,
-                            "output": obs_md,
-                            "status": "success",
-                        }
-                        accumulated_execution_logs.append(log_item)
-                        for c in accumulated_code_blocks:
-                            if (
-                                c.get("step") == step.step_number
-                                and c.get("status") == "running"
-                            ):
-                                c["status"] = "success"
-                        yield {"event": "execution_result", "data": log_item}
+                    elif step.thought and step.thought.strip():
+                        thought_md = f"#### 💭 步骤 {step.step_number} 推理分析\n\n{step.thought.strip()}"
+                        accumulated_thoughts.append(thought_md)
+                        total_thought_chars += len(step.thought)
+                        yield {"event": "thought", "data": {"content": thought_md}}
 
                     if progress_guard.observe(step):
                         execution_guard = {"reason": "repeated_action", "step": step.step_number}
-                        if _response_formatting.is_code_parsing_error(step.error):
-                            final_answer = (
-                                "本次执行已停止：当前模型连续三步重复出现未按 CodeAgent 代码块格式输出的问题，系统自动纠错重试未能恢复。"
-                                "请重新发送消息，或在智能体设置中切换指令遵循能力更强的模型。"
-                            )
-                        else:
-                            final_answer = (
-                                "本次执行已停止：连续三步重复同一动作且结果没有变化，或持续遇到同一错误。"
-                                "继续重试无法推进当前任务，因此已提前终止，未等待耗尽步数上限。"
-                                "任务尚未完成，请根据执行记录补充所缺信息或修正错误后再发起。"
-                            )
-                        # ActionStep is yielded after execution in the agent's
-                        # finalizer. Breaking here prevents the next model/tool
-                        # call and skips the model-generated max-step fallback.
+                        final_answer = (
+                            "本次执行已停止：连续三步重复同一动作且结果没有变化，或持续遇到同一错误。"
+                            "继续重试无法推进当前任务，因此已提前终止，未等待耗尽步数上限。"
+                            "任务尚未完成，请根据执行记录补充所缺信息或修正错误后再发起。"
+                        )
+                        live_streamed_answer = False
                         break
 
-                # 6. 最终答案步 (FinalAnswerStep)
-                elif isinstance(step, FinalAnswerStep):
-                    if step.output:
-                        final_answer = str(step.output)
+                # 6. 最终答案事件 (FinalAnswerEvent)
+                elif isinstance(step, FinalAnswerEvent):
+                    final_answer = step.content or ""
+                    is_max_steps_reached = bool(step.is_max_steps_reached)
+                    live_streamed_answer = bool(step.streamed)
 
-                # 7. 备用文本块
+                # 7. 备用文本块（兼容简化测试桩）
                 elif hasattr(step, "content"):
                     delta = getattr(step, "content", "")
                     if delta:
@@ -1386,13 +1278,6 @@ class AgentEngine:
                 accumulated_orchestrations.append(orch_item)
                 yield {"event": "orchestration", "data": orch_item}
 
-            # 8. 判断是否触发了最大执行步数限制
-            is_max_steps_reached = any(
-                isinstance(getattr(st, "error", None), AgentMaxStepsError)
-                or "Reached max steps" in str(getattr(st, "error", ""))
-                for st in getattr(agent.memory, "steps", [])
-            )
-
             # 剥离最终答案中可能残留的 <think> 思维链与系统协议
             if final_answer:
                 cleaned_ans, leftover_thought = _response_formatting.clean_final_answer(
@@ -1408,8 +1293,7 @@ class AgentEngine:
             else:
                 final_answer = "任务已执行完毕。"
 
-            # smolagents' max-step fallback bypasses final_answer_checks. Do
-            # not present an unsubmitted interview questionnaire as completion.
+            # Ensure unsubmitted interview questionnaires are never accepted as completion.
             if enforce_question_cards:
                 try:
                     check_interview_answer(final_answer, accumulated_interactions)
@@ -1419,9 +1303,9 @@ class AgentEngine:
                         "已收到的回答仍保存在会话中，未回答事项继续保持待确认；"
                         "本次没有据此完成定案。请继续访谈以重新发起下一批问题。"
                     )
+                    live_streamed_answer = False
 
-            # Final answers are display content, including example code. Only
-            # the agent's normal action path may execute code within its budget.
+            base_answer = final_answer
 
             # 步数上限友情提示
             if (
@@ -1456,26 +1340,19 @@ class AgentEngine:
                         )
                     final_answer = final_answer + "".join(download_md_lines)
 
-            # 触发流式回答生命周期：通知前端折叠过程、聚焦正文，开启打字机效果
-            yield {"event": "answer_start", "data": {"timestamp": time.time()}}
-
-            # 自适应平滑打字机流式推送 (Token-like Natural Typing Stream)
-            # 根据内容长度自适应块大小与延时，避免长文本渲染产生过长的人为等待
-            total_len = len(final_answer)
-            if total_len > 2000:
-                chunk_size = 24
-                sleep_time = 0.003
-            elif total_len > 800:
-                chunk_size = 12
-                sleep_time = 0.006
+            if live_streamed_answer:
+                if len(final_answer) > len(base_answer):
+                    extra_suffix = final_answer[len(base_answer) :]
+                    yield {"event": "chunk", "data": {"delta": extra_suffix}}
             else:
-                chunk_size = 6
-                sleep_time = 0.010
-
-            for i in range(0, total_len, chunk_size):
-                chunk_piece = final_answer[i : i + chunk_size]
-                yield {"event": "chunk", "data": {"delta": chunk_piece}}
-                time.sleep(sleep_time)
+                yield {
+                    "event": "answer_start",
+                    "data": {"timestamp": time.time(), "reset": answer_started},
+                }
+                total_len = len(final_answer)
+                chunk_size = 64 if total_len > 800 else 24
+                for i in range(0, total_len, chunk_size):
+                    yield {"event": "chunk", "data": {"delta": final_answer[i : i + chunk_size]}}
 
             # 发送最终整理好的完整回答
             yield {"event": "message", "data": {"content": final_answer}}
@@ -1558,33 +1435,38 @@ class AgentEngine:
                 persisted_message_id = saved_messages[-1]["id"] if saved_messages else None
 
                 # 保存沙箱环境供后续跨轮交互直接复用
-                if not needs_interview_context and hasattr(agent, "python_executor") and hasattr(
-                    agent.python_executor, "state"
-                ):
-                    persistent_vars = {}
-                    executor = cast(Any, agent.python_executor)
-                    for k, v in executor.state.items():
-                        if k in snapshot.reserved_state_names or k in capabilities.scope or k.startswith("_") or k in (
-                            "open",
-                            "render_chart",
-                            "save_file",
-                            "publish_file",
-                            "create_pdf_report",
-                            "OUTPUT_DIR",
-                            "WORKSPACE_DIR",
-                            "cloud_client",
-                            "tim_client",
-                            "get_usersig",
-                            "final_answer",
-                        ):
-                            continue
-                        if callable(v):
-                            continue
-                        persistent_vars[k] = v
-                    self._remember_sandbox(
-                        self._sandbox_key(bot_id),
-                        prune_sandbox_state(persistent_vars),
-                    )
+                if not needs_interview_context:
+                    raw_state: dict[str, Any] = {}
+                    if isinstance(getattr(agent, "state", None), dict):
+                        raw_state.update(agent.state)
+                    if hasattr(agent, "python_executor") and isinstance(
+                        getattr(agent.python_executor, "state", None), dict
+                    ):
+                        raw_state.update(agent.python_executor.state)
+                    if raw_state:
+                        persistent_vars = {}
+                        for k, v in raw_state.items():
+                            if k in snapshot.reserved_state_names or k in capabilities.scope or k.startswith("_") or k in (
+                                "open",
+                                "render_chart",
+                                "save_file",
+                                "publish_file",
+                                "create_pdf_report",
+                                "OUTPUT_DIR",
+                                "WORKSPACE_DIR",
+                                "cloud_client",
+                                "tim_client",
+                                "get_usersig",
+                                "final_answer",
+                            ):
+                                continue
+                            if callable(v):
+                                continue
+                            persistent_vars[k] = v
+                        self._remember_sandbox(
+                            self._sandbox_key(bot_id),
+                            prune_sandbox_state(persistent_vars),
+                        )
 
             # Summary work is outside the stop/commit critical section. It may
             # contact a provider and must never delay stop acknowledgement.

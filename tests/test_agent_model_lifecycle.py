@@ -33,7 +33,7 @@ class _ResponseBody(httpx.SyncByteStream):
         for delta in [
             {"content": "", "reasoning_content": "offline reasoning "},
             {"content": "", "reasoning_content": "more offline reasoning "},
-            {"content": '<code>final_answer("offline result")</code>'},
+            {"content": "offline result"},
         ]:
             data = {
                 "id": "offline-completion", "created": 0, "model": "offline",
@@ -107,20 +107,20 @@ def _running(runtime, monkeypatch):
 @pytest.mark.parametrize("boundary", ["agent_iteration", "retry_dispatch"])
 @pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "normal"])
 def test_stop_before_model_dispatch_sends_no_request(runtime, monkeypatch, provider, boundary, cancel):
-    from smolagents import CodeAgent
+    from core.agent.native_agent import NativeToolCallingAgent
 
     engine, manager, _ = runtime
     monkeypatch.setattr(engine, "create_model", lambda _: provider.model)
     entered, release = threading.Event(), threading.Event()
     if boundary == "agent_iteration":
-        original = CodeAgent._run_stream
+        original = NativeToolCallingAgent._run_stream
 
         def paused(self, *args, **kwargs):
             entered.set()
             _wait(release)
             yield from original(self, *args, **kwargs)
 
-        monkeypatch.setattr(CodeAgent, "_run_stream", paused)
+        monkeypatch.setattr(NativeToolCallingAgent, "_run_stream", paused)
     else:
         def paused_retry(function, **kwargs):
             entered.set()
@@ -188,7 +188,7 @@ def test_openai_response_closes_without_garbage_collection(runtime, monkeypatch,
 @pytest.mark.parametrize("boundary", ["before_commit", "inside_commit"])
 def test_stop_and_final_history_commit_have_one_order(runtime, monkeypatch, boundary):
     engine, manager, model = runtime
-    model.reply = '<code>final_answer("committed result")</code>'
+    model.reply = "committed result"
     entered, release = threading.Event(), threading.Event()
     stop_entered, stop_finished = threading.Event(), threading.Event()
     writes_after_acknowledgement, stopped = [], []
@@ -335,7 +335,7 @@ def test_stop_does_not_wait_for_summary_provider(runtime, monkeypatch):
     from core.agent.memory import memory_manager
 
     engine, manager, model = runtime
-    model.reply = '<code>final_answer("committed result")</code>'
+    model.reply = "committed result"
     entered, release, stop_finished = threading.Event(), threading.Event(), threading.Event()
 
     def summary(**kwargs):
@@ -431,15 +431,14 @@ def test_replacing_blocked_model_runs_releases_every_reader(runtime, monkeypatch
 @pytest.mark.parametrize("boundary", ["agent_entry", "retry_attempt"])
 @pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "normal"])
 def test_delegated_nonstream_request_checks_parent_cancellation(runtime, monkeypatch, provider, boundary, cancel):
-    from smolagents import CodeAgent
-    from smolagents.utils import AgentGenerationError
+    from core.agent.native_agent import NativeToolCallingAgent
 
     engine, manager, _ = runtime
     stopped = threading.Event()
-    provider.settings.reply = '<code>final_answer("offline child result")</code>'
+    provider.settings.reply = "offline child result"
     monkeypatch.setattr(engine, "create_model", lambda _: provider.model)
-    original_run = CodeAgent.run
-    original_generate = provider.model.generate
+    original_run = NativeToolCallingAgent.run
+    original_generate = provider.model.generate_native
 
     def run(self, *args, **kwargs):
         assert not self.stream_outputs, "This regression must exercise synchronous delegation"
@@ -450,8 +449,8 @@ def test_delegated_nonstream_request_checks_parent_cancellation(runtime, monkeyp
             stopped.set()
         return original_generate(*args, **kwargs)
 
-    monkeypatch.setattr(CodeAgent, "run", run)
-    monkeypatch.setattr(provider.model, "generate", generate)
+    monkeypatch.setattr(NativeToolCallingAgent, "run", run)
+    monkeypatch.setattr(provider.model, "generate_native", generate)
     if boundary == "retry_attempt":
         provider.model.retryer.max_attempts = 2
         provider.model.retryer.wait_seconds = 0
@@ -466,7 +465,7 @@ def test_delegated_nonstream_request_checks_parent_cancellation(runtime, monkeyp
 
     with capability_cancellation(stopped.is_set):
         if cancel:
-            with pytest.raises(AgentGenerationError, match="已取消"):
+            with pytest.raises(RuntimeError, match="已取消"):
                 engine.execute_subtask("default_assistant", "css_live_operator", "child task")
         else:
             assert engine.execute_subtask("default_assistant", "css_live_operator", "child task") == "offline child result"
@@ -479,12 +478,21 @@ def test_delegated_nonstream_request_checks_parent_cancellation(runtime, monkeyp
 
 @pytest.mark.parametrize("boundary", ["before_commit", "inside_commit"])
 def test_delegated_history_commit_obeys_parent_stop(runtime, monkeypatch, provider, boundary):
+    import json as _json
     import core.agent.response_formatting as module
+    from core.agent.model_streaming import NativeModelResponse, NativeToolCall, TokenUsage
     from core.runtime_context import runtime_agent_invocation
 
     engine, manager, main_model = runtime
-    main_model.reply = '<code>final_answer(call_agent("css_live_operator", "child task"))</code>'
-    provider.settings.reply = '<code>final_answer("offline child result")</code>'
+    main_model.script = lambda call_num, msgs: (
+        NativeModelResponse(
+            tool_calls=[NativeToolCall(id="call_del", name="call_agent", arguments=_json.dumps({"agent_name": "css_live_operator", "task": "child task"}))],
+            token_usage=TokenUsage(input_tokens=1, output_tokens=1),
+        )
+        if call_num == 1
+        else NativeModelResponse(content=msgs[-1]["content"], token_usage=TokenUsage(input_tokens=1, output_tokens=1))
+    )
+    provider.settings.reply = "offline child result"
     monkeypatch.setattr(engine, "create_model", lambda _: provider.model
                         if runtime_agent_invocation.get()[1] == "css_live_operator" else main_model)
     entered, release, stop_entered, stop_finished = (threading.Event() for _ in range(4))

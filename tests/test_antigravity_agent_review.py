@@ -69,23 +69,26 @@ def agent_harness(manager, monkeypatch):
         state={}, python_executor=executor, memory=SimpleNamespace(steps=[]),
         run=MagicMock(),
     )
-    monkeypatch.setattr(module, "CodeAgent", lambda **kwargs: agent)
+    monkeypatch.setattr(module, "NativeToolCallingAgent", lambda **kwargs: agent)
     return engine, agent, executor
 
 
 @pytest.mark.parametrize("exhausted", [False, True])
 def test_final_answer_examples_are_never_rescue_executed(agent_harness, exhausted):
-    from smolagents import AgentMaxStepsError
-    from smolagents.memory import ActionStep, FinalAnswerStep, Timing, ToolCall
+    from core.agent.native_agent import (
+        FinalAnswerEvent,
+        StepCompleted,
+        ToolCallResult,
+        ToolCallStart,
+    )
 
     engine, agent, executor = agent_harness
-    error = AgentMaxStepsError("Reached max steps", MagicMock()) if exhausted else None
-    step = ActionStep(step_number=1, timing=Timing(start_time=0.0), observations="ok", error=error)
-    agent.memory.steps = [step]
     example = '示例仅供参考：\n```python\nprint("display code must never run")\n```'
     agent.run.return_value = iter([
-        ToolCall(name="python_interpreter", arguments="print('real step')", id="one"),
-        step, FinalAnswerStep(output=example),
+        ToolCallStart(step=1, tool_name="run_python", call_id="one", arguments={}, display_code="print('real step')"),
+        ToolCallResult(step=1, tool_name="run_python", call_id="one", output="ok", is_error=False),
+        StepCompleted(step_number=1, thought="", action_signature="one", code_action="print('real step')", observations="ok"),
+        FinalAnswerEvent(content=example, streamed=False, is_max_steps_reached=exhausted),
     ])
 
     events = list(engine.run_agent_stream("default_assistant", "show an example"))
@@ -126,16 +129,20 @@ def test_failed_delegation_pairs_user_with_error_history(agent_harness):
 
 
 def test_failed_action_is_not_persisted_as_success(agent_harness):
-    from smolagents import AgentExecutionError
-    from smolagents.memory import ActionStep, FinalAnswerStep, Timing, ToolCall
+    from core.agent.native_agent import (
+        FinalAnswerEvent,
+        StepCompleted,
+        ToolCallResult,
+        ToolCallStart,
+    )
 
     engine, agent, _ = agent_harness
-    step = ActionStep(step_number=1, timing=Timing(start_time=0.0),
-                      error=AgentExecutionError("synthetic action failed", MagicMock()))
-    agent.memory.steps = [step]
     agent.run.return_value = iter([
-        ToolCall(name="python_interpreter", arguments="raise ValueError('failed')", id="failed"),
-        step, FinalAnswerStep(output="执行未成功"),
+        ToolCallStart(step=1, tool_name="run_python", call_id="failed", arguments={}, display_code="raise ValueError('failed')"),
+        ToolCallResult(step=1, tool_name="run_python", call_id="failed", output="synthetic action failed", is_error=True),
+        StepCompleted(step_number=1, thought="", action_signature="failed", code_action="raise ValueError('failed')",
+                      observations="synthetic action failed", error=RuntimeError("synthetic action failed")),
+        FinalAnswerEvent(content="执行未成功", streamed=False),
     ])
     events = list(engine.run_agent_stream("default_assistant", "task"))
     metadata = engine.manager.get_history("default_assistant")[-1]["metadata"]
@@ -145,11 +152,11 @@ def test_failed_action_is_not_persisted_as_success(agent_harness):
 
 def test_clear_history_cannot_be_undone_by_inflight_finalization(agent_harness, monkeypatch):
     from apis import agent_bot_routes, agent_dependencies
-    from smolagents.memory import FinalAnswerStep
+    from core.agent.native_agent import FinalAnswerEvent
 
     engine, agent, _ = agent_harness
     manager = engine.manager
-    agent.run.return_value = iter([FinalAnswerStep(output="old result")])
+    agent.run.return_value = iter([FinalAnswerEvent(content="old result", streamed=False)])
     finalizing, release, stopped = threading.Event(), threading.Event(), threading.Event()
     errors = []
 

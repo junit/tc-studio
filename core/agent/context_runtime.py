@@ -110,6 +110,120 @@ class ConversationHistoryStep(MemoryStep):
         return _merge_adjacent_same_role_messages(raw)
 
 
+def _merge_adjacent_plain_dicts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Coalesce consecutive plain user/assistant dicts for strict chat endpoints."""
+    merged: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        if (
+            merged
+            and role in {"user", "assistant"}
+            and merged[-1].get("role") == role
+            and isinstance(content, str)
+            and isinstance(merged[-1].get("content"), str)
+            and not msg.get("tool_calls")
+            and not merged[-1].get("tool_calls")
+        ):
+            merged[-1] = {
+                **merged[-1],
+                "content": f"{merged[-1]['content']}\n\n{content}".strip(),
+            }
+        else:
+            merged.append(dict(msg))
+    return merged
+
+
+def build_native_history_messages(
+    background_summary: str,
+    working_messages: list[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Convert topic background summary and recent turns into native OpenAI dicts."""
+    raw: list[dict[str, Any]] = []
+    summary = (background_summary or "").strip()
+    if summary:
+        raw.append({"role": "user", "content": summary})
+        raw.append(
+            {
+                "role": "assistant",
+                "content": "已掌握上述前序上下文背景，请提供当前任务。",
+            }
+        )
+    for item in working_messages:
+        if not isinstance(item, Mapping):
+            continue
+        role_raw = str(item.get("role") or "").strip().lower()
+        content = str(item.get("content") or "").strip()
+        if not content or role_raw not in {"user", "assistant"}:
+            continue
+        raw.append({"role": role_raw, "content": content})
+    return _merge_adjacent_plain_dicts(raw)
+
+
+def fold_native_tool_rounds(rounds: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Fold older tool-result observations only on wire serialization without mutating stored steps."""
+    if not rounds:
+        return []
+    tool_round_indices = [
+        idx for idx, r in enumerate(rounds) if r.get("tool_messages")
+    ]
+    protected = (
+        set(tool_round_indices[-RECENT_FULL_OBSERVATION_STEPS:])
+        if RECENT_FULL_OBSERVATION_STEPS > 0
+        else set()
+    )
+
+    folded_tool_msgs: dict[int, list[dict[str, Any]]] = {}
+    total_obs_chars = 0
+    for idx in tool_round_indices:
+        rnd = rounds[idx]
+        step_num = int(rnd.get("step_number", idx + 1) or (idx + 1))
+        copied_msgs: list[dict[str, Any]] = []
+        for tmsg in rnd.get("tool_messages") or []:
+            c = tmsg.get("content")
+            if isinstance(c, str):
+                if idx not in protected and len(c) > OLD_OBSERVATION_FOLD_THRESHOLD:
+                    fc = _fold_observation_text(step_num, c, OLD_OBSERVATION_FOLD_THRESHOLD)
+                    copied_msgs.append({**tmsg, "content": fc})
+                    total_obs_chars += len(fc)
+                else:
+                    copied_msgs.append(dict(tmsg))
+                    total_obs_chars += len(c)
+            else:
+                copied_msgs.append(dict(tmsg))
+        folded_tool_msgs[idx] = copied_msgs
+
+    if total_obs_chars > MAX_INTRA_RUN_OBSERVATION_CHARS:
+        for idx in tool_round_indices:
+            if total_obs_chars <= MAX_INTRA_RUN_OBSERVATION_CHARS:
+                break
+            rnd = rounds[idx]
+            step_num = int(rnd.get("step_number", idx + 1) or (idx + 1))
+            target_budget = 1600 if idx in protected else OLD_OBSERVATION_FOLD_THRESHOLD
+            updated_msgs: list[dict[str, Any]] = []
+            for tmsg in folded_tool_msgs[idx]:
+                c = tmsg.get("content")
+                if isinstance(c, str) and len(c) > target_budget:
+                    fc = _fold_observation_text(step_num, c, target_budget)
+                    total_obs_chars -= len(c) - len(fc)
+                    updated_msgs.append({**tmsg, "content": fc})
+                else:
+                    updated_msgs.append(tmsg)
+            folded_tool_msgs[idx] = updated_msgs
+
+    wire_messages: list[dict[str, Any]] = []
+    for idx, rnd in enumerate(rounds):
+        assistant_msg = rnd.get("assistant_message")
+        if assistant_msg:
+            wire_messages.append(dict(assistant_msg))
+        if idx in folded_tool_msgs:
+            wire_messages.extend(folded_tool_msgs[idx])
+        user_msg = rnd.get("user_message")
+        if user_msg:
+            wire_messages.append(dict(user_msg))
+    return wire_messages
+
+
 class PruningCodeAgent(CodeAgent):
     """CodeAgent that folds stale ActionStep observations only on wire serialization."""
 

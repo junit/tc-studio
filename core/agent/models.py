@@ -137,7 +137,7 @@ class LLMConfig(BaseModel):
     )
     api_key: str = Field(default="", description="API 秘钥（支持前端脱敏展示）")
     temperature: float = Field(
-        default=0.2, ge=0.0, le=2.0, description="采样温度（CodeAgent 推荐低温 0.1~0.3）"
+        default=0.2, ge=0.0, le=2.0, description="采样温度（工具调用与代码执行推荐低温 0.1~0.3）"
     )
     max_steps: int = Field(
         default=DEFAULT_STREAM_MAX_STEPS,

@@ -71,10 +71,11 @@ def run_artifact_scenario(tmp_path, monkeypatch):
 
             def run(self, _prompt, stream=True):
                 for step in scenario(self.python_executor.additional_functions):
-                    yield step if step is not None else engine_module.ActionOutput(None, False)
-                yield engine_module.FinalAnswerStep("处理完成。")
+                    if step is not None:
+                        yield step
+                yield engine_module.FinalAnswerEvent(content="处理完成。")
 
-        monkeypatch.setattr(engine_module, "CodeAgent", ReplayAgent)
+        monkeypatch.setattr(engine_module, "NativeToolCallingAgent", ReplayAgent)
         events = list(engine.run_agent_stream("default_assistant", "生成报告"))
         assert not [e for e in events if e["event"] == "error"]
         return next(e["data"] for e in events if e["event"] == "done")
@@ -350,14 +351,21 @@ def test_pdf_report_capability_through_real_executor_with_polluted_globals(tmp_p
 
 
 def test_stream_keeps_real_print_observation_instead_of_no_output_notice(run_artifact_scenario):
-    from smolagents.monitoring import Timing
-
     run, manager, _ = run_artifact_scenario
 
     def scenario(_scope):
-        yield engine_module.ActionOutput(None, False)
-        yield engine_module.ActionStep(
-            step_number=1, timing=Timing(start_time=0, end_time=1),
+        yield engine_module.ToolCallStart(
+            step=1, tool_name="run_python", call_id="c1",
+            arguments={}, display_code="print('PDF saved')",
+        )
+        yield engine_module.ToolCallResult(
+            step=1, tool_name="run_python", call_id="c1",
+            output="Execution logs:\nPDF saved: 23456 bytes\nLast output from code snippet:\nNone",
+            is_error=False,
+        )
+        yield engine_module.StepCompleted(
+            step_number=1, thought="", action_signature="c1",
+            code_action="print('PDF saved')",
             observations="Execution logs:\nPDF saved: 23456 bytes\nLast output from code snippet:\nNone",
         )
 

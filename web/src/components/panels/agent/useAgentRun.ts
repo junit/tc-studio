@@ -397,6 +397,9 @@ export function useAgentRun({
                 updated.orchestrations = existingOrchestrations
               } else if (currentEvent === 'answer_start') {
                 updated.streamStatus = 'answering'
+                if (payload.reset) {
+                  updated.content = ''
+                }
                 if (updated.codeBlocks) {
                   updated.codeBlocks = updated.codeBlocks.map((code) =>
                     code.status === 'running' ? { ...code, status: 'success' as const } : code

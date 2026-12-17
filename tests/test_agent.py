@@ -366,23 +366,31 @@ def test_agent_streaming_event_flow(temp_bot_manager):
     """测试真正的流式输出事件序列（start -> thought_chunk -> code_start -> execution_result -> answer_start -> chunk -> done）"""
     from unittest.mock import MagicMock, patch
     from core.agent.engine import agent_engine
-    from smolagents.models import ChatMessageStreamDelta
-    from smolagents.memory import ToolCall, ActionStep, FinalAnswerStep, Timing
-    from smolagents.agents import ActionOutput
+    from core.agent.native_agent import (
+        AnswerDelta,
+        AnswerStart,
+        FinalAnswerEvent,
+        ReasoningDelta,
+        StepCompleted,
+        ToolCallResult,
+        ToolCallStart,
+    )
 
     mock_agent = MagicMock()
 
     # 模拟真实流式执行中的事件流
     mock_steps = [
-        ChatMessageStreamDelta(content="<think>正在规划群组查询路径...</think>"),
-        ToolCall(name="python_interpreter", arguments="res = im_call('get_joined_group_list')", id="call_1"),
-        ActionOutput(output={"ActionStatus": "OK", "ErrorCode": 0, "TotalCount": 5}, is_final_answer=False),
-        ActionStep(step_number=1, timing=Timing(start_time=0.0)),
-        FinalAnswerStep(output="已为您成功查询到 5 个群组。")
+        ReasoningDelta(delta="正在规划群组查询路径..."),
+        ToolCallStart(step=1, tool_name="run_python", call_id="call_1", arguments={}, display_code="res = im_call('get_joined_group_list')"),
+        ToolCallResult(step=1, tool_name="run_python", call_id="call_1", output='{"ActionStatus": "OK", "ErrorCode": 0, "TotalCount": 5}', is_error=False),
+        StepCompleted(step_number=1, thought="", action_signature="call_1", code_action="res = im_call('get_joined_group_list')", observations='{"ActionStatus": "OK"}'),
+        AnswerStart(reset=False),
+        AnswerDelta(delta="已为您成功查询到 5 个群组。"),
+        FinalAnswerEvent(content="已为您成功查询到 5 个群组。", streamed=True),
     ]
     mock_agent.run.return_value = iter(mock_steps)
 
-    with patch("core.agent.engine.CodeAgent", return_value=mock_agent):
+    with patch("core.agent.engine.NativeToolCallingAgent", return_value=mock_agent):
         with patch.object(agent_engine, "create_model", return_value=MagicMock()):
             with patch.object(agent_engine, "manager", temp_bot_manager):
                 events = list(agent_engine.run_agent_stream("default_assistant", "查群"))

@@ -18,7 +18,8 @@ from smolagents.memory import ActionStep, ChatMessage, MessageRole, SystemPrompt
 
 
 def test_wire_protocol_keeps_static_system_prefix_and_native_dialogue_turns():
-    from core.agent.context_runtime import ConversationHistoryStep, PruningCodeAgent
+    from core.agent.context_runtime import ConversationHistoryStep
+    from core.agent.native_agent import NativeToolCallingAgent
     from smolagents import Tool
 
     class EchoTool(Tool):
@@ -36,14 +37,13 @@ def test_wire_protocol_keeps_static_system_prefix_and_native_dialogue_turns():
         def generate_stream(self, *_args, **_kwargs):
             yield from ()
 
-    agent = PruningCodeAgent(
+    agent = NativeToolCallingAgent(
         tools=[EchoTool()],
         model=DummyModel(),
         instructions="STATIC_SYSTEM_BASE_PROMPT",
         stream_outputs=True,
         max_steps=3,
     )
-    agent.memory.system_prompt = SystemPromptStep(system_prompt=agent.system_prompt)
     agent.memory.steps.append(
         ConversationHistoryStep(
             background_summary="前序背景：已确定只读排查直播域名",
@@ -53,26 +53,24 @@ def test_wire_protocol_keeps_static_system_prefix_and_native_dialogue_turns():
             ],
         )
     )
-    agent.memory.steps.append(TaskStep(task="【用户当前需求】: 再查一下 push.test.com"))
 
-    wire = agent.write_memory_to_messages()
-    assert wire[0].role == MessageRole.SYSTEM
-    system_text = "".join(p.get("text", "") for p in wire[0].content)
-    assert "STATIC_SYSTEM_BASE_PROMPT" in system_text
+    wire = agent.write_memory_to_messages("【用户当前需求】: 再查一下 push.test.com")
+    assert wire[0]["role"] == "system"
+    assert "STATIC_SYSTEM_BASE_PROMPT" in wire[0]["content"]
 
-    # Adjacent USER history/task messages are merged/ordered cleanly without repeating SYSTEM_PROMPT.
+    # Adjacent USER history/task messages are ordered cleanly without repeating SYSTEM_PROMPT.
     non_system = wire[1:]
-    assert non_system[0].role == MessageRole.USER
+    assert non_system[0]["role"] == "user"
     assert "STATIC_SYSTEM_BASE_PROMPT" not in "".join(
-        p.get("text", "") for msg in non_system for p in msg.content
+        str(msg.get("content") or "") for msg in non_system
     )
-    roles = [m.role for m in non_system]
-    assert MessageRole.ASSISTANT in roles
-    assert "push.test.com" in "".join(p.get("text", "") for p in non_system[-1].content)
+    roles = [m["role"] for m in non_system]
+    assert "assistant" in roles
+    assert "push.test.com" in str(non_system[-1]["content"])
 
 
 def test_pruning_code_agent_folds_stale_step_observations_on_wire_only():
-    from core.agent.context_runtime import PruningCodeAgent
+    from core.agent.native_agent import NativeToolCallingAgent
 
     class DummyModel:
         model_id = "dummy"
@@ -80,31 +78,44 @@ def test_pruning_code_agent_folds_stale_step_observations_on_wire_only():
         def generate_stream(self, *_args, **_kwargs):
             yield from ()
 
-    agent = PruningCodeAgent(
+    agent = NativeToolCallingAgent(
         tools=[],
         model=DummyModel(),
         instructions="BASE",
         stream_outputs=True,
         max_steps=8,
     )
-    agent.memory.system_prompt = SystemPromptStep(system_prompt=agent.system_prompt)
 
     long_obs_1 = "HEADER_ONE_" + ("A" * 1500) + "_TAIL_ONE"
     long_obs_4 = "RECENT_FOUR_" + ("B" * 1500) + "_TAIL_FOUR"
-    steps = []
+    rounds = []
     for idx in range(1, 6):
-        step = ActionStep(step_number=idx, timing=SimpleNamespace(duration=0.1))
-        step.model_output = f"<code>\nprint({idx})\n</code>"
-        step.observations = long_obs_1 if idx <= 2 else long_obs_4
-        steps.append(step)
-    agent.memory.steps.extend(steps)
+        rnd = {
+            "step_number": idx,
+            "assistant_message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": f"call_{idx}",
+                        "type": "function",
+                        "function": {"name": "run_python", "arguments": json.dumps({"code": f"print({idx})"})},
+                    }
+                ],
+            },
+            "tool_messages": [
+                {
+                    "role": "tool",
+                    "tool_call_id": f"call_{idx}",
+                    "content": long_obs_1 if idx <= 2 else long_obs_4,
+                }
+            ],
+        }
+        rounds.append(rnd)
+    agent.memory.steps.extend(rounds)
 
-    wire = agent.write_memory_to_messages()
-    obs_texts = [
-        "".join(p.get("text", "") for p in msg.content)
-        for msg in wire
-        if msg.role == MessageRole.TOOL_RESPONSE
-    ]
+    wire = agent.write_memory_to_messages("继续")
+    obs_texts = [msg["content"] for msg in wire if msg.get("role") == "tool"]
     assert len(obs_texts) == 5
     # Steps 1 & 2 folded; steps 3, 4, 5 kept full.
     assert "已折叠早期第 1 步输出" in obs_texts[0]
@@ -114,8 +125,8 @@ def test_pruning_code_agent_folds_stale_step_observations_on_wire_only():
     assert "B" * 1500 in obs_texts[2]
     assert "B" * 1500 in obs_texts[3]
     assert "B" * 1500 in obs_texts[4]
-    # Raw memory steps remain untouched for audit/UI.
-    assert steps[0].observations == long_obs_1
+    # Raw memory rounds remain untouched for audit/UI.
+    assert rounds[0]["tool_messages"][0]["content"] == long_obs_1
 
 
 def test_topic_boundary_and_idle_timeout_isolate_short_term_memory_and_sandbox(tmp_path):

@@ -489,27 +489,44 @@ def test_explicit_skill_reaches_real_agent_and_ask_user_round_trip(tmp_path, mon
     context = SimpleNamespace(manager=manager, bot_id="default_assistant")
     skill((runtime_auth_scope.get(), service, context, set()), body="EXPLICIT_SKILL_E2E_MARKER: Ask one question and wait.")
     selected = resolve_command(manager, context.bot_id, "/grilling review design")
+    import json as _json
+    from core.agent.model_streaming import NativeStreamDelta, NativeToolCallDelta
+
     replies = [
-        "Thought: 先确认目标。\n<code>\n"
-        "answer = ask_user(questions=[{'question': '优先验证什么？', 'options': ['正确性', '性能']}])\n"
-        "print(answer['status'])\n</code>",
-        "Thought: 用户已作答。\n<code>\nfinal_answer('优先验证' + answer['answers'][0]['selected'][0])\n</code>",
+        (
+            "先确认目标。",
+            [
+                NativeToolCallDelta(
+                    index=0,
+                    id="call_ask_1",
+                    name="ask_user",
+                    arguments=_json.dumps({"questions": [{"question": "优先验证什么？", "options": ["正确性", "性能"]}]}, ensure_ascii=False),
+                )
+            ],
+        ),
+        ("用户已作答。", None),
     ]
 
-    class ScriptedModel(Model):
+    class ScriptedModel:
+        model_id = "scripted-command"
+
         def __init__(self):
-            super().__init__(model_id="scripted-command")
             self.seen = []
 
-        def generate(self, messages, **kwargs):
+        def generate_native_stream(self, messages, **kwargs):
             self.seen.append(messages)
             assert "EXPLICIT_SKILL_E2E_MARKER" in str(messages)
-            return ChatMessage(role=MessageRole.ASSISTANT, content=replies.pop(0),
-                               token_usage=TokenUsage(input_tokens=1, output_tokens=1))
+            reasoning, tc = replies.pop(0)
+            yield NativeStreamDelta(reasoning=reasoning)
+            if tc is not None:
+                yield NativeStreamDelta(tool_calls=tc)
+            else:
+                answer_data = _json.loads(messages[-1]["content"])
+                yield NativeStreamDelta(content="优先验证" + answer_data["answers"][0]["selected"][0])
 
-        def generate_stream(self, messages, **kwargs):
-            message = self.generate(messages, **kwargs)
-            yield ChatMessageStreamDelta(content=message.content, token_usage=message.token_usage)
+        def generate_native(self, messages, **kwargs):
+            from core.agent.model_streaming import NativeModelResponse
+            return NativeModelResponse(content="".join(d.content for d in self.generate_native_stream(messages, **kwargs)))
 
     model = ScriptedModel()
     monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
@@ -568,21 +585,25 @@ def test_timeout_late_answer_and_markdown_retry_reach_real_question_cards(tmp_pa
     context = SimpleNamespace(manager=manager, bot_id="default_assistant")
     skill((runtime_auth_scope.get(), service, context, set()), body="INTERVIEW_CONTINUATION_MARKER: Ask then wait.")
     selected = resolve_command(manager, context.bot_id, "/grilling 会议直播")
+    import json as _json
+    from core.agent.model_streaming import NativeStreamDelta, NativeToolCallDelta
+
     pending_markdown = "❓ **Q5** - **鉴权**：①入会票据；②仅靠群号？\n➡️ 推荐①"
     replies = [
-        "Thought: 确认直播方式。\n<code>\nfirst = ask_user(questions=[{'question': '采用哪种直播方式？', 'options': ['CSS', '图文']}])\nprint(first['status'])\n</code>",
-        "Thought: 本次等待结束。\n<code>\nfinal_answer('访谈暂停，直播方式尚未确认，以下仅为假设草案。')\n</code>",
-        f"Thought: 下一轮。\n<code>\nfinal_answer({pending_markdown!r})\n</code>",
-        "Thought: 按校验要求发起选项卡。\n<code>\nsecond = ask_user(questions=[{'question': '入会如何鉴权？', 'options': ['入会票据', '仅靠群号']}])\nprint(second['status'])\n</code>",
-        "Thought: 用户已确认。\n<code>\nfinal_answer('已确认 CSS，鉴权采用' + second['answers'][0]['selected'][0])\n</code>",
+        ("确认直播方式。", "", [NativeToolCallDelta(index=0, id="c_q1", name="ask_user", arguments=_json.dumps({"questions": [{"question": "采用哪种直播方式？", "options": ["CSS", "图文"]}]}, ensure_ascii=False))]),
+        ("本次等待结束。", "访谈暂停，直播方式尚未确认，以下仅为假设草案。", None),
+        ("下一轮。", pending_markdown, None),
+        ("按校验要求发起选项卡。", "", [NativeToolCallDelta(index=0, id="c_q2", name="ask_user", arguments=_json.dumps({"questions": [{"question": "入会如何鉴权？", "options": ["入会票据", "仅靠群号"]}]}, ensure_ascii=False))]),
+        ("用户已确认。", None, None),
     ]
 
-    class ScriptedModel(Model):
+    class ScriptedModel:
+        model_id = "scripted-question-continuation"
+
         def __init__(self):
-            super().__init__(model_id="scripted-question-continuation")
             self.seen = []
 
-        def generate(self, messages, **kwargs):
+        def generate_native_stream(self, messages, **kwargs):
             text = str(messages)
             self.seen.append(text)
             assert "INTERVIEW_CONTINUATION_MARKER" in text
@@ -590,12 +611,20 @@ def test_timeout_late_answer_and_markdown_retry_reach_real_question_cards(tmp_pa
                 assert "超时补答续接" in text
             if len(self.seen) == 4:
                 assert "Check require_question_cards failed" in text
-            return ChatMessage(role=MessageRole.ASSISTANT, content=replies.pop(0),
-                               token_usage=TokenUsage(input_tokens=1, output_tokens=1))
+            reasoning, content, tc = replies.pop(0)
+            if reasoning:
+                yield NativeStreamDelta(reasoning=reasoning)
+            if tc is not None:
+                yield NativeStreamDelta(tool_calls=tc)
+            elif content is None:
+                ans = _json.loads(messages[-1]["content"])
+                yield NativeStreamDelta(content="已确认 CSS，鉴权采用" + ans["answers"][0]["selected"][0])
+            else:
+                yield NativeStreamDelta(content=content)
 
-        def generate_stream(self, messages, **kwargs):
-            message = self.generate(messages, **kwargs)
-            yield ChatMessageStreamDelta(content=message.content, token_usage=message.token_usage)
+        def generate_native(self, messages, **kwargs):
+            from core.agent.model_streaming import NativeModelResponse
+            return NativeModelResponse(content="".join(d.content for d in self.generate_native_stream(messages, **kwargs)))
 
     real_request = AgentRun.request_question
 

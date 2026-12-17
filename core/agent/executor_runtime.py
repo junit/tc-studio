@@ -141,7 +141,7 @@ def _install_sandbox_scope(agent: Any, scope: dict[str, Any]) -> None:
     """Install sandbox callables/constants through smolagents' supported channels."""
     executor = getattr(agent, "python_executor", None)
     if executor is None:
-        raise RuntimeError("CodeAgent 未初始化 Python executor")
+        raise RuntimeError("Agent 未初始化 Python executor")
 
     additional_functions = getattr(executor, "additional_functions", None)
     if not isinstance(additional_functions, dict):

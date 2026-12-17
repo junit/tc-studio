@@ -497,7 +497,7 @@ def test_skill_interview_guidance_requires_an_available_question_channel(
         if interactive:
             assert "## 用户交互" in prompt
             assert "技能包" in prompt and "ask_user" in prompt
-            assert "final_answer" in prompt
+            assert "最终回复正文" in prompt
             assert "1-4" in prompt and "未回答" in prompt
         else:
             assert "## 用户交互" not in prompt
@@ -561,10 +561,10 @@ def test_engine_question_requester_refuses_forked_evaluator(monkeypatch, bot_man
     monkeypatch.setattr(executor_module, "_install_sandbox_scope", lambda *args: None)
     monkeypatch.setattr(memory_manager, "build_hierarchical_context", lambda **kwargs: SimpleNamespace(task_prompt="task"))
     monkeypatch.setattr(memory_manager, "on_turn_completed", lambda **kwargs: None)
-    from smolagents.memory import FinalAnswerStep
+    from core.agent.native_agent import FinalAnswerEvent
     agent = SimpleNamespace(state={}, python_executor=executor, memory=SimpleNamespace(steps=[]),
-                            run=MagicMock(return_value=iter([FinalAnswerStep(output="done")])))
-    monkeypatch.setattr(module, "CodeAgent", lambda **kwargs: agent)
+                            run=MagicMock(return_value=iter([FinalAnswerEvent(content="done")])))
+    monkeypatch.setattr(module, "NativeToolCallingAgent", lambda **kwargs: agent)
     seen = []
 
     list(engine.run_agent_stream("default_assistant", "task", question_requester=lambda request: seen.append(request) or {"status": "skipped"}))
@@ -783,25 +783,50 @@ def test_real_code_agent_question_round_trip_persists_interaction(bot_manager, m
     from core.agent.memory import memory_manager
     from smolagents.models import ChatMessage, ChatMessageStreamDelta, MessageRole, Model, TokenUsage
 
+    import json as _json
+    from core.agent.model_streaming import NativeModelResponse, NativeToolCall
+
     replies = [
-        "Thought: 需要确认执行环境。\n<code>\n"
-        "answer = ask_user(questions=[{'question': '要在哪个环境执行？', 'header': '环境', "
-        "'options': [{'label': '测试环境', 'recommended': True}, {'label': '生产环境'}]}])\n"
-        "print(answer['status'])\n</code>",
-        "Thought: 用户已选择。\n<code>\nfinal_answer('将在' + answer['answers'][0]['selected'][0] + '执行')\n</code>",
+        NativeModelResponse(
+            reasoning="需要确认执行环境。",
+            tool_calls=[
+                NativeToolCall(
+                    id="call_ask_1",
+                    name="ask_user",
+                    arguments=_json.dumps({
+                        "questions": [{
+                            "question": "要在哪个环境执行？",
+                            "header": "环境",
+                            "options": [{"label": "测试环境", "recommended": True}, {"label": "生产环境"}],
+                        }]
+                    }, ensure_ascii=False),
+                )
+            ],
+        ),
+        None,
     ]
 
-    class ScriptedModel(Model):
-        def __init__(self):
-            super().__init__(model_id="scripted")
+    class ScriptedModel:
+        model_id = "scripted"
 
-        def generate(self, messages, stop_sequences=None, response_format=None, tools_to_call_from=None, **kwargs):
-            return ChatMessage(role=MessageRole.ASSISTANT, content=replies.pop(0),
-                               token_usage=TokenUsage(input_tokens=1, output_tokens=1))
+        def generate_native_stream(self, messages, **kwargs):
+            from core.agent.model_streaming import NativeStreamDelta, NativeToolCallDelta
 
-        def generate_stream(self, messages, stop_sequences=None, **kwargs):
-            message = self.generate(messages, stop_sequences=stop_sequences)
-            yield ChatMessageStreamDelta(content=message.content, token_usage=message.token_usage)
+            item = replies.pop(0)
+            if item is None:
+                tool_output = _json.loads(messages[-1]["content"])
+                selected = tool_output["answers"][0]["selected"][0]
+                yield NativeStreamDelta(content=f"将在{selected}执行")
+            else:
+                yield NativeStreamDelta(reasoning=item.reasoning)
+                yield NativeStreamDelta(
+                    tool_calls=[
+                        NativeToolCallDelta(index=0, id=item.tool_calls[0].id, name=item.tool_calls[0].name, arguments=item.tool_calls[0].arguments)
+                    ]
+                )
+
+        def generate_native(self, messages, **kwargs):
+            return NativeModelResponse(content="".join(d.content for d in self.generate_native_stream(messages, **kwargs)))
 
     monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
     monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)

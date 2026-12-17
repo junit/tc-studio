@@ -605,6 +605,8 @@ class AgentRun:
                     b["status"] = status
         elif event_name == "answer_start":
             self.stream_status = "answering"
+            if data.get("reset"):
+                self.content = ""
             for b in self.code_blocks:
                 if b.get("status") == "running":
                     b["status"] = "success"

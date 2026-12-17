@@ -815,7 +815,7 @@ export function buildAgentRunFromMessage(msg: {
     } else if (msg.isStreaming && msg.streamStatus !== 'answering') {
       const hasOutput = Boolean(logItem?.output)
       const isCurrentStep = (msg.currentStep || 1) === s
-      if (!hasOutput && (isCurrentStep || codeItem?.status === 'running')) {
+      if ((logItem as any)?.status === 'running' || (!hasOutput && (isCurrentStep || codeItem?.status === 'running'))) {
         status = 'running'
       } else {
         status = 'success'

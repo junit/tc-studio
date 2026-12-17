@@ -26,6 +26,11 @@ export interface MessageMetrics {
   total_tokens?: number
   code_executions?: number
   model?: string
+  context_usage?: {
+    prompt_tokens?: number
+    context_window?: number
+    ratio?: number
+  }
 }
 
 export interface ChatMetadata {

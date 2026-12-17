@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ast
+import contextvars
 import inspect
 import json
 import logging
+import queue
 import re
+import threading
 import uuid
 from collections.abc import Callable, Iterator
 from copy import deepcopy
@@ -23,6 +26,22 @@ from .model_streaming import (
     NativeToolCall,
     _InlineThinkSplitter,
     check_model_cancellation,
+)
+from .multimodal import is_vision_unsupported_error
+
+DEFAULT_DEFERRED_TOOL_THRESHOLD = 15
+_CORE_TOOL_NAMES = frozenset(
+    {
+        "run_python",
+        "search_tools",
+        "cloud_call",
+        "cloud_search_apis",
+        "cloud_get_doc",
+        "ask_user",
+        "list_files",
+        "read_file",
+        "search_knowledge",
+    }
 )
 
 logger = logging.getLogger("tim.agent.native_agent")
@@ -63,6 +82,14 @@ class ToolCallStart:
 
 
 @dataclass
+class ToolCallOutputDelta:
+    step: int
+    tool_name: str
+    call_id: str
+    delta: str
+
+
+@dataclass
 class ToolCallResult:
     step: int
     tool_name: str
@@ -95,16 +122,20 @@ class _SimpleMonitor:
     def __init__(self) -> None:
         self.input_tokens = 0
         self.output_tokens = 0
+        self.last_prompt_tokens = 0
 
     def reset(self) -> None:
         self.input_tokens = 0
         self.output_tokens = 0
+        self.last_prompt_tokens = 0
 
     def record(self, usage: TokenUsage | None) -> None:
         if not usage:
             return
         raw_in = getattr(usage, "input_tokens", 0) or 0
         raw_out = getattr(usage, "output_tokens", 0) or 0
+        if raw_in:
+            self.last_prompt_tokens = int(raw_in)
         self.input_tokens += int(raw_in)
         self.output_tokens += int(raw_out)
 
@@ -348,6 +379,82 @@ class RunPythonTool:
         return _truncate_text(combined, self._agent.max_print_outputs_length)
 
 
+class SearchToolsTool:
+    """Dynamically search and activate deferred tools when the tool catalog is large."""
+
+    name = "search_tools"
+    description = (
+        "按关键词检索并激活当前会话中暂未展开的扩展工具（如记忆读写、自进化准则、脚本技能、MCP 扩展、协同调度等）。"
+        "命中后下一轮即可直接按完整参数规范调用；传空或 'all' 可查看全部延迟工具。"
+    )
+    inputs = {
+        "query": {
+            "type": "string",
+            "description": "要查找的工具关键词或功能描述（留空或 'all' 列出全部延迟工具）",
+            "nullable": True,
+        }
+    }
+
+    def __init__(self, agent: NativeToolCallingAgent) -> None:
+        self._agent = agent
+
+    def forward(self, query: str | None = "") -> str:
+        raw_q = (query or "").strip().lower()
+        show_all = not raw_q or raw_q in {"all", "*"}
+        tokens = [tok for tok in re.split(r"[\s,_./-]+", raw_q) if tok]
+        candidates: list[tuple[int, str, Any]] = []
+
+        for name, tool in sorted(self._agent.tools.items()):
+            if name in _CORE_TOOL_NAMES:
+                continue
+            desc = str(getattr(tool, "description", "") or "")
+            param_names = " ".join((getattr(tool, "inputs", None) or {}).keys())
+            haystack = f"{name} {desc} {param_names}".lower()
+            if show_all:
+                score = 1
+            else:
+                score = 0
+                if raw_q in name.lower():
+                    score += 10
+                for tok in tokens:
+                    if tok in name.lower():
+                        score += 5
+                    elif tok in desc.lower():
+                        score += 3
+                    elif tok in haystack:
+                        score += 1
+            if score > 0:
+                candidates.append((score, name, tool))
+
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        matched = candidates[:8]
+        if not matched:
+            available = sorted(n for n in self._agent.tools if n not in _CORE_TOOL_NAMES)
+            return json.dumps(
+                {"activated": [], "message": f"未匹配到 '{query}'，可用延迟工具: {', '.join(available)}"},
+                ensure_ascii=False,
+            )
+
+        activated_items = []
+        for _score, name, tool in matched:
+            self._agent._activated_tools.add(name)
+            params = list((getattr(tool, "inputs", None) or {}).keys())
+            activated_items.append(
+                {
+                    "name": name,
+                    "description": str(getattr(tool, "description", "") or "")[:160],
+                    "parameters": params,
+                }
+            )
+        return json.dumps(
+            {
+                "activated": activated_items,
+                "hint": "以上工具已加载，下一轮可直接调用。",
+            },
+            ensure_ascii=False,
+        )
+
+
 class NativeToolCallingAgent:
     """OpenAI-compatible native tool-calling loop paired with KillablePythonExecutor."""
 
@@ -362,6 +469,7 @@ class NativeToolCallingAgent:
         stream_outputs: bool = False,
         executor: Any | None = None,
         final_answer_checks: list[Callable[..., Any]] | None = None,
+        deferred_tool_threshold: int = DEFAULT_DEFERRED_TOOL_THRESHOLD,
     ) -> None:
         self.model = model
         self.instructions = instructions or ""
@@ -371,19 +479,27 @@ class NativeToolCallingAgent:
         self.stream_outputs = bool(stream_outputs)
         self.python_executor = executor
         self.final_answer_checks = list(final_answer_checks or [])
+        self.deferred_tool_threshold = max(1, int(deferred_tool_threshold or DEFAULT_DEFERRED_TOOL_THRESHOLD))
 
         self.state: dict[str, Any] = {}
         self.memory = _SimpleMemory()
         self.monitor = _SimpleMonitor()
+        self.current_turn_images: list[dict[str, Any]] = []
+        self.vision_fallback_notice: str = ""
 
         self._sandbox_tools: dict[str, Any] = {tool.name: tool for tool in tools}
         self._sandbox_initialized = False
+        self._activated_tools: set[str] = set()
 
         self.run_python_tool = RunPythonTool(self)
         self.tools: dict[str, Any] = {}
         if self.python_executor is not None:
             self.tools[self.run_python_tool.name] = self.run_python_tool
         self.tools.update(self._sandbox_tools)
+        self.search_tools_tool: SearchToolsTool | None = None
+        if len(self.tools) > self.deferred_tool_threshold and "search_tools" not in self.tools:
+            self.search_tools_tool = SearchToolsTool(self)
+            self.tools[self.search_tools_tool.name] = self.search_tools_tool
         self._tool_schemas = [tool_to_openai_schema(tool) for tool in self.tools.values()]
 
     def _describe_sandbox_symbols(self) -> tuple[list[str], list[str]]:
@@ -399,7 +515,23 @@ class NativeToolCallingAgent:
         return sorted(funcs), vars_
 
     def _build_tool_schemas(self) -> list[dict[str, Any]]:
-        schemas = [tool_to_openai_schema(tool) for tool in self.tools.values()]
+        deferred_active = (
+            self.search_tools_tool is not None
+            and len(self.tools) > self.deferred_tool_threshold
+        )
+        active_set = _CORE_TOOL_NAMES | self._activated_tools
+        selected_tools = [
+            tool
+            for name, tool in self.tools.items()
+            if (not deferred_active or name in active_set)
+        ]
+        deferred_remaining = (
+            sorted(name for name in self.tools if name not in active_set)
+            if deferred_active
+            else []
+        )
+
+        schemas = [tool_to_openai_schema(tool) for tool in selected_tools]
         funcs, vars_ = self._describe_sandbox_symbols()
         for schema in schemas:
             fn = schema.get("function") or {}
@@ -411,7 +543,11 @@ class NativeToolCallingAgent:
                     extra_parts.append(f"当前已保留变量：{', '.join(vars_)}")
                 extra_parts.append("沙箱不支持 dir()/globals()/locals()/vars()，请直接使用以上符号")
                 fn["description"] = f"{fn.get('description', '')}\n{'；'.join(extra_parts)}。"
-                break
+            elif deferred_remaining and fn.get("name") == "search_tools":
+                fn["description"] = (
+                    f"{fn.get('description', '')}\n"
+                    f"当前尚未展开的扩展工具（{len(deferred_remaining)} 项）：{', '.join(deferred_remaining)}。"
+                )
         return schemas
 
     def _ensure_sandbox_ready(self) -> None:
@@ -442,7 +578,14 @@ class NativeToolCallingAgent:
                     )
                 )
 
-        messages.append({"role": "user", "content": task_prompt})
+        effective_prompt = task_prompt
+        if self.vision_fallback_notice:
+            effective_prompt = f"{task_prompt}\n\n【系统提示】{self.vision_fallback_notice}"
+        if self.current_turn_images:
+            user_content: Any = [{"type": "text", "text": effective_prompt}, *self.current_turn_images]
+        else:
+            user_content = effective_prompt
+        messages.append({"role": "user", "content": user_content})
         messages.extend(fold_native_tool_rounds(tool_rounds))
         return messages
 
@@ -568,38 +711,62 @@ class NativeToolCallingAgent:
             saw_tool_calls = False
 
             tool_schemas = self._build_tool_schemas()
-            for delta in self._call_model_stream(
-                wire_messages,
-                tools=tool_schemas,
-                tool_choice="auto",
-            ):
-                check_model_cancellation()
-                if delta.token_usage:
-                    self.monitor.record(delta.token_usage)
-                if delta.reasoning:
-                    step_reasoning_parts.append(delta.reasoning)
-                    yield ReasoningDelta(delta=delta.reasoning)
-                if delta.tool_calls:
-                    saw_tool_calls = True
-                    for tc_delta in delta.tool_calls:
-                        entry = tool_acc.setdefault(
-                            tc_delta.index,
-                            {"id": "", "name": "", "arguments": ""},
-                        )
-                        if tc_delta.id:
-                            entry["id"] = tc_delta.id
-                        if tc_delta.name:
-                            entry["name"] += tc_delta.name
-                        if tc_delta.arguments:
-                            entry["arguments"] += tc_delta.arguments
-                if delta.content:
-                    step_content_parts.append(delta.content)
-                    if self.stream_outputs and not saw_tool_calls:
-                        if not streamed_this_step:
-                            yield AnswerStart(reset=emitted_any_answer)
-                            emitted_any_answer = True
-                            streamed_this_step = True
-                        yield AnswerDelta(delta=delta.content)
+
+            def _consume_step_stream(step_messages: list[dict[str, Any]]):
+                nonlocal emitted_any_answer, streamed_this_step, saw_tool_calls
+                for delta in self._call_model_stream(
+                    step_messages,
+                    tools=tool_schemas,
+                    tool_choice="auto",
+                ):
+                    check_model_cancellation()
+                    if delta.token_usage:
+                        self.monitor.record(delta.token_usage)
+                    if delta.reasoning:
+                        step_reasoning_parts.append(delta.reasoning)
+                        yield ReasoningDelta(delta=delta.reasoning)
+                    if delta.tool_calls:
+                        saw_tool_calls = True
+                        for tc_delta in delta.tool_calls:
+                            entry = tool_acc.setdefault(
+                                tc_delta.index,
+                                {"id": "", "name": "", "arguments": ""},
+                            )
+                            if tc_delta.id:
+                                entry["id"] = tc_delta.id
+                            if tc_delta.name:
+                                entry["name"] += tc_delta.name
+                            if tc_delta.arguments:
+                                entry["arguments"] += tc_delta.arguments
+                    if delta.content:
+                        step_content_parts.append(delta.content)
+                        if self.stream_outputs and not saw_tool_calls:
+                            if not streamed_this_step:
+                                yield AnswerStart(reset=emitted_any_answer)
+                                emitted_any_answer = True
+                                streamed_this_step = True
+                            yield AnswerDelta(delta=delta.content)
+
+            try:
+                yield from _consume_step_stream(wire_messages)
+            except Exception as exc:
+                if (
+                    step_number == 1
+                    and self.current_turn_images
+                    and not step_content_parts
+                    and not tool_acc
+                    and is_vision_unsupported_error(exc)
+                ):
+                    self.current_turn_images = []
+                    self.vision_fallback_notice = (
+                        "当前模型不支持原生图片视觉输入，已自动降级为文本/OCR 摘要模式处理；"
+                        "如需直接分析截图或曲线图，请在智能体设置中切换支持视觉的模型。"
+                    )
+                    yield ReasoningDelta(delta=self.vision_fallback_notice + "\n")
+                    wire_messages = self.write_memory_to_messages(task)
+                    yield from _consume_step_stream(wire_messages)
+                else:
+                    raise
 
             step_reasoning = "".join(step_reasoning_parts).strip()
             step_content = strip_think_content("".join(step_content_parts)).strip()
@@ -676,9 +843,55 @@ class NativeToolCallingAgent:
                         )
                     else:
                         tool = self.tools[tc.name]
+                        if tc.name not in _CORE_TOOL_NAMES:
+                            self._activated_tools.add(tc.name)
                         try:
                             coerced = _coerce_tool_arguments(tool, parsed_args)
-                            raw_result = tool.forward(**coerced)
+                            if (
+                                tc.name == "run_python"
+                                and self.stream_outputs
+                                and hasattr(self.python_executor, "stream_stdout")
+                            ):
+                                stdout_queue: queue.Queue[str | None] = queue.Queue()
+                                result_holder: dict[str, Any] = {}
+                                ctx = contextvars.copy_context()
+
+                                def _run_python_worker() -> None:
+                                    try:
+                                        with self.python_executor.stream_stdout(stdout_queue.put):
+                                            result_holder["value"] = tool.forward(**coerced)
+                                    except BaseException as worker_exc:
+                                        result_holder["error"] = worker_exc
+                                    finally:
+                                        stdout_queue.put(None)
+
+                                runner = threading.Thread(
+                                    target=ctx.run, args=(_run_python_worker,), daemon=True
+                                )
+                                runner.start()
+                                while True:
+                                    check_model_cancellation()
+                                    try:
+                                        chunk = stdout_queue.get(timeout=0.05)
+                                    except queue.Empty:
+                                        if not runner.is_alive() and stdout_queue.empty():
+                                            break
+                                        continue
+                                    if chunk is None:
+                                        break
+                                    if chunk:
+                                        yield ToolCallOutputDelta(
+                                            step=step_number,
+                                            tool_name=tc.name,
+                                            call_id=tc.id,
+                                            delta=chunk,
+                                        )
+                                runner.join(timeout=1.0)
+                                if "error" in result_holder:
+                                    raise result_holder["error"]
+                                raw_result = result_holder.get("value")
+                            else:
+                                raw_result = tool.forward(**coerced)
                             output_text = _serialize_tool_output(
                                 raw_result, self.max_print_outputs_length
                             )
@@ -885,11 +1098,14 @@ def _adapt_tool_call_deltas(raw_deltas: Any) -> list[Any] | None:
 __all__ = [
     "AnswerDelta",
     "AnswerStart",
+    "DEFAULT_DEFERRED_TOOL_THRESHOLD",
     "FinalAnswerEvent",
     "NativeToolCallingAgent",
     "ReasoningDelta",
     "RunPythonTool",
+    "SearchToolsTool",
     "StepCompleted",
+    "ToolCallOutputDelta",
     "ToolCallResult",
     "ToolCallStart",
     "tool_to_openai_schema",

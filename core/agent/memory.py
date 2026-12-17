@@ -773,13 +773,17 @@ class HierarchicalMemoryManager:
         max_context_turns: int | None = None,
         manager: Any | None = None,
         summary_model_factory: Callable[[], Any] | None = None,
+        force_compact: bool = False,
     ):
         """单轮完成后，同步保底确定性摘要并按需调度后台 LLM 语义压缩。"""
         working_limit = max_context_turns or DEFAULT_WORKING_MEMORY_TURNS
         active_topic_id, active_history, _ = split_active_topic(all_history)
         if len(active_history) <= working_limit:
-            return
-        older_history = active_history[:-working_limit]
+            if not force_compact or len(active_history) <= 2:
+                return
+            older_history = active_history[:-2]
+        else:
+            older_history = active_history[:-working_limit]
         self.build_or_update_session_summary(
             bot_id,
             bot_dir,

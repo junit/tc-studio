@@ -2,6 +2,7 @@
 智能体核心执行引擎：基于原生 Tool-Calling 与 Python 沙箱工具的流式执行与多模型调度
 """
 
+import contextvars
 import inspect
 import logging
 import os
@@ -50,11 +51,14 @@ from .constants import (
     PROVIDER_DEFAULTS,
 )
 from .context_runtime import (
+    AUTO_COMPACT_TOKEN_RATIO,
     ConversationHistoryStep,
+    estimate_model_context_window,
     prune_sandbox_state,
 )
 from .execution_guard import RepeatedActionGuard
 from .models import BotConfig, LLMConfig
+from .multimodal import build_image_content_parts
 from .native_agent import (
     AnswerDelta,
     AnswerStart,
@@ -62,6 +66,7 @@ from .native_agent import (
     NativeToolCallingAgent,
     ReasoningDelta,
     StepCompleted,
+    ToolCallOutputDelta,
     ToolCallResult,
     ToolCallStart,
 )
@@ -73,6 +78,10 @@ _model_parsing.install_stream_optimizations()
 
 
 logger = logging.getLogger("tim.agent.engine")
+_active_orchestrations_var: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
+    "active_stream_orchestrations",
+    default=None,
+)
 
 # Keep persistent Python objects bounded.  A sandbox state may contain large
 # dataframes or other user-created objects, so an unbounded per-user map would
@@ -571,9 +580,11 @@ class AgentEngine:
         )
 
     def record_orchestration(self, record: dict[str, Any]):
-        """记录一条多智能体协同调用事件（支持线程隔离）"""
+        """记录一条多智能体协同调用事件（支持线程隔离与上下文传播）"""
         self.manager.record_orchestration(record)
         active_list = getattr(self._local, "active_stream_orchestrations", None)
+        if active_list is None:
+            active_list = _active_orchestrations_var.get()
         if active_list is not None and isinstance(active_list, list):
             active_list.append(record)
 
@@ -1048,7 +1059,10 @@ class AgentEngine:
         _executor_runtime._install_sandbox_scope(agent, capabilities.scope)
 
         # 初始化线程隔离的实时协同事件收集器
-        self._local.active_stream_orchestrations = []
+        orch_list: list[dict[str, Any]] = []
+        self._local.active_stream_orchestrations = orch_list
+        orch_token = _active_orchestrations_var.set(orch_list)
+        resources.callback(_active_orchestrations_var.reset, orch_token)
         accumulated_orchestrations = []
 
         # 4. 构建四层分级记忆与无限上下文 (Hierarchical Infinite Memory)
@@ -1141,6 +1155,11 @@ class AgentEngine:
         live_streamed_answer = False
         answer_started = False
 
+        if attachments and not needs_interview_context and hasattr(agent, "current_turn_images"):
+            image_parts = build_image_content_parts(attachments, uploads_dir)
+            if image_parts:
+                agent.current_turn_images = image_parts
+
         try:
             # 采用 agent.run(task, stream=True, reset=...) 保留已装配的多轮原生对话与稳定 system 前缀
             run_kwargs: dict[str, Any] = {"stream": True}
@@ -1200,6 +1219,15 @@ class AgentEngine:
                         }
                     )
                     yield {"event": "code_start", "data": code_item}
+
+                # 3.5 Python 沙箱实时标准输出增量 (ToolCallOutputDelta)
+                elif isinstance(step, ToolCallOutputDelta):
+                    if step.delta:
+                        ui_step = call_ui_steps.get(step.call_id, max(1, current_step - 1))
+                        yield {
+                            "event": "execution_chunk",
+                            "data": {"step": ui_step, "delta": step.delta},
+                        }
 
                 # 4. 工具调用或沙箱代码返回结果 (ToolCallResult)
                 elif isinstance(step, ToolCallResult):
@@ -1392,6 +1420,15 @@ class AgentEngine:
                 input_tokens = max(10, len(task_prompt) // 2)
                 output_tokens = max(10, (len(final_answer) + total_thought_chars) // 2)
 
+            monitor_last_prompt = (
+                int(getattr(agent.monitor, "last_prompt_tokens", 0) or 0)
+                if hasattr(agent, "monitor") and agent.monitor
+                else 0
+            )
+            effective_prompt_tokens = monitor_last_prompt or input_tokens
+            context_window = estimate_model_context_window(llm_cfg.model_name, llm_cfg.provider)
+            context_ratio = round(min(1.0, effective_prompt_tokens / max(1, context_window)), 3)
+
             total_tokens = input_tokens + output_tokens
             metrics = {
                 "elapsed_seconds": stream_elapsed,
@@ -1400,6 +1437,11 @@ class AgentEngine:
                 "total_tokens": total_tokens,
                 "code_executions": len(accumulated_code_blocks),
                 "model": llm_cfg.model_name,
+                "context_usage": {
+                    "prompt_tokens": effective_prompt_tokens,
+                    "context_window": context_window,
+                    "ratio": context_ratio,
+                },
             }
             with self.manager._history_storage_lock(bot_id), commit_guard() as can_commit:
                 # 检查若已被用户中止，跳过历史持久化与指标记录
@@ -1487,6 +1529,7 @@ class AgentEngine:
                         max_context_turns=effective_context_turns,
                         manager=self.manager,
                         summary_model_factory=summary_factory,
+                        force_compact=bool(context_ratio >= AUTO_COMPACT_TOKEN_RATIO),
                     )
             except Exception as mex:
                 logger.warning("Memory manager on_turn_completed error: %s", str(mex))

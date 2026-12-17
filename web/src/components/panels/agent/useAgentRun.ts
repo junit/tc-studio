@@ -332,6 +332,20 @@ export function useAgentRun({
                   ...(updated.codeBlocks || []),
                   { step: payload.step || 1, code: payload.code || '', status: 'running' as const },
                 ]
+              } else if (currentEvent === 'execution_chunk') {
+                const stepNum = payload.step || 1
+                const delta = typeof payload.delta === 'string' ? payload.delta : ''
+                if (delta) {
+                  const existingLogs = [...(updated.executionLogs || [])]
+                  const logIndex = existingLogs.findIndex((log) => (log.step || 1) === stepNum)
+                  if (logIndex >= 0) {
+                    const nextOut = `${existingLogs[logIndex].output || ''}${delta}`.slice(-16000)
+                    existingLogs[logIndex] = { ...existingLogs[logIndex], output: nextOut, status: 'running' }
+                  } else {
+                    existingLogs.push({ step: stepNum, output: delta.slice(-16000), status: 'running' })
+                  }
+                  updated.executionLogs = existingLogs
+                }
               } else if (currentEvent === 'execution_result') {
                 const stepNum = payload.step || 1
                 const status = executionStatus(payload.status)

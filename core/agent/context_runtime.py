@@ -23,6 +23,39 @@ from .constants import (
 
 _SCRATCH_LOOP_NAMES = frozenset({"i", "j", "k", "v", "x", "y", "z", "idx", "tmp", "temp"})
 
+AUTO_COMPACT_TOKEN_RATIO = 0.70
+
+_CONTEXT_WINDOW_RULES: tuple[tuple[str, int], ...] = (
+    ("claude", 200_000),
+    ("gemini", 200_000),
+    ("gpt-5", 128_000),
+    ("gpt-4.1", 128_000),
+    ("gpt-4o", 128_000),
+    ("o1", 128_000),
+    ("o3", 128_000),
+    ("o4", 128_000),
+    ("deepseek", 128_000),
+    ("qwen", 128_000),
+    ("kimi", 128_000),
+    ("moonshot", 128_000),
+    ("glm-4", 128_000),
+    ("llama", 64_000),
+)
+
+
+def estimate_model_context_window(
+    model_name: str | None,
+    provider: str | None = None,
+) -> int:
+    """Return practical auto-compaction context ceiling for a model/provider pair."""
+    if (provider or "").strip().lower() == "ollama":
+        return 32_000
+    normalized = (model_name or "").strip().lower()
+    for prefix, window in _CONTEXT_WINDOW_RULES:
+        if prefix in normalized:
+            return window
+    return 64_000
+
 
 def _fold_observation_text(step_number: int, text: str, max_chars: int = OLD_OBSERVATION_FOLD_THRESHOLD) -> str:
     """Compact an older ActionStep observation while preserving head and tail clues."""

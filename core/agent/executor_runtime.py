@@ -20,7 +20,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from functools import wraps
@@ -42,6 +42,71 @@ MAX_EXECUTOR_STATE_BYTES = 512 * 1024
 DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS = 30.0
 DEFAULT_NSJAIL_MAX_LIFETIME_SECONDS = 3600
 MAX_SANDBOX_FOR_ITERATIONS = 100_000
+MAX_STREAMED_STDOUT_CHARS = 16_000
+
+_worker_stdout_state = threading.local()
+
+
+class _BufferedStdoutEmitter:
+    """Batch worker PrintContainer output into bounded IPC stdout_chunk frames."""
+
+    def __init__(self, conn: Any, max_chars: int = MAX_STREAMED_STDOUT_CHARS) -> None:
+        self._conn = conn
+        self._max_chars = max_chars
+        self._buf: list[str] = []
+        self._buf_len = 0
+        self._sent_chars = 0
+        self._last_flush = time.monotonic()
+
+    def write(self, text: str) -> None:
+        if not text or self._sent_chars >= self._max_chars:
+            return
+        remaining = self._max_chars - self._sent_chars - self._buf_len
+        if remaining <= 0:
+            self.flush()
+            return
+        piece = text[:remaining]
+        self._buf.append(piece)
+        self._buf_len += len(piece)
+        if "\n" in piece or self._buf_len >= 512 or (time.monotonic() - self._last_flush) >= 0.05:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self._buf:
+            return
+        payload = "".join(self._buf)
+        self._buf.clear()
+        self._buf_len = 0
+        if not payload:
+            return
+        self._sent_chars += len(payload)
+        self._last_flush = time.monotonic()
+        with suppress(Exception):
+            _executor_send(self._conn, {"kind": "stdout_chunk", "text": payload})
+
+
+class _StreamingPrintContainer(local_python_executor.PrintContainer):
+    """PrintContainer subclass installed inside child workers to forward stdout chunks live."""
+
+    def append(self, text):
+        super().append(text)
+        emitter = getattr(_worker_stdout_state, "emitter", None)
+        if emitter is not None and text:
+            emitter.write(str(text))
+        return self
+
+    def __iadd__(self, other):
+        chunk = str(other)
+        self.value += chunk
+        emitter = getattr(_worker_stdout_state, "emitter", None)
+        if emitter is not None and chunk:
+            emitter.write(chunk)
+        return self
+
+
+def _install_worker_print_container() -> None:
+    if local_python_executor.PrintContainer is not _StreamingPrintContainer:
+        local_python_executor.PrintContainer = _StreamingPrintContainer
 
 
 def _install_local_executor_safety_limits() -> None:
@@ -496,6 +561,7 @@ def _spawn_executor_worker(
             max_print_outputs_length=max_print_outputs_length,
             timeout_seconds=None,
         )
+        _install_worker_print_container()
         base_tools = getattr(local_python_executor, "BASE_PYTHON_TOOLS", {})
         local.static_tools = harden_static_tools({
             **{name: _ChildRpcProxy(conn, name) for name in tool_names},
@@ -522,8 +588,11 @@ def _spawn_executor_worker(
                 continue
             if kind != "execute":
                 continue
+            emitter = _BufferedStdoutEmitter(conn)
+            _worker_stdout_state.emitter = emitter
             try:
                 result = local(str(message.get("code", "")))
+                emitter.flush()
                 _executor_send(
                     conn,
                     {
@@ -535,6 +604,7 @@ def _spawn_executor_worker(
                     },
                 )
             except BaseException as exc:
+                emitter.flush()
                 with suppress(Exception):
                     _executor_send(
                         conn,
@@ -545,6 +615,8 @@ def _spawn_executor_worker(
                             "state": _executor_state_snapshot(local.state),
                         },
                     )
+            finally:
+                _worker_stdout_state.emitter = None
     finally:
         with suppress(Exception):
             conn.close()
@@ -574,6 +646,7 @@ def _killable_executor_worker(
             max_print_outputs_length=executor.max_print_outputs_length,
             timeout_seconds=None,
         )
+        _install_worker_print_container()
         local.state = executor.state
         local.static_tools = executor.static_tools
         local.custom_tools = executor.custom_tools
@@ -597,8 +670,11 @@ def _killable_executor_worker(
                 continue
             if kind != "execute":
                 continue
+            emitter = _BufferedStdoutEmitter(conn)
+            _worker_stdout_state.emitter = emitter
             try:
                 result = local(str(message.get("code", "")))
+                emitter.flush()
                 _executor_send(
                     conn,
                     {
@@ -610,6 +686,7 @@ def _killable_executor_worker(
                     },
                 )
             except BaseException as exc:
+                emitter.flush()
                 with suppress(Exception):
                     _executor_send(
                         conn,
@@ -620,6 +697,8 @@ def _killable_executor_worker(
                             "state": _executor_state_snapshot(local.state),
                         },
                     )
+            finally:
+                _worker_stdout_state.emitter = None
     finally:
         with suppress(Exception):
             conn.close()
@@ -707,9 +786,19 @@ class KillablePythonExecutor(PythonExecutor):
         self._closed = False
         self._approval_callback: Any | None = None
         self._orchestration_callback: Any | None = None
+        self._stdout_callback: Any | None = None
         self._in_worker = False
         self._handling_child_tool_request = False
         self._file_broker = FileCapabilityBroker()
+
+    @contextmanager
+    def stream_stdout(self, callback: Any | None):
+        previous = self._stdout_callback
+        self._stdout_callback = callback
+        try:
+            yield
+        finally:
+            self._stdout_callback = previous
 
     def approval_requester(self, callback: Any | None) -> Any | None:
         self._approval_callback = callback
@@ -1046,6 +1135,12 @@ class KillablePythonExecutor(PythonExecutor):
                 self._dispatch_child_tool_request(message, conn)
                 if deadline is not None:
                     deadline += max(0.0, time.monotonic() - tool_started)
+                continue
+            if kind == "stdout_chunk":
+                cb = self._stdout_callback
+                if cb:
+                    with suppress(Exception):
+                        cb(str(message.get("text") or ""))
                 continue
             if kind == "orchestration":
                 callback = self._orchestration_callback

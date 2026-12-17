@@ -458,6 +458,23 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                     >
                       🔢 {msg.metadata.metrics.total_tokens} tokens
                     </span>
+                    {(msg.metadata.metrics.context_usage?.context_window ?? 0) > 0 && (() => {
+                      const usage = msg.metadata.metrics.context_usage!
+                      const pct = Math.min(100, Math.round((usage.ratio || 0) * 100))
+                      const tone = pct >= 85
+                        ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400'
+                        : pct >= 70
+                          ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                      return (
+                        <span
+                          className={`px-1.5 py-0.5 rounded cursor-help ${tone}`}
+                          title={`当前上下文占用: ${usage.prompt_tokens} / ${usage.context_window} tokens（达到 70% 自动后台压缩）`}
+                        >
+                          🧠 {pct}%
+                        </span>
+                      )
+                    })()}
                     {msg.metadata.metrics.code_executions > 0 && (
                       <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400">
                         💻 {msg.metadata.metrics.code_executions}次执行

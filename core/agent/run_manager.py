@@ -589,6 +589,22 @@ class AgentRun:
                 self.code_blocks[idx] = item
             else:
                 self.code_blocks.append(item)
+        elif event_name == "execution_chunk":
+            step = data.get("step", 1)
+            delta = str(data.get("delta") or "")
+            if delta:
+                idx = next((i for i, l in enumerate(self.execution_logs) if l.get("step") == step), -1)
+                if idx >= 0:
+                    existing_out = str(self.execution_logs[idx].get("output") or "")
+                    self.execution_logs[idx] = {
+                        **self.execution_logs[idx],
+                        "output": (existing_out + delta)[-16000:],
+                        "status": "running",
+                    }
+                else:
+                    self.execution_logs.append(
+                        {"step": step, "output": delta[-16000:], "status": "running"}
+                    )
         elif event_name == "execution_result":
             step = data.get("step", 1)
             status = "error" if data.get("status") == "error" else "success"

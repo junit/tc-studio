@@ -5,6 +5,7 @@ import type { KnowledgeDoc } from './drawer/types'
 interface UseAgentKnowledgeOptions {
   activeBotId: string
   requestEpochRef: { current: number }
+  botSwitchAbortRef?: { current: AbortController | null }
   isCurrentBotRequest: (botId: string, epoch: number) => boolean
   showToast?: (
     toast: { type: 'success' | 'info' | 'warning' | 'error'; message: string },
@@ -15,6 +16,7 @@ interface UseAgentKnowledgeOptions {
 export function useAgentKnowledge({
   activeBotId,
   requestEpochRef,
+  botSwitchAbortRef,
   isCurrentBotRequest,
   showToast,
 }: UseAgentKnowledgeOptions) {
@@ -49,10 +51,12 @@ export function useAgentKnowledge({
       const targetId = botId || activeBotId
       if (!targetId) return
       const silent = Boolean(options?.silent)
+      const signal = botSwitchAbortRef?.current?.signal
       try {
         if (!silent) setIsLoadingKnowledge(true)
         const response = await fetch(
           `/api/agent/bots/${targetId}/knowledge/docs`,
+          { signal },
         )
         if (response.ok) {
           const data = await response.json()
@@ -60,15 +64,17 @@ export function useAgentKnowledge({
             setKnowledgeDocs(data.docs || [])
           }
         }
-      } catch (error) {
-        console.error('Failed to fetch knowledge docs:', error)
+      } catch (error: any) {
+        if (error?.name !== 'AbortError') {
+          console.error('Failed to fetch knowledge docs:', error)
+        }
       } finally {
         if (!silent && isCurrentBotRequest(targetId, requestEpoch)) {
           setIsLoadingKnowledge(false)
         }
       }
     },
-    [activeBotId, isCurrentBotRequest, requestEpochRef],
+    [activeBotId, botSwitchAbortRef, isCurrentBotRequest, requestEpochRef],
   )
 
   const hasIndexingDocs = knowledgeDocs.some((doc) => doc.index_status === 'indexing')

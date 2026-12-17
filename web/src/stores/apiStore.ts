@@ -57,6 +57,17 @@ export function getCleanApiName(name: string, command?: string, action?: string)
   return name.replace(/\s*[\(（][a-zA-Z0-9_]+[\)）]\s*$/, '').trim()
 }
 
+export interface OpenApiEnvSummary {
+  id: string
+  name: string
+  tag: string
+  base_url: string
+  auth_type: string
+  auth_config?: Record<string, any>
+  has_credentials?: boolean
+  is_active?: boolean
+}
+
 export interface CloudService {
   id: string
   name: string
@@ -66,9 +77,16 @@ export interface CloudService {
   iconName: 'message' | 'video' | 'cloud'
   badgeColor: string
   docUrl?: string
+  baseUrl?: string
   protocol?: 'rest' | 'api3' | 'openapi'
   default_version?: string
   api_count?: number
+  businessGroup?: string
+  tags?: string[]
+  activeEnvId?: string
+  activeEnvName?: string
+  activeEnvTag?: string
+  environments?: OpenApiEnvSummary[]
 }
 
 export const DEFAULT_CLOUD_SERVICES: CloudService[] = [
@@ -151,10 +169,15 @@ interface ApiState {
   isPreviewMode: boolean
   activeServiceId: string
   cloudServices: CloudService[]
+  loadedServices: Record<string, boolean>
+  loadingServiceApis: Record<string, boolean>
+  allApisLoaded: boolean
 
   fetchServices: () => Promise<void>
   setActiveServiceId: (serviceId: string) => void
-  fetchApis: () => Promise<void>
+  fetchServiceApis: (serviceId: string, opts?: { force?: boolean }) => Promise<ApiMeta[]>
+  ensureAllApisLoaded: (opts?: { force?: boolean }) => Promise<ApiMeta[]>
+  fetchApis: (serviceId?: string) => Promise<void>
   setActiveApi: (api: ApiMeta) => void
   openTab: (api: ApiMeta, overrides?: Partial<ApiTab>) => void
   closeTab: (tabId: string) => void
@@ -447,6 +470,9 @@ function createTabFromApi(api: ApiMeta): ApiTab {
   }
 }
 
+const inFlightServiceRequests = new Map<string, Promise<ApiMeta[]>>()
+let inFlightAllApisRequest: Promise<ApiMeta[]> | null = null
+
 export const useApiStore = create<ApiState>((set, get) => ({
   apis: [],
   activeApi: null,
@@ -462,6 +488,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
   isPreviewMode: false,
   activeServiceId: (typeof localStorage !== 'undefined' && readTcStorage(localStorage, 'active_service')) || 'im',
   cloudServices: DEFAULT_CLOUD_SERVICES,
+  loadedServices: {},
+  loadingServiceApis: {},
+  allApisLoaded: false,
   recentApiIds: getRecentApiIds(),
 
   fetchServices: async () => {
@@ -481,24 +510,202 @@ export const useApiStore = create<ApiState>((set, get) => ({
             iconName: (srv.icon_name || fallback?.iconName || 'cloud') as any,
             badgeColor: srv.badge_color || fallback?.badgeColor || 'purple',
             docUrl: srv.doc_url || fallback?.docUrl,
+            baseUrl: srv.base_url || srv.baseUrl || '',
             protocol: srv.protocol || fallback?.protocol || (srv.id === 'im' ? 'rest' : 'api3'),
             default_version: srv.default_version ?? fallback?.default_version ?? '',
             api_count: typeof srv.api_count === 'number' ? srv.api_count : undefined,
+            businessGroup: srv.business_group ?? srv.businessGroup ?? '',
+            tags: Array.isArray(srv.tags) ? srv.tags : [],
+            activeEnvId: srv.active_env_id ?? srv.activeEnvId ?? undefined,
+            activeEnvName: srv.active_env_name ?? srv.activeEnvName ?? undefined,
+            activeEnvTag: srv.active_env_tag ?? srv.activeEnvTag ?? undefined,
+            environments: Array.isArray(srv.environments) ? srv.environments : undefined,
           }
         })
         set({ cloudServices: merged })
+
+        // 若当前选中的服务已被移除（例如已删除的 OpenAPI 服务），平滑回退到可用服务
+        const currentSid = get().activeServiceId
+        if (currentSid && !merged.some((s) => s.id === currentSid)) {
+          const fallbackSid = merged.some((s) => s.id === 'im') ? 'im' : merged[0].id
+          get().setActiveServiceId(fallbackSid)
+        }
       }
     } catch (e) {
       console.warn('Failed to fetch dynamic services, using default fallback', e)
     }
   },
 
-  setActiveServiceId: (serviceId: string) => {
-    try {
-      writeTcStorage(localStorage, 'active_service', serviceId)
-    } catch {}
+  fetchServiceApis: async (serviceId: string, opts?: { force?: boolean }) => {
+    const targetSid = serviceId || 'im'
+    if (!opts?.force && get().loadedServices[targetSid]) {
+      return get().apis.filter((a) => (a.service_type || 'im') === targetSid)
+    }
+    const existingFlight = !opts?.force ? inFlightServiceRequests.get(targetSid) : undefined
+    if (existingFlight) {
+      return existingFlight
+    }
 
-    const { tabs, apis, activeTabId } = get()
+    const reqPromise = (async (): Promise<ApiMeta[]> => {
+      set((state) => ({
+        loadingServiceApis: { ...state.loadingServiceApis, [targetSid]: true },
+      }))
+      try {
+        const res = await fetch(`/api/apis?service=${encodeURIComponent(targetSid)}`)
+        const json = await res.json()
+        if (json.status !== 'success' || !Array.isArray(json.data)) {
+          return get().apis.filter((a) => (a.service_type || 'im') === targetSid)
+        }
+        const cleanedSlice: ApiMeta[] = (json.data as ApiMeta[]).map((a) => ({
+          ...a,
+          service_type: a.service_type || targetSid,
+          name: getCleanApiName(a.name, a.command, a.action),
+        }))
+
+        const stateNow = get()
+        const preservedOthers = stateNow.apis.filter((a) => (a.service_type || 'im') !== targetSid)
+        const mergedApis = [...preservedOthers, ...cleanedSlice]
+
+        // 恢复历史打开标签，并为当前激活服务补足默认 Tab
+        const persisted = typeof localStorage !== 'undefined' ? getPersistedTabsState() : { tabIds: [], activeTabId: null, drafts: {} }
+        let nextTabs = [...stateNow.tabs]
+        if (persisted.tabIds.length > 0) {
+          for (const tid of persisted.tabIds) {
+            if (nextTabs.some((t) => t.apiId === tid || t.id === tid)) continue
+            const matched = cleanedSlice.find((a) => a.api_id === tid)
+            if (matched) {
+              const tab = createTabFromApi(matched)
+              const draft = persisted.drafts?.[tid]
+              if (draft) {
+                if (draft.formData) tab.formData = draft.formData
+                if (draft.jsonText) tab.jsonText = draft.jsonText
+                if (draft.isModified !== undefined) tab.isModified = draft.isModified
+                if (draft.requestTab) tab.requestTab = draft.requestTab
+                if (draft.bodyMode) tab.bodyMode = draft.bodyMode
+                if (draft.responseTab) tab.responseTab = draft.responseTab
+              }
+              nextTabs.push(tab)
+            }
+          }
+        }
+
+        let nextActiveTabId = stateNow.activeTabId
+        let nextActiveApi = stateNow.activeApi
+        let nextInvokeResponse = stateNow.invokeResponse
+
+        if (get().activeServiceId === targetSid) {
+          const serviceTabs = nextTabs.filter((t) => (t.api.service_type || 'im') === targetSid)
+          const currentTab = nextTabs.find((t) => t.id === nextActiveTabId)
+          if (!currentTab || (currentTab.api.service_type || 'im') !== targetSid) {
+            let chosenTab: ApiTab | null = null
+            if (persisted.activeTabId) {
+              chosenTab =
+                serviceTabs.find(
+                  (t) => t.apiId === persisted.activeTabId || t.id === persisted.activeTabId
+                ) || null
+            }
+            if (!chosenTab && serviceTabs.length > 0) {
+              chosenTab = serviceTabs[serviceTabs.length - 1]
+            }
+            if (!chosenTab) {
+              const defaultApi =
+                (targetSid === 'im' ? cleanedSlice.find((a) => a.api_id === 'c2c_send_msg') : undefined) ||
+                cleanedSlice[0]
+              if (defaultApi) {
+                chosenTab = createTabFromApi(defaultApi)
+                nextTabs.push(chosenTab)
+              }
+            }
+            if (chosenTab) {
+              nextActiveTabId = chosenTab.id
+              nextActiveApi = chosenTab.api
+              nextInvokeResponse = chosenTab.invokeResponse ?? null
+            }
+          }
+        }
+
+        savePersistedTabsState(nextTabs, nextActiveTabId)
+        set((state) => ({
+          apis: mergedApis,
+          tabs: nextTabs,
+          activeTabId: nextActiveTabId,
+          activeApi: nextActiveApi,
+          invokeResponse: nextInvokeResponse,
+          loadedServices: { ...state.loadedServices, [targetSid]: true },
+          loadingServiceApis: { ...state.loadingServiceApis, [targetSid]: false },
+          recentApiIds: getRecentApiIds(),
+        }))
+        return cleanedSlice
+      } catch (e) {
+        console.error(`Failed to fetch APIs for service ${targetSid}`, e)
+        set((state) => ({
+          loadingServiceApis: { ...state.loadingServiceApis, [targetSid]: false },
+        }))
+        return get().apis.filter((a) => (a.service_type || 'im') === targetSid)
+      } finally {
+        if (inFlightServiceRequests.get(targetSid) === reqPromise) {
+          inFlightServiceRequests.delete(targetSid)
+        }
+      }
+    })()
+
+    inFlightServiceRequests.set(targetSid, reqPromise)
+    return reqPromise
+  },
+
+  ensureAllApisLoaded: async (opts?: { force?: boolean }) => {
+    if (!opts?.force && get().allApisLoaded) {
+      return get().apis
+    }
+    if (!opts?.force && inFlightAllApisRequest) {
+      return inFlightAllApisRequest
+    }
+    const reqPromise = (async (): Promise<ApiMeta[]> => {
+      try {
+        const res = await fetch('/api/apis')
+        const json = await res.json()
+        if (json.status !== 'success' || !Array.isArray(json.data)) {
+          return get().apis
+        }
+        const cleanedAll: ApiMeta[] = (json.data as ApiMeta[]).map((a) => ({
+          ...a,
+          name: getCleanApiName(a.name, a.command, a.action),
+        }))
+        const nextLoaded: Record<string, boolean> = { ...get().loadedServices }
+        for (const srv of get().cloudServices) {
+          nextLoaded[srv.id] = true
+        }
+        for (const api of cleanedAll) {
+          nextLoaded[api.service_type || 'im'] = true
+        }
+        set({
+          apis: cleanedAll,
+          loadedServices: nextLoaded,
+          allApisLoaded: true,
+        })
+        return cleanedAll
+      } catch (e) {
+        console.error('Failed to load all APIs', e)
+        return get().apis
+      } finally {
+        if (inFlightAllApisRequest === reqPromise) {
+          inFlightAllApisRequest = null
+        }
+      }
+    })()
+
+    inFlightAllApisRequest = reqPromise
+    return reqPromise
+  },
+
+  setActiveServiceId: (serviceId: string) => {
+    if (typeof localStorage !== 'undefined') {
+      try {
+        writeTcStorage(localStorage, 'active_service', serviceId)
+      } catch {}
+    }
+
+    const { tabs, apis, activeTabId, loadedServices } = get()
     const targetServiceTabs = tabs.filter((t) => (t.api.service_type || 'im') === serviceId)
     let nextActiveTabId = activeTabId
     let nextActiveApi = get().activeApi
@@ -513,10 +720,10 @@ export const useApiStore = create<ApiState>((set, get) => ({
         nextActiveApi = preferred.api
         savePersistedTabsState(tabs, nextActiveTabId)
       } else {
+        const serviceApis = apis.filter((a) => (a.service_type || 'im') === serviceId)
         const defaultApi =
-          (serviceId === 'im' ? apis.find((a) => a.api_id === 'c2c_send_msg') : undefined) ||
-          apis.find((a) => (a.service_type || 'im') === serviceId) ||
-          apis[0]
+          (serviceId === 'im' ? serviceApis.find((a) => a.api_id === 'c2c_send_msg') : undefined) ||
+          serviceApis[0]
         if (defaultApi) {
           const newTab = createTabFromApi(defaultApi)
           newTabs = [...tabs, newTab]
@@ -533,6 +740,10 @@ export const useApiStore = create<ApiState>((set, get) => ({
       activeTabId: nextActiveTabId,
       activeApi: nextActiveApi,
     })
+
+    if (!loadedServices[serviceId]) {
+      void get().fetchServiceApis(serviceId)
+    }
   },
 
   getRecentApis: () => {
@@ -574,93 +785,19 @@ export const useApiStore = create<ApiState>((set, get) => ({
     return result
   },
 
-  fetchApis: async () => {
+  fetchApis: async (serviceId?: string) => {
     // 异步拉取后端单点真实源 (SSoT) 动态注册的云服务清单
     get().fetchServices().catch(() => {})
-    try {
-      const res = await fetch('/api/apis')
-      const json = await res.json()
-      if (json.status === 'success') {
-        const rawApis: ApiMeta[] = json.data
-        const apis: ApiMeta[] = rawApis.map((a) => ({
-          ...a,
-          name: getCleanApiName(a.name, a.command, a.action),
-        }))
-        const persisted = getPersistedTabsState()
-        let initialTabs: ApiTab[] = []
-        let activeTab: ApiTab | null = null
-
-        // 1. 优先恢复用户上次关闭应用/刷新页面时打开的标签页工作区
-        if (persisted.tabIds.length > 0) {
-          for (const tid of persisted.tabIds) {
-            const matched = apis.find((a) => a.api_id === tid)
-            if (matched && !initialTabs.some((t) => t.apiId === matched.api_id)) {
-              const tab = createTabFromApi(matched)
-              const draft = persisted.drafts?.[tid]
-              if (draft) {
-                if (draft.formData) tab.formData = draft.formData
-                if (draft.jsonText) tab.jsonText = draft.jsonText
-                if (draft.isModified !== undefined) tab.isModified = draft.isModified
-                if (draft.requestTab) tab.requestTab = draft.requestTab
-                if (draft.bodyMode) tab.bodyMode = draft.bodyMode
-                if (draft.responseTab) tab.responseTab = draft.responseTab
-              }
-              initialTabs.push(tab)
-            }
-          }
-          if (persisted.activeTabId) {
-            activeTab = initialTabs.find((t) => t.apiId === persisted.activeTabId || t.id === persisted.activeTabId) || null
-          }
-        }
-
-        // 2. 保持用户在全局服务切换器中选定的权威服务标识 (localStorage 作为 SSoT，绝不被 Tab 的服务类型逆向覆盖)
-        const savedService =
-          (typeof localStorage !== 'undefined' && readTcStorage(localStorage, 'active_service')) || 'im'
-        const activeService = savedService
-
-        // 优先在 initialTabs 中寻找属于 savedService 的激活 Tab
-        let serviceActiveTab: ApiTab | null = null
-        if (activeTab && (activeTab.api.service_type || 'im') === savedService) {
-          serviceActiveTab = activeTab
-        } else {
-          // 查找已有 initialTabs 中属于当前服务的 Tab
-          serviceActiveTab = initialTabs.find((t) => (t.api.service_type || 'im') === savedService) || null
-        }
-
-        // 若无属于当前服务的打开标签页，为该服务新建核心默认 Tab
-        if (!serviceActiveTab) {
-          const defaultApi =
-            (savedService === 'im' ? apis.find((a) => a.api_id === 'c2c_send_msg') : undefined) ||
-            apis.find((a) => (a.service_type || 'im') === savedService) ||
-            apis[0]
-          if (defaultApi) {
-            serviceActiveTab = createTabFromApi(defaultApi)
-            initialTabs.push(serviceActiveTab)
-          }
-        }
-
-        activeTab = serviceActiveTab
-        const activeId = activeTab ? activeTab.id : null
-        savePersistedTabsState(initialTabs, activeId)
-
-        try {
-        writeTcStorage(localStorage, 'active_service', activeService)
-        } catch {}
-
-        set({
-          apis,
-          tabs: initialTabs,
-          activeTabId: activeId,
-          activeApi: activeTab ? activeTab.api : null,
-          activeServiceId: activeService,
-          invokeResponse: activeTab?.invokeResponse || null,
-          recentApiIds: getRecentApiIds(),
-          openCategories: {},
-        })
-      }
-    } catch (e) {
-      console.error('Failed to fetch APIs', e)
+    const savedService =
+      serviceId ||
+      get().activeServiceId ||
+      (typeof localStorage !== 'undefined' && readTcStorage(localStorage, 'active_service')) ||
+      'im'
+    if (!serviceId) {
+      // 无参刷新通常发生在 OpenAPI 导入/同步/删除之后，使非当前服务的旧切片失效以便切换时按需获取最新定义
+      set({ loadedServices: {}, allApisLoaded: false, openCategories: {} })
     }
+    await get().fetchServiceApis(savedService, { force: true })
   },
 
   setActiveApi: (api: ApiMeta) => {

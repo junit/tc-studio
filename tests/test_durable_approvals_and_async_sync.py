@@ -114,7 +114,7 @@ def test_global_approval_policy_store_and_api_routes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db_file = str(tmp_path / "policy.db")
-    monkeypatch.setenv("SQLITE_PATH", db_file)
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", db_file)
 
     default_cfg = load_approval_policy(db_file)
     assert default_cfg.inline_wait_seconds == DEFAULT_INLINE_WAIT_SECONDS == 60
@@ -153,7 +153,7 @@ def test_option2_hybrid_suspend_then_deterministic_execute_and_resume(
 ) -> None:
     db_path = str(tmp_path / "hybrid.db")
     env_path = str(tmp_path / "envs.json")
-    monkeypatch.setenv("SQLITE_PATH", db_path)
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", db_path)
     monkeypatch.setattr("core.config.CONFIG_PATH", env_path)
 
     save_config(
@@ -280,7 +280,7 @@ def test_option2_hybrid_suspend_then_deterministic_execute_and_resume(
 def test_async_common_specs_sync_endpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "specs_sync.db"))
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(tmp_path / "specs_sync.db"))
     done_event = threading.Event()
 
     def fake_sync_all(service: str = "live", **_kwargs: Any) -> dict[str, Any]:
@@ -344,7 +344,7 @@ def test_e2e_http_sse_inline_approval_fast_path(
     data_dir = str(tmp_path / "data")
     manager = BotManager(data_dir=data_dir)
     db_path = manager.metadata_store.path
-    monkeypatch.setenv("SQLITE_PATH", db_path)
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", db_path)
     monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     save_approval_policy(
         ApprovalPolicyConfig(inline_wait_seconds=10, ttl_hours=24),
@@ -435,7 +435,7 @@ def test_e2e_http_sse_option2_suspend_restart_durable_approve_and_resume(
 
     manager = BotManager(data_dir=data_dir)
     db_path = manager.metadata_store.path
-    monkeypatch.setenv("SQLITE_PATH", db_path)
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", db_path)
     monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
 
     # Make inline wait tiny so Option 2 suspends deterministically inside SSE E2E test.
@@ -559,7 +559,7 @@ def test_e2e_http_durable_reject_and_expired_approval(
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     db_path = manager.metadata_store.path
-    monkeypatch.setenv("SQLITE_PATH", db_path)
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", db_path)
     monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     monkeypatch.setattr(agent_dependencies, "agent_run_manager", AgentRunManager())
 
@@ -619,7 +619,7 @@ def test_durable_approval_validation_in_flight_cancel_and_startup_orphan(
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     db_path = manager.metadata_store.path
-    monkeypatch.setenv("SQLITE_PATH", db_path)
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", db_path)
     monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     run_mgr = AgentRunManager()
     monkeypatch.setattr(agent_dependencies, "agent_run_manager", run_mgr)

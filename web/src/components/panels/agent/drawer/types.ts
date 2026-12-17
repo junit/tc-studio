@@ -66,6 +66,25 @@ export interface LLMConfigData {
   topic_idle_timeout_minutes?: number
 }
 
+export interface RuntimeVisibleService {
+  id: string
+  name: string
+  short_name?: string
+  protocol?: string
+  api_count: number
+}
+
+export interface RuntimeProfileData {
+  mode: 'lightweight' | 'scoped' | 'full'
+  service_scope: string
+  uses_sandbox: boolean
+  cloud_enabled: boolean
+  delegation_enabled: boolean
+  script_skills_enabled: boolean
+  visible_services: RuntimeVisibleService[]
+  visible_apis_count: number
+}
+
 export interface BotSummary {
   id: string
   name: string
@@ -77,6 +96,10 @@ export interface BotSummary {
   readonly_definition?: boolean
   can_create_bots?: boolean
   service_scope?: string
+  permissions?: {
+    can_edit_definition?: boolean
+  }
+  runtime_profile?: RuntimeProfileData
   learned_guidelines: LearnedGuideline[]
   script_skills_count: number
   memories_count: number

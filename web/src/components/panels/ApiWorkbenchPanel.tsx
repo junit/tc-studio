@@ -2558,6 +2558,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
             onClick={() => {
               setShowTabDropdown(!showTabDropdown)
               if (!showTabDropdown) {
+                void useApiStore.getState().ensureAllApisLoaded()
                 setTimeout(() => searchInputRef.current?.focus(), 50)
               }
             }}

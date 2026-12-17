@@ -18,7 +18,7 @@ from core.auth import CurrentUser
 def _setup_app(monkeypatch, tmp_path: Path):
     db_file = tmp_path / "rag_async.sqlite3"
     monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
     monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 

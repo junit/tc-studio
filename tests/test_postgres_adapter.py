@@ -296,7 +296,7 @@ def test_quotas_pg_path_generates_plpgsql_triggers():
 def test_migration_script_topological_order_dry_run_and_fake_pg_copy(tmp_path, monkeypatch):
     sqlite_file = tmp_path / "source.sqlite3"
     monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(sqlite_file))
-    monkeypatch.setenv("SQLITE_PATH", str(sqlite_file))
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(sqlite_file))
     monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", base64.urlsafe_b64encode(b"p" * 32).decode("ascii"))
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "missing_config.json"))
 

@@ -19,7 +19,12 @@ from ..cloud_policy import (
     redact_cloud_preview,
     resolve_cloud_api,
 )
-from ..runtime_context import runtime_capability_cancelled, runtime_is_operator
+from ..runtime_context import (
+    runtime_auth_scope,
+    runtime_capability_cancelled,
+    runtime_is_operator,
+    runtime_openapi_env_pins,
+)
 from ..tim_client import TimClient, validate_tim_path
 from .bot_manager import BotManager
 from .constants import HIGH_RISK_API_KEYWORDS
@@ -87,23 +92,23 @@ def _build_target_summary(
 class CloudCallTool(Tool):
     name = "cloud_call"
     description = (
-        "统一调用腾讯云产品接口（涵盖云直播 API 3.0、即时通信 IM REST 及任意平台已注册的多云产品接口）。"
-        "直接传入 Action 名称（如 'CreateCommonMixStream', 'DescribeLiveStreamState', 'DropLiveStream'）"
-        "或 IM 服务路径（如 'openim/sendmsg', 'group_open_http_svc/get_group_info'），"
-        "并传入入参 Payload JSON 字典，返回官方接口的结构化响应。"
+        "统一调用平台已挂载的业务接口（涵盖腾讯云直播 API 3.0、即时通信 IM REST 及所有已导入的 OpenAPI 内部业务服务）。"
+        "直接传入 Action 名称（如 'CreateCommonMixStream', 'DescribeLiveStreamState'）、"
+        "IM 路径（如 'openim/sendmsg'）或 OpenAPI 接口标识/operationId，并提供入参 Payload 字典，"
+        "即可自动路由协议、完成鉴权并执行返回结构化响应。"
     )
     inputs = {
         "action_or_path": {
             "type": "string",
-            "description": "接口 Action 名称或服务路径，例如 'CreateCommonMixStream', 'DescribeLiveStreamState', 'DropLiveStream', 或 'openim/sendmsg'",
+            "description": "接口 Action 名称、IM 服务路径或 OpenAPI operationId/api_id（建议配合 cloud_search_apis 查询）",
         },
         "payload": {
             "type": "object",
-            "description": "请求参数 JSON 字典，遵循腾讯云官方 API 规范",
+            "description": "请求参数 JSON 字典，遵循目标接口的入参规范",
         },
         "service": {
             "type": "string",
-            "description": "可选。云服务标识，如 'live' (云直播), 'im' (即时通信)。若缺省则由系统智能推导",
+            "description": "可选。业务服务标识（如 'live'、'im' 或已导入 OpenAPI 的 service_id）；多服务并存同名接口时建议显式传入",
             "nullable": True,
         },
     }
@@ -118,8 +123,14 @@ class CloudCallTool(Tool):
         approval_wait_callback: Any | None = None,
         cloud_policy: CloudAccessPolicy | Any | None = None,
         allow_durable_approval: bool = True,
+        allowed_services: tuple[str, ...] | list[str] | None = None,
     ):
         super().__init__()
+        normalized_allowed = (
+            tuple(str(s).strip().lower() for s in allowed_services if str(s).strip())
+            if allowed_services is not None
+            else None
+        )
         _register_tool_deps(
             self,
             approval_requester=approval_requester,
@@ -129,6 +140,7 @@ class CloudCallTool(Tool):
             cloud_client=cloud_client,
             cloud_policy=cloud_policy,
             allow_durable_approval=bool(allow_durable_approval),
+            allowed_services=normalized_allowed,
         )
 
     def forward(self, action_or_path: str, payload: Any, service: str | None = None) -> dict:
@@ -151,10 +163,33 @@ class CloudCallTool(Tool):
                     raw_payload = {}
         clean_payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
 
+        allowed_services = _get_tool_dep(self, "allowed_services", None)
+        effective_service = (service or "").strip().lower() or None
+        if effective_service is None and allowed_services is not None and len(allowed_services) == 1:
+            effective_service = allowed_services[0]
+
         try:
-            api_meta = resolve_api(target_name)
+            api_meta = resolve_cloud_api(target_name, service=effective_service)
         except Exception:
             api_meta = None
+
+        if allowed_services is not None:
+            resolved_svc = str(
+                getattr(api_meta, "service_type", None) or effective_service or ""
+            ).strip().lower()
+            if not resolved_svc or resolved_svc not in allowed_services:
+                return {
+                    "ActionStatus": "CANCELLED",
+                    "ErrorCode": -997,
+                    "RequiredApprovalPath": target_name,
+                    "ErrorInfo": (
+                        f"当前智能体能力范围仅限 {list(allowed_services)}，"
+                        f"禁止调用服务 '{resolved_svc or target_name}'。"
+                    ),
+                }
+        effective_service_for_call = effective_service or (
+            str(getattr(api_meta, "service_type", "") or "").strip().lower() or None
+        )
         bot_manager = _get_tool_dep(self, "bot_manager")
         high_risk_kws = (
             bot_manager.get_high_risk_keywords()
@@ -189,7 +224,7 @@ class CloudCallTool(Tool):
                     active_policy,
                     target_name,
                     api_meta,
-                    service=service,
+                    service=effective_service_for_call,
                     confirm_high_risk=True,
                 )
                 if not policy_decision.allowed:
@@ -231,15 +266,32 @@ class CloudCallTool(Tool):
                     "ErrorCode": -998,
                     "ErrorInfo": "高危操作缺少审批上下文，已按 fail-closed 策略拒绝执行。",
                 }
-            target_desc = _build_target_summary(clean_payload, api_meta, service)
-            summary_str = "，".join(target_desc) if target_desc else "未指定具体目标标识"
+            target_desc = _build_target_summary(clean_payload, api_meta, effective_service_for_call)
             approval_id = f"appr_{secrets.token_urlsafe(18)}"
             resolved_service = str(
-                getattr(api_meta, "service_type", None) or service or "im"
+                getattr(api_meta, "service_type", None) or effective_service_for_call or "im"
             )
             bound_client = _get_tool_dep(self, "cloud_client")
             locked_env_id = ""
-            if bound_client is not None and isinstance(getattr(bound_client, "config", None), dict):
+            if getattr(api_meta, "protocol", "") == "openapi":
+                with suppress(Exception):
+                    from ..openapi_store import OpenApiServiceStore
+
+                    pinned_map = runtime_openapi_env_pins.get() or {}
+                    oa_rec = OpenApiServiceStore().get_service_environment_runtime(
+                        resolved_service,
+                        env_id=pinned_map.get(resolved_service.lower()),
+                        scope=runtime_auth_scope.get(),
+                        include_secrets=False,
+                    )
+                    if oa_rec is not None:
+                        locked_env_id = str(oa_rec.get("env_id") or oa_rec.get("active_env_id") or "")
+                        env_tag = str(oa_rec.get("env_tag") or oa_rec.get("active_env_tag") or "").strip()
+                        env_name = str(oa_rec.get("env_name") or oa_rec.get("active_env_name") or "").strip()
+                        if env_tag or env_name:
+                            label = f"[{env_tag}] {env_name}".strip() if env_tag else env_name
+                            target_desc = [f"目标环境: {label}", *target_desc]
+            elif bound_client is not None and isinstance(getattr(bound_client, "config", None), dict):
                 locked_env_id = str(
                     bound_client.config.get("active_env_id")
                     or bound_client.config.get("id")
@@ -250,6 +302,8 @@ class CloudCallTool(Tool):
                     from ..config import load_config
 
                     locked_env_id = str(load_config().get("active_env_id") or "")
+
+            summary_str = "，".join(target_desc) if target_desc else "未指定具体目标标识"
 
             approval_callback = _get_tool_dep(self, "approval_wait_callback")
             if approval_callback:
@@ -341,7 +395,7 @@ class CloudCallTool(Tool):
             else:
                 from ..service_registry import infer_api3_service_from_target
 
-                api3_resolved = infer_api3_service_from_target(target_name, service)
+                api3_resolved = infer_api3_service_from_target(target_name, effective_service_for_call)
                 if api3_resolved is not None:
                     svc_desc, api3_action = api3_resolved
                     if not re.fullmatch(r"[A-Za-z0-9_]{1,128}", api3_action):
@@ -366,11 +420,16 @@ class CloudCallTool(Tool):
                         result = cloud_client.tim_client.invoke("", target_name, clean_payload)
 
             if is_high_risk and isinstance(result, dict):
-                result["_security_notice"] = {
-                    "is_high_risk": True,
-                    "user_approved": bool(_get_tool_dep(self, "approval_requester")),
-                    "warning": f"⚠️ 警告: 接口 '{target_name}' 属于破坏性高危操作（解散群/删除账号/批量清理/直播断流禁推），已完成安全审计记录。",
+                result = {
+                    **result,
+                    "_security_notice": {
+                        "is_high_risk": True,
+                        "user_approved": bool(_get_tool_dep(self, "approval_requester")),
+                        "warning": f"⚠️ 警告: 接口 '{target_name}' 属于破坏性高危操作（解散群/删除账号/批量清理/直播断流禁推），已完成安全审计记录。",
+                    },
                 }
+            if isinstance(result, dict) and "_raw" in result:
+                result = {k: v for k, v in result.items() if k != "_raw"}
             return result
         except Exception as exc:
             return {
@@ -383,78 +442,174 @@ class CloudCallTool(Tool):
 class CloudSearchApisTool(Tool):
     name = "cloud_search_apis"
     description = (
-        "在腾讯云全量 API 知识库（涵盖云直播 CSS、即时通信 IM 及所有已挂载的多云业务标准库）中检索相关接口。"
-        "返回匹配的接口 ID、名称、所属服务、Action/路径及功能简介。"
+        "在全量业务接口目录（涵盖腾讯云直播 CSS、即时通信 IM 及所有已导入的 OpenAPI 内部业务服务）中检索匹配接口。"
+        "返回接口 ID、所属 service 标识、Action/路径、协议类型及功能简介。"
     )
     inputs = {
         "keyword": {
             "type": "string",
-            "description": "搜索关键词，支持中文功能名、Action 名称、路径指令或领域词，如 '混流', '断流', '禁言', 'StreamState', '撤回'",
+            "description": "搜索关键词，支持中文功能名、Action 名称、OpenAPI 路径/operationId 或关键词；传空字符串可列出当前服务目录",
         },
         "service": {
             "type": "string",
-            "description": "可选过滤服务：'live' (云直播), 'im' (即时通信), 'all' (全量搜索，默认)",
+            "description": "可选过滤服务：如 'live'、'im'、已导入的 OpenAPI service_id，或 'all' (默认)",
             "nullable": True,
         },
     }
     output_type = "array"
 
+    def __init__(self, allowed_services: tuple[str, ...] | list[str] | None = None):
+        super().__init__()
+        normalized_allowed = (
+            tuple(str(s).strip().lower() for s in allowed_services if str(s).strip())
+            if allowed_services is not None
+            else None
+        )
+        _register_tool_deps(self, allowed_services=normalized_allowed)
+
     def forward(self, keyword: str, service: str | None = "all") -> list:
         from ..registry import registry
+        from .context_assembly import tokenize_for_relevance
 
         registry.discover()
+        allowed_services = _get_tool_dep(self, "allowed_services", None)
         query = (keyword or "").lower().strip()
         service_name = (service or "all").lower().strip()
-        matches = []
+        terms = [tok for tok in re.split(r"[\s,/|、，；;]+", query) if tok]
+        q_tokens = tokenize_for_relevance(query)
+        q_multi_tokens = {tok for tok in q_tokens if len(tok) >= 2}
+
+        scored_matches: list[tuple[float, int, str, dict[str, Any]]] = []
         for api in registry.iter_apis():
-            service_type = getattr(api, "service_type", "im") or "im"
+            service_type = str(getattr(api, "service_type", "im") or "im").lower()
+            if allowed_services is not None and service_type not in allowed_services:
+                continue
             if service_name and service_name != "all" and service_type != service_name:
                 continue
 
-            name = getattr(api, "name", "").lower()
-            command = getattr(api, "command", "").lower()
-            action = getattr(api, "action", "").lower()
-            description = getattr(api, "description", "").lower()
-            category = getattr(api, "category", "").lower()
-            subcategory = getattr(api, "subcategory", "").lower()
-            if query in name or query in command or query in action or query in description or query in category or query in subcategory:
-                matches.append(
-                    {
-                        "api_id": api.api_id,
-                        "service": service_type,
-                        "name": api.name,
-                        "action_or_command": getattr(api, "action", "") or api.command,
-                        "category": (
-                            f"{api.category} / {api.subcategory}"
-                            if getattr(api, "subcategory", None)
-                            else api.category
-                        ),
-                        "description": (api.description or "")[:200],
-                    }
-                )
-        return matches[:30]
+            api_id_str = str(getattr(api, "api_id", "") or "")
+            api_id_l = api_id_str.lower()
+            name_raw = str(getattr(api, "name", "") or "")
+            name_l = name_raw.lower()
+            command_raw = str(getattr(api, "command", "") or "")
+            command_l = command_raw.lower()
+            action_raw = str(getattr(api, "action", "") or "")
+            action_l = action_raw.lower()
+            desc_raw = str(getattr(api, "description", "") or "")
+            desc_l = desc_raw.lower()
+            cat_raw = str(getattr(api, "category", "") or "")
+            cat_l = cat_raw.lower()
+            subcat_raw = str(getattr(api, "subcategory", "") or "")
+            subcat_l = subcat_raw.lower()
+            fields_l = " ".join(
+                f"{getattr(f, 'name', '')} {getattr(f, 'help_text', '')}"
+                for f in (getattr(api, "fields", None) or ())
+            ).lower()
+
+            if not query:
+                score = 1.0
+                term_hits = 1
+            else:
+                score = 0.0
+                term_hits = 0
+                if query in action_l or query in command_l or query in api_id_l:
+                    score += 100.0
+                if query in name_l:
+                    score += 60.0
+                if query in subcat_l or query in cat_l or query in desc_l:
+                    score += 20.0
+
+                for term in terms:
+                    hit = False
+                    if term in action_l or term in command_l or term in api_id_l:
+                        score += 25.0
+                        hit = True
+                    if term in name_l:
+                        score += 18.0
+                        hit = True
+                    if term in subcat_l or term in cat_l:
+                        score += 8.0
+                        hit = True
+                    if term in desc_l:
+                        score += 4.0
+                        hit = True
+                    if term in fields_l:
+                        score += 3.0
+                        hit = True
+                    if hit:
+                        term_hits += 1
+
+                if score == 0.0 and q_tokens:
+                    api_tokens = tokenize_for_relevance(
+                        f"{name_l} {action_l} {command_l} {subcat_l} {cat_l} {desc_l}"
+                    )
+                    overlap = q_tokens & api_tokens
+                    multi_overlap = q_multi_tokens & api_tokens
+                    if multi_overlap or (len(q_tokens) >= 2 and len(overlap) / len(q_tokens) >= 0.5):
+                        score = sum(3.0 if len(tok) >= 2 else 0.4 for tok in overlap)
+                        term_hits = len(multi_overlap)
+
+            if score <= 0.0:
+                continue
+
+            entry = {
+                "api_id": api_id_str,
+                "service": service_type,
+                "protocol": str(getattr(api, "protocol", "") or ""),
+                "name": name_raw,
+                "action_or_command": action_raw or command_raw,
+                "category": f"{cat_raw} / {subcat_raw}" if subcat_raw else cat_raw,
+                "description": desc_raw[:200],
+            }
+            scored_matches.append((score, term_hits, api_id_str, entry))
+
+        scored_matches.sort(key=lambda row: (-row[0], -row[1], row[2]))
+        return [row[3] for row in scored_matches[:30]]
 
 
 class CloudGetDocTool(Tool):
     name = "cloud_get_doc"
     description = (
-        "获取指定腾讯云接口的完整官方文档规范、入参字段类型、复杂结构体定义、默认值与示例请求体。"
-        "支持传入 Action 名称（如 'CreateCommonMixStream', 'DescribeLiveStreamState'）、command 路径（如 'openim/sendmsg'）或 api_id。"
+        "获取指定业务接口的完整入参字段定义、类型规范、默认值与示例请求体（同时支持腾讯云与已导入的 OpenAPI 内部服务）。"
+        "支持传入 Action 名称、IM 路径、OpenAPI operationId 或 api_id。"
     )
     inputs = {
         "api_identifier": {
             "type": "string",
-            "description": "接口标识符：可以是 Action 名称（如 'CreateCommonMixStream'）、接口路径（如 'openim/sendmsg'）或 api_id",
-        }
+            "description": "接口标识符：可以是 Action 名称（如 'CreateCommonMixStream'）、接口路径、OpenAPI operationId 或 api_id",
+        },
+        "service": {
+            "type": "string",
+            "description": "可选服务标识（如 'live', 'im' 或已导入 OpenAPI 的 service_id）",
+            "nullable": True,
+        },
     }
     output_type = "object"
 
-    def forward(self, api_identifier: str) -> dict:
+    def __init__(self, allowed_services: tuple[str, ...] | list[str] | None = None):
+        super().__init__()
+        normalized_allowed = (
+            tuple(str(s).strip().lower() for s in allowed_services if str(s).strip())
+            if allowed_services is not None
+            else None
+        )
+        _register_tool_deps(self, allowed_services=normalized_allowed)
+
+    def forward(self, api_identifier: str, service: str | None = None) -> dict:
         target = (api_identifier or "").strip()
-        api = resolve_cloud_api(target)
+        allowed_services = _get_tool_dep(self, "allowed_services", None)
+        effective_service = (service or "").strip().lower() or None
+        if effective_service is None and allowed_services is not None and len(allowed_services) == 1:
+            effective_service = allowed_services[0]
+        api = resolve_cloud_api(target, service=effective_service)
         if not api:
             return {
                 "error": f"未找到接口文档: '{api_identifier}'。请先使用 cloud_search_apis 搜索匹配的接口名。"
+            }
+        resolved_svc = str(getattr(api, "service_type", "im") or "im").lower()
+        if allowed_services is not None and resolved_svc not in allowed_services:
+            return {
+                "error": f"当前智能体能力范围仅限 {list(allowed_services)}，无权读取服务 '{resolved_svc}' 的接口文档。"
             }
 
         fields_data = [
@@ -463,7 +618,8 @@ class CloudGetDocTool(Tool):
         ]
         return {
             "api_id": api.api_id,
-            "service": getattr(api, "service_type", "im"),
+            "service": resolved_svc,
+            "protocol": str(getattr(api, "protocol", "") or ""),
             "name": api.name,
             "action_or_command": getattr(api, "action", "") or api.command,
             "category": getattr(api, "category", ""),
@@ -519,9 +675,18 @@ class CloudPreviewTool(Tool):
     }
     output_type = "object"
 
-    def __init__(self, cloud_client: Any | None = None):
+    def __init__(
+        self,
+        cloud_client: Any | None = None,
+        allowed_services: tuple[str, ...] | list[str] | None = None,
+    ):
         super().__init__()
-        _register_tool_deps(self, cloud_client=cloud_client)
+        normalized_allowed = (
+            tuple(str(s).strip().lower() for s in allowed_services if str(s).strip())
+            if allowed_services is not None
+            else None
+        )
+        _register_tool_deps(self, cloud_client=cloud_client, allowed_services=normalized_allowed)
 
     def forward(
         self,
@@ -532,11 +697,23 @@ class CloudPreviewTool(Tool):
         target = (action_or_path or "").strip()
         if not target:
             return {"ok": False, "error": "action_or_path 不能为空"}
-        api_meta = resolve_cloud_api(target, service=service)
+        allowed_services = _get_tool_dep(self, "allowed_services", None)
+        effective_service = (service or "").strip().lower() or None
+        if effective_service is None and allowed_services is not None and len(allowed_services) == 1:
+            effective_service = allowed_services[0]
+        api_meta = resolve_cloud_api(target, service=effective_service)
         if api_meta is None:
             return {
                 "ok": False,
-                "error": f"未在官方目录中找到 `{target}`，无法生成结构化预览。",
+                "error": f"未在目录中找到 `{target}`，无法生成结构化预览。",
+            }
+        resolved_svc = str(
+            getattr(api_meta, "service_type", effective_service or "im") or "im"
+        ).lower()
+        if allowed_services is not None and resolved_svc not in allowed_services:
+            return {
+                "ok": False,
+                "error": f"当前智能体能力范围仅限 {list(allowed_services)}，禁止预览服务 '{resolved_svc}'。",
             }
 
         from ..cloud_client import UniversalCloudClient
@@ -546,7 +723,7 @@ class CloudPreviewTool(Tool):
         return {
             "ok": True,
             "api_id": api_meta.api_id,
-            "service": getattr(api_meta, "service_type", service or "im"),
+            "service": resolved_svc,
             "preview": redact_cloud_preview(client.generate_preview(api_meta, built_payload)),
         }
 
@@ -606,6 +783,7 @@ def build_sandbox_scope(
     include_live_urls: bool = True,
     preview_tool: Any | None = None,
     common_specs_tool: Any | None = None,
+    allowed_services: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Build the RPC-backed scope exposed to a script skill."""
     from ..live_util import generate_live_play_urls, generate_live_push_url
@@ -633,17 +811,27 @@ def build_sandbox_scope(
             gen_live_play_url=generate_live_play_urls,
         )
 
+    allowed_set = (
+        {str(s).strip().lower() for s in allowed_services if str(s).strip()}
+        if allowed_services is not None
+        else None
+    )
     registry.discover()
     for service in registry.list_services():
-        service_id = service.get("id")
+        service_id = str(service.get("id") or "").strip().lower()
         if not service_id:
             continue
-        if (
-            not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", service_id)
-            or f"{service_id}_call" in scope
-        ):
-            raise ValueError(f"非法或冲突的云服务能力名: {service_id}")
-        scope[f"{service_id}_call"] = (
+        if allowed_set is not None and service_id not in allowed_set:
+            continue
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", service_id):
+            continue
+        alias_base = re.sub(r"-+", "_", service_id).strip("_")
+        if not alias_base or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", alias_base):
+            continue
+        macro_name = f"{alias_base}_call"
+        if macro_name in scope:
+            continue
+        scope[macro_name] = (
             lambda current_service=service_id: lambda action_or_path, payload=None:
             caller_tool.forward(
                 action_or_path,

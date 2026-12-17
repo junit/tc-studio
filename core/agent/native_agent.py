@@ -323,6 +323,51 @@ _BLOCKED_INTROSPECTION_CALL_RE = re.compile(
     r"Forbidden function evaluation:\s*['\"](dir|globals|locals|vars)['\"]"
 )
 
+_CORE_SANDBOX_SIGNATURES: tuple[tuple[str, str], ...] = (
+    ("cloud_call", "cloud_call(action_or_path, payload={}, service=None)"),
+    ("live_call", "live_call(action, payload={})"),
+    ("im_call", "im_call(path, payload={})"),
+    ("search_apis", "search_apis(keyword, service='all') -> [{api_id, action_or_command, name, ...}]"),
+    ("get_doc", "get_doc(api_identifier) -> {api_id, action_or_command, sample_payload, fields: [...]}"),
+    ("save_file", "save_file(filename, data, publish=False)"),
+    ("publish_file", "publish_file(filename)"),
+    ("create_pdf_report", "create_pdf_report(filename, title, content)  # 也兼容 (filename, content)"),
+)
+
+
+def _ends_with_bare_expression(code: str) -> bool:
+    """Return True only when the last top-level AST statement is a non-print expression."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return True
+    if not tree.body:
+        return False
+    last_stmt = tree.body[-1]
+    if not isinstance(last_stmt, ast.Expr):
+        return False
+    value = last_stmt.value
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id == "print"
+    ):
+        return False
+    return True
+
+
+def _format_sandbox_signature_hints(funcs: list[str]) -> str:
+    func_set = set(funcs)
+    known_names = {name for name, _sig in _CORE_SANDBOX_SIGNATURES}
+    hints = [sig for name, sig in _CORE_SANDBOX_SIGNATURES if name in func_set]
+    dynamic_calls = [
+        f"{name}(action_or_path, payload={{}})"
+        for name in sorted(func_set)
+        if name.endswith("_call") and name not in known_names
+    ][:8]
+    hints.extend(dynamic_calls)
+    return "; ".join(hints)
+
 
 class RunPythonTool:
     """Expose the sandboxed Python executor as a native function-calling tool."""
@@ -372,9 +417,13 @@ class RunPythonTool:
             parts.append(logs.rstrip())
         expr_out = getattr(code_output, "output", None)
         if expr_out is not None and str(expr_out).strip():
-            rendered = _serialize_tool_output(expr_out, self._agent.max_print_outputs_length)
-            if not parts or rendered.strip() != logs.strip():
-                parts.append(f"返回值:\n{rendered}")
+            # When the script already printed logs and did not end with a bare
+            # expression (e.g. a trailing `for` loop evaluates its last body expr),
+            # suppress the redundant trailing `返回值:` block.
+            if not logs.strip() or _ends_with_bare_expression(clean_code):
+                rendered = _serialize_tool_output(expr_out, self._agent.max_print_outputs_length)
+                if not parts or rendered.strip() != logs.strip():
+                    parts.append(f"返回值:\n{rendered}")
         combined = "\n".join(parts).strip() or "(代码已执行完成，无标准输出)"
         return _truncate_text(combined, self._agent.max_print_outputs_length)
 
@@ -539,6 +588,9 @@ class NativeToolCallingAgent:
                 extra_parts = []
                 if funcs:
                     extra_parts.append(f"当前沙箱已预置函数：{', '.join(funcs)}")
+                    sig_hints = _format_sandbox_signature_hints(funcs)
+                    if sig_hints:
+                        extra_parts.append(f"核心签名：{sig_hints}")
                 if vars_:
                     extra_parts.append(f"当前已保留变量：{', '.join(vars_)}")
                 extra_parts.append("沙箱不支持 dir()/globals()/locals()/vars()，请直接使用以上符号")

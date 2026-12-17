@@ -55,9 +55,13 @@ function applyChunkDeltaToMessage(
 
 interface UseAgentRunOptions {
   abortControllerRef: MutableRefObject<AbortController | null>
+  botSwitchAbortRef?: MutableRefObject<AbortController | null>
+  isHistoryLoadingRef?: MutableRefObject<boolean>
   requestEpochRef: MutableRefObject<number>
   isCurrentBotRequest: (botId: string, epoch: number) => boolean
   setIsGenerating: Dispatch<SetStateAction<boolean>>
+  setIsLoadingHistory?: Dispatch<SetStateAction<boolean>>
+  setHistoryLoadError?: Dispatch<SetStateAction<string | null>>
   setMessages: Dispatch<SetStateAction<ChatMessage[]>>
   setActiveRunsMap: Dispatch<SetStateAction<ActiveRunsMap>>
   markActiveRunChange: (botId: string) => void
@@ -83,9 +87,13 @@ interface UseAgentRunOptions {
 
 export function useAgentRun({
   abortControllerRef,
+  botSwitchAbortRef,
+  isHistoryLoadingRef,
   requestEpochRef,
   isCurrentBotRequest,
   setIsGenerating,
+  setIsLoadingHistory,
+  setHistoryLoadError,
   setMessages,
   setActiveRunsMap,
   markActiveRunChange,
@@ -137,6 +145,12 @@ export function useAgentRun({
     const flushPendingChunks = () => {
       cancelScheduledFlush()
       if (!pendingThoughtDelta && !pendingContentDelta) return
+      if (abortControllerRef.current !== controller || !isCurrentBotRequest(botId, requestEpoch)
+        || requestToken !== getAccessToken()) {
+        pendingThoughtDelta = ''
+        pendingContentDelta = ''
+        return
+      }
       const thoughtDelta = pendingThoughtDelta
       const contentDelta = pendingContentDelta
       pendingThoughtDelta = ''
@@ -535,8 +549,8 @@ export function useAgentRun({
         })
       )
 
-      fetchBotFiles(botId)
-      loadBotDetails(botId, requestEpochRef.current)
+      fetchBotFiles(botId, requestEpoch)
+      loadBotDetails(botId, requestEpoch)
       fetchBots()
     }
   }
@@ -549,6 +563,9 @@ export function useAgentRun({
     const requestEpoch = requestEpochRef.current
     if (!isCurrentBotRequest(botId, requestEpoch)) return
     const requestToken = getAccessToken()
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort()
+    }
     const controller = new AbortController()
     abortControllerRef.current = controller
     try {
@@ -608,17 +625,29 @@ export function useAgentRun({
     if (!isCurrentBotRequest(botId, requestEpoch)) return
     invalidateHistoryRequests(!recovering)
     const sequence = historyRequestSequenceRef.current
+    const switchSignal = botSwitchAbortRef?.current?.signal
     const isCurrentHistory = () =>
       isCurrentBotRequest(botId, requestEpoch)
       && sequence === historyRequestSequenceRef.current
+      && !switchSignal?.aborted
+
+    if (isHistoryLoadingRef) isHistoryLoadingRef.current = true
+    setIsLoadingHistory?.(true)
+    setHistoryLoadError?.(null)
 
     try {
       userScrolledUpRef.current = false
       setShowScrollBottom(false)
 
-      const response = await fetch(`/api/agent/bots/${botId}/history?limit=30`)
+      const [response, activeResponse] = await Promise.all([
+        fetch(`/api/agent/bots/${botId}/history?limit=30`, { signal: switchSignal }),
+        fetch(`/api/agent/bots/${botId}/active-run`, { signal: switchSignal }),
+      ])
+      if (!isCurrentHistory()) return
       if (!response.ok) throw new Error(`读取会话失败 (HTTP ${response.status})`)
-      const data = await response.json()
+      if (!activeResponse.ok) throw new Error(`读取后台任务失败 (HTTP ${activeResponse.status})`)
+
+      const [data, runJson] = await Promise.all([response.json(), activeResponse.json()])
       if (!isCurrentHistory()) return
       setHasMoreHistory(Boolean(data.has_more))
       setTotalHistoryCount(data.total || data.history?.length || 0)
@@ -648,9 +677,6 @@ export function useAgentRun({
         }))
       }
 
-      const activeResponse = await fetch(`/api/agent/bots/${botId}/active-run`)
-      if (!activeResponse.ok) throw new Error(`读取后台任务失败 (HTTP ${activeResponse.status})`)
-      const runJson = await activeResponse.json()
       if (typeof runJson.has_active_run !== 'boolean') throw new Error('后台任务状态不完整')
       const activeRunData = runJson.has_active_run && runJson.run?.status === 'running'
         ? runJson.run
@@ -806,9 +832,18 @@ export function useAgentRun({
           }, 800)
         }
       }
-    } catch (error) {
+    } catch (error: any) {
+      if (error?.name === 'AbortError' || switchSignal?.aborted) return
       console.error('Failed to load history:', error)
-      if (isCurrentHistory()) scheduleStreamRecovery(botId, requestEpoch)
+      if (isCurrentHistory()) {
+        setHistoryLoadError?.(error?.message || '读取会话失败，请重试')
+        scheduleStreamRecovery(botId, requestEpoch)
+      }
+    } finally {
+      if (isCurrentBotRequest(botId, requestEpoch) && sequence === historyRequestSequenceRef.current) {
+        if (isHistoryLoadingRef) isHistoryLoadingRef.current = false
+        setIsLoadingHistory?.(false)
+      }
     }
   }
 

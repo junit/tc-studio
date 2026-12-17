@@ -135,7 +135,7 @@ const ACCESS_BADGE: Record<string, { label: string; className: string }> = {
 }
 
 export const McpServerSettingsCard: React.FC = () => {
-  const { showToast, apis, cloudServices } = useApiStore()
+  const { showToast, apis, cloudServices, ensureAllApisLoaded } = useApiStore()
   const { environments } = useConfigStore()
   const services = cloudServices.length > 0 ? cloudServices : CLOUD_SERVICES
 
@@ -193,6 +193,7 @@ export const McpServerSettingsCard: React.FC = () => {
 
   useEffect(() => {
     void loadPolicy()
+    void ensureAllApisLoaded()
     return () => {
       loadAbortRef.current?.abort()
       previewAbortRef.current?.abort()

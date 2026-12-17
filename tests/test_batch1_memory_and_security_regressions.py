@@ -203,7 +203,7 @@ def test_step4_extensions_tim_domain_and_common_specs_hardening(
     # 3. McpObserver._require_mcp_enabled honors CAPABILITY_POLICY_KEY and market/mcp/add uses require_mcp_enabled
     db_file = tmp_path / "ext_policy.db"
     monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
     monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
     try:

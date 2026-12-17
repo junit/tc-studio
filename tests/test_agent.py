@@ -262,7 +262,7 @@ def test_auto_generate_bot_profile():
     profile = preview_data["profile"]
     assert profile["avatar"] == "🛡️"
     assert "社群风控卫士" in profile["base_prompt"]
-    assert "腾讯云" in profile["base_prompt"]
+    assert "核心定位" in profile["base_prompt"]
     assert "接口" in profile["base_prompt"] or "API" in profile["base_prompt"]
 
     # 2. 测试仅填名字和目标，一键自动创建 BOT

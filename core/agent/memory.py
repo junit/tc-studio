@@ -403,6 +403,7 @@ class HierarchicalMemoryManager:
         *,
         topic_id: str | None = None,
         read_only: bool = False,
+        lightweight: bool = False,
     ) -> str:
         """历史窗口推进时复用或确定性增量更新结构化摘要（后台异步 LLM 压缩由 on_turn_completed 负责）。"""
         normalized_tid = str(topic_id or "")
@@ -412,6 +413,12 @@ class HierarchicalMemoryManager:
         )
         if not older_history:
             if existing_data and not existing_data.get("_cleared") and str(existing_data.get("topic_id") or "") == normalized_tid:
+                if lightweight and existing_data.get("state"):
+                    return render_compacted_summary(
+                        existing_data["state"],
+                        int(existing_data.get("total_compacted_count") or 0),
+                        lightweight=True,
+                    )
                 return str(existing_data.get("summary") or "")
             return ""
 
@@ -428,11 +435,17 @@ class HierarchicalMemoryManager:
             and older_history[-1].get("id") == last_compacted_id
             and existing_data.get("summary")
         ):
+            if lightweight and existing_data.get("state"):
+                return render_compacted_summary(
+                    existing_data["state"],
+                    len(older_history),
+                    lightweight=True,
+                )
             return str(existing_data["summary"])
 
         delta_msgs, seed_state = self._slice_delta(older_history, existing_data, topic_id)
         if not delta_msgs and existing_data.get("state"):
-            return render_compacted_summary(existing_data["state"], len(older_history))
+            return render_compacted_summary(existing_data["state"], len(older_history), lightweight=lightweight)
 
         payload = compact_deterministic(
             delta_msgs or older_history,
@@ -440,6 +453,7 @@ class HierarchicalMemoryManager:
             total_compacted=len(older_history),
             extract_entities_fn=self.extract_entities_from_messages,
             topic_id=normalized_tid,
+            lightweight=lightweight,
         )
         payload["last_compacted_msg_id"] = older_history[-1].get("id")
         if (
@@ -485,12 +499,28 @@ class HierarchicalMemoryManager:
         tool_calls = metadata.get("tool_calls", []) or []
 
         notes: list[str] = []
-        if code_blocks:
-            notes.append(f"执行了 {len(code_blocks)} 段 Python 脚本")
+        python_blocks = [
+            b
+            for b in code_blocks
+            if isinstance(b, dict) and b.get("tool_name") in (None, "", "run_python")
+        ]
+        if python_blocks:
+            notes.append(f"执行了 {len(python_blocks)} 段 Python 脚本")
         if tool_calls:
-            t_names = [str(tc.get("name")) for tc in tool_calls if isinstance(tc, dict) and tc.get("name")]
-            if t_names:
-                notes.append(f"调用工具: {', '.join(t_names[:3])}")
+            tool_counts: dict[str, int] = {}
+            for tc in tool_calls:
+                if not isinstance(tc, dict) or not tc.get("name"):
+                    continue
+                t_name = str(tc["name"])
+                if t_name == "run_python" and python_blocks:
+                    continue
+                tool_counts[t_name] = tool_counts.get(t_name, 0) + 1
+            if tool_counts:
+                rendered_tools = [
+                    f"{t_name}×{cnt}" if cnt > 1 else t_name
+                    for t_name, cnt in list(tool_counts.items())[:5]
+                ]
+                notes.append(f"调用工具: {', '.join(rendered_tools)}")
         interactions = metadata.get("interactions", []) or []
         if interactions:
             from .questions import summarize_interaction
@@ -593,16 +623,25 @@ class HierarchicalMemoryManager:
         - 协议分层：静态 system_prompt 不再重复拼入 task_prompt，改为由引擎注入 role: system；
           近期历史输出为原生 working_messages + background_summary；task_prompt 只携带本轮动态增量。
         """
-        from .capabilities import load_capability_snapshot
+        from .capabilities import (
+            _scope_capability_snapshot_for_bot,
+            is_lightweight_scope,
+            load_capability_snapshot,
+        )
         from .context_assembly import (
             MEMORY_SECTION_TITLE,
             SCRIPT_SKILL_SECTION_TITLE,
             build_dynamic_recall_context,
         )
 
-        snapshot = capability_snapshot or load_capability_snapshot(manager)
+        snapshot = capability_snapshot or _scope_capability_snapshot_for_bot(
+            load_capability_snapshot(manager),
+            bot,
+        )
         snapshot.validate_scope(manager)
         enabled = snapshot.enabled
+        is_lite = is_lightweight_scope(bot)
+        cloud_enabled = bool(enabled("cloud"))
         bot_dir = manager._runtime_dir(bot_id)
 
         effective_working_turns = (
@@ -622,8 +661,12 @@ class HierarchicalMemoryManager:
         # Background Summary: 当前话题实体字典 + Layer 2 滚动摘要
         # ---------------------------------------------------------
         background_sections: list[str] = []
-        all_entities = self.extract_entities_from_messages(active_history)
-        if all_entities.get("groups") or all_entities.get("apis"):
+        all_entities = (
+            self.extract_entities_from_messages(active_history)
+            if cloud_enabled
+            else {"groups": set(), "apis": set(), "accounts": set()}
+        )
+        if cloud_enabled and (all_entities.get("groups") or all_entities.get("apis")):
             ent_lines = []
             if all_entities.get("groups"):
                 ent_lines.append(f"- 已知业务群组: {', '.join(sorted(list(all_entities['groups']))[:15])}")
@@ -675,12 +718,15 @@ class HierarchicalMemoryManager:
                 manager=manager,
                 topic_id=active_topic_id,
                 read_only=read_only,
+                lightweight=is_lite,
             )
             if running_summary_text:
-                background_sections.append(
-                    "## 📜 全局会话演进脉络 (Layer 2: Running Session Summary - 结构化语义记忆)\n"
-                    + running_summary_text
+                summary_title = (
+                    "## 📜 会话背景摘要 (Layer 2: Running Summary)"
+                    if is_lite
+                    else "## 📜 全局会话演进脉络 (Layer 2: Running Session Summary - 结构化语义记忆)"
                 )
+                background_sections.append(f"{summary_title}\n{running_summary_text}")
 
         background_summary = "\n\n".join(background_sections).strip()
 
@@ -713,12 +759,14 @@ class HierarchicalMemoryManager:
             except Exception as e:
                 logger.warning("RAG knowledge recall error: %s", str(e))
 
-        sandbox_block, var_summaries = self.inspect_sandbox_variables(
-            saved_state,
-            reserved_names=snapshot.reserved_state_names,
-        )
-        if sandbox_block:
-            dynamic_sections.append(sandbox_block)
+        var_summaries: dict[str, str] = {}
+        if not is_lite:
+            sandbox_block, var_summaries = self.inspect_sandbox_variables(
+                saved_state,
+                reserved_names=snapshot.reserved_state_names,
+            )
+            if sandbox_block:
+                dynamic_sections.append(sandbox_block)
 
         if attachments:
             from .file_parser import format_file_size
@@ -733,14 +781,21 @@ class HierarchicalMemoryManager:
                     f"  内容预览与数据结构:\n{att_preview}"
                 )
 
+            attachment_tips = (
+                "1. 你可以先使用 `list_files()` 查看当前作用域文件，再调用 `read_file(file_path)` 工具读取附件名对应的已上传文件；\n"
+                "2. 文件解析与访问由服务端限制在当前智能体的上传目录内，禁止使用绝对路径或自行打开宿主机文件；"
+            )
+            if cloud_enabled:
+                attachment_tips += (
+                    "\n3. 若附件内容涉及已挂载的业务接口参数或实体数据，可结合 `cloud_call` 执行自动化分析与联动处理。"
+                )
+
             dynamic_sections.append(
                 f"【用户当前需求】: {user_message or '请分析并处理上传的文件附件。'}\n\n"
                 f"【用户随消息上传了以下文件附件】:\n"
                 f"{chr(10).join(att_lines)}\n\n"
                 f"【附件处理操作提示】:\n"
-                f"1. 你可以先使用 `list_files()` 查看当前作用域文件，再调用 `read_file(file_path)` 工具读取附件名对应的已上传文件；\n"
-                f"2. 文件解析与访问由服务端限制在当前智能体的上传目录内，禁止使用绝对路径或自行打开宿主机文件；\n"
-                f"3. 若涉及腾讯云 IM 业务（如导入账号名单、批量群禁言、白名单对账等），可结合 `im_call` 进行自动化批量执行并汇报结果。"
+                f"{attachment_tips}"
             )
         else:
             dynamic_sections.append(f"【用户当前需求】: {user_message}")
@@ -784,12 +839,17 @@ class HierarchicalMemoryManager:
             older_history = active_history[:-2]
         else:
             older_history = active_history[:-working_limit]
+        bot_obj = manager.get_bot(bot_id) if manager is not None and hasattr(manager, "get_bot") else None
+        from .capabilities import is_lightweight_scope
+
+        is_lite = is_lightweight_scope(bot_obj) if bot_obj is not None else False
         self.build_or_update_session_summary(
             bot_id,
             bot_dir,
             older_history,
             manager=manager,
             topic_id=active_topic_id,
+            lightweight=is_lite,
         )
 
         if not callable(summary_model_factory):
@@ -848,6 +908,7 @@ class HierarchicalMemoryManager:
                     last_compacted_msg_id=snapshot_history[-1].get("id"),
                     extract_entities_fn=self.extract_entities_from_messages,
                     topic_id=snapshot_tid,
+                    lightweight=is_lite,
                 )
                 payload["last_llm_compacted_msg_id"] = snapshot_history[-1].get("id")
                 payload["llm_state"] = payload.get("state")

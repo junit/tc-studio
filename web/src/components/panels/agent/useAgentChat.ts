@@ -144,6 +144,9 @@ export function useAgentChat({
     }
     setIsGenerating(true)
 
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort()
+    }
     const controller = new AbortController()
     abortControllerRef.current = controller
 
@@ -291,6 +294,9 @@ export function useAgentChat({
         current_step: 1,
       },
     }))
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort()
+    }
     const controller = new AbortController()
     abortControllerRef.current = controller
     let accepted = false

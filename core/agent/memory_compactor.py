@@ -111,33 +111,42 @@ def render_compacted_summary(
     total_compacted: int,
     *,
     max_chars: int = DEFAULT_SUMMARY_MAX_CHARS,
+    lightweight: bool = False,
 ) -> str:
     """Render structured compaction state into bounded prompt-ready text."""
     normalized = normalize_compaction_state(state)
-    parts: list[str] = [f"【会话至今已累计推进 {total_compacted} 轮长周期演进】"]
+    parts: list[str] = [
+        f"【会话至今已推进 {total_compacted} 轮连续对话】"
+        if lightweight
+        else f"【会话至今已累计推进 {total_compacted} 轮长周期演进】"
+    ]
 
     if normalized["goals"]:
-        parts.append("■ 核心业务脉络与阶段目标:")
+        parts.append("■ 核心话题与目标:" if lightweight else "■ 核心业务脉络与阶段目标:")
         for item in normalized["goals"]:
             parts.append(f"  - {item}")
 
     if normalized["decisions"]:
-        parts.append("■ 关键约定与决策:")
+        parts.append("■ 关键约定与偏好:" if lightweight else "■ 关键约定与决策:")
         for item in normalized["decisions"]:
             parts.append(f"  - {item}")
 
     if normalized["completed_actions"]:
-        parts.append("■ 阶段性执行成果与关键发现:")
+        parts.append("■ 已完成事项:" if lightweight else "■ 阶段性执行成果与关键发现:")
         for item in normalized["completed_actions"]:
             parts.append(f"  - {item}")
 
     if normalized["open_items"]:
-        parts.append("■ 待办与未决事项:")
+        parts.append("■ 待跟进事项:" if lightweight else "■ 待办与未决事项:")
         for item in normalized["open_items"]:
             parts.append(f"  - {item}")
 
     ke = normalized["key_entities"]
-    if ke["groups"] or ke["apis"] or ke["identifiers"]:
+    if lightweight:
+        if ke["identifiers"]:
+            parts.append("■ 历史关键提及:")
+            parts.append(f"  - 关键标识: {', '.join(ke['identifiers'][:10])}")
+    elif ke["groups"] or ke["apis"] or ke["identifiers"]:
         parts.append("■ 历史重点关联资产与接口:")
         if ke["groups"]:
             parts.append(f"  - 涉案群组: {', '.join(ke['groups'][:10])}")
@@ -164,6 +173,7 @@ def compact_deterministic(
     total_compacted: int | None = None,
     extract_entities_fn: Callable[[list[dict[str, Any]]], dict[str, set[str]]] | None = None,
     topic_id: str | None = None,
+    lightweight: bool = False,
 ) -> dict[str, Any]:
     """Deterministic fallback compactor filtering fillers and merging structured state."""
     state = normalize_compaction_state(existing_state)
@@ -202,7 +212,7 @@ def compact_deterministic(
     ke["apis"] = _normalize_str_list(list(ke["apis"]) + sorted(extracted.get("apis", set())), limit=8, item_max_len=96)
 
     effective_total = len(older_history) if total_compacted is None else total_compacted
-    summary_text = render_compacted_summary(state, effective_total)
+    summary_text = render_compacted_summary(state, effective_total, lightweight=lightweight)
     last_msg_id = older_history[-1].get("id") if older_history else None
     return {
         "schema_version": 2,
@@ -257,6 +267,7 @@ def compact_with_llm(
     last_compacted_msg_id: str | None = None,
     extract_entities_fn: Callable[[list[dict[str, Any]]], dict[str, set[str]]] | None = None,
     topic_id: str | None = None,
+    lightweight: bool = False,
 ) -> dict[str, Any]:
     """Use an LLM to incrementally merge existing state with newly slid-out messages."""
     base_state = normalize_compaction_state(existing_state)
@@ -291,7 +302,7 @@ def compact_with_llm(
     ke["apis"] = _normalize_str_list(list(ke["apis"]) + sorted(extracted.get("apis", set())), limit=8, item_max_len=96)
 
     effective_last_id = last_compacted_msg_id or (delta_messages[-1].get("id") if delta_messages else None)
-    summary_text = render_compacted_summary(merged_state, total_compacted)
+    summary_text = render_compacted_summary(merged_state, total_compacted, lightweight=lightweight)
     return {
         "schema_version": 2,
         "mode": "llm",

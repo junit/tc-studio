@@ -309,7 +309,10 @@ export function App() {
 
         {activeTab === 'docs' && (
           <Suspense fallback={<PanelFallback label="文档中心加载中…" />}>
-            <DocsCenterPanel onNavigateToSandbox={() => setActiveTab('sandbox')} />
+            <DocsCenterPanel
+              onNavigateToSandbox={() => setActiveTab('sandbox')}
+              onNavigateToSettings={() => setActiveTab('settings')}
+            />
           </Suspense>
         )}
 

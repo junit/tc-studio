@@ -35,7 +35,11 @@ from ..runtime_context import capability_cancellation, runtime_capability_cancel
 from .capabilities import CapabilitySession
 from .executor_transport import decode_message, encode_message
 from .file_capabilities import FILE_OPERATION, FileCapabilityBroker, RemoteFile
-from .sandbox_policy import create_local_evaluator, harden_static_tools
+from .sandbox_policy import (
+    create_local_evaluator,
+    harden_static_tools,
+    split_shadowable_tools,
+)
 
 MAX_EXECUTOR_IPC_BYTES = 8 * 1024 * 1024
 MAX_EXECUTOR_STATE_BYTES = 512 * 1024
@@ -563,11 +567,16 @@ def _spawn_executor_worker(
         )
         _install_worker_print_container()
         base_tools = getattr(local_python_executor, "BASE_PYTHON_TOOLS", {})
-        local.static_tools = harden_static_tools({
-            **{name: _ChildRpcProxy(conn, name) for name in tool_names},
-            **dict(base_tools),
-            **{name: _ChildRpcProxy(conn, name) for name in function_names},
-        })
+        static_map, custom_map = split_shadowable_tools(
+            {
+                **dict(base_tools),
+                **{name: _ChildRpcProxy(conn, name) for name in tool_names},
+                **{name: _ChildRpcProxy(conn, name) for name in function_names},
+            },
+            local.custom_tools,
+        )
+        local.static_tools = static_map
+        local.custom_tools = custom_map
         with suppress(Exception):
             _executor_send(
                 conn,
@@ -825,11 +834,16 @@ class KillablePythonExecutor(PythonExecutor):
 
     def send_tools(self, tools: dict[str, Any]) -> None:
         base_tools = getattr(local_python_executor, "BASE_PYTHON_TOOLS", {})
-        self.static_tools = {
-            **tools,
-            **dict(base_tools),
-            **self.additional_functions,
-        }
+        static_map, custom_map = split_shadowable_tools(
+            {
+                **dict(base_tools),
+                **tools,
+                **self.additional_functions,
+            },
+            self.custom_tools,
+        )
+        self.static_tools = static_map
+        self.custom_tools = custom_map
         self._child_tool_names = list(tools)
         self._child_function_names = list(self.additional_functions)
         self._ensure_worker()

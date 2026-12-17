@@ -130,6 +130,138 @@ def harden_static_tools(static_tools: dict | None) -> dict:
     return static_tools
 
 
+# Non-essential math shortcuts and pure data builtins frequently shadowed by
+# script variables (e.g. `exp`, `log`, `format`, `filter`, `type`, `min`, `max`).
+SHADOWABLE_BASE_TOOLS: frozenset[str] = frozenset(
+    {
+        "acos",
+        "asin",
+        "atan",
+        "atan2",
+        "ceil",
+        "cos",
+        "degrees",
+        "exp",
+        "filter",
+        "floor",
+        "format",
+        "log",
+        "map",
+        "max",
+        "min",
+        "next",
+        "radians",
+        "sin",
+        "slice",
+        "sqrt",
+        "sum",
+        "tan",
+        "type",
+    }
+)
+
+
+def _wrap_shadowable_builtin(fn: Any) -> Any:
+    """Wrap C builtins moved into custom_tools so evaluate_call accepts them."""
+    import builtins
+    import inspect
+
+    if inspect.getmodule(fn) is builtins and inspect.isbuiltin(fn):
+        def _shadowable_wrapper(*args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+        return _shadowable_wrapper
+    return fn
+
+
+def split_shadowable_tools(
+    static_tools: dict | None,
+    custom_tools: dict | None = None,
+) -> tuple[dict, dict]:
+    """Keep security/business tools immutable while allowing safe builtin shadowing."""
+    hardened = harden_static_tools(static_tools)
+    target_custom = custom_tools if custom_tools is not None else {}
+    from smolagents import local_python_executor as lpe
+
+    base_tools = getattr(lpe, "BASE_PYTHON_TOOLS", {}) or {}
+    for name in list(hardened):
+        if name not in SHADOWABLE_BASE_TOOLS:
+            continue
+        val = hardened[name]
+        # Never move an explicitly injected business tool/function whose name
+        # happens to collide with a shadowable builtin.
+        is_builtin_default = (
+            (name in base_tools and val is base_tools[name])
+            or (name in SAFE_EXTRA_BUILTINS and val is SAFE_EXTRA_BUILTINS[name])
+        )
+        if is_builtin_default:
+            hardened.pop(name, None)
+            target_custom.setdefault(name, _wrap_shadowable_builtin(val))
+    return hardened, target_custom
+
+
+def _patch_local_python_executor() -> None:
+    """Propagate loop/return control-flow exceptions past sandboxed try/except blocks."""
+    from smolagents import local_python_executor as lpe
+
+    if getattr(lpe, "_tim_control_flow_patched", False):
+        return
+
+    control_flow_types = tuple(
+        cls
+        for attr in ("BreakException", "ContinueException", "ReturnException", "FinalAnswerException")
+        if isinstance((cls := getattr(lpe, attr, None)), type) and issubclass(cls, BaseException)
+    )
+    if not control_flow_types:
+        lpe._tim_control_flow_patched = True
+        return
+
+    def _safe_evaluate_try(
+        try_node: ast.Try,
+        state: dict[str, Any],
+        static_tools: dict[str, Any],
+        custom_tools: dict[str, Any],
+        authorized_imports: list[str],
+    ) -> None:
+        try:
+            for stmt in try_node.body:
+                lpe.evaluate_ast(stmt, state, static_tools, custom_tools, authorized_imports)
+        except control_flow_types:
+            raise
+        except Exception as exc:
+            matched = False
+            for handler in try_node.handlers:
+                if handler.type is None or isinstance(
+                    exc,
+                    lpe.evaluate_ast(
+                        handler.type,
+                        state,
+                        static_tools,
+                        custom_tools,
+                        authorized_imports,
+                    ),
+                ):
+                    matched = True
+                    if handler.name:
+                        state[handler.name] = exc
+                    for stmt in handler.body:
+                        lpe.evaluate_ast(stmt, state, static_tools, custom_tools, authorized_imports)
+                    break
+            if not matched:
+                raise exc
+        else:
+            if try_node.orelse:
+                for stmt in try_node.orelse:
+                    lpe.evaluate_ast(stmt, state, static_tools, custom_tools, authorized_imports)
+        finally:
+            if try_node.finalbody:
+                for stmt in try_node.finalbody:
+                    lpe.evaluate_ast(stmt, state, static_tools, custom_tools, authorized_imports)
+
+    lpe.evaluate_try = _safe_evaluate_try
+    lpe._tim_control_flow_patched = True
+
+
 def reject_blocked_introspection(code: str) -> None:
     """Reject non-dunder frame/code introspection attributes before evaluation."""
     try:
@@ -144,10 +276,12 @@ def reject_blocked_introspection(code: str) -> None:
 def create_local_evaluator(imports, **kwargs):
     from smolagents.local_python_executor import InterpreterError, LocalPythonExecutor
 
+    _patch_local_python_executor()
+
     class _GuardedLocalPythonExecutor(LocalPythonExecutor):
         def send_tools(self, tools):
             super().send_tools(tools)
-            harden_static_tools(self.static_tools)
+            split_shadowable_tools(self.static_tools, self.custom_tools)
 
         def __call__(self, code_action: str):
             try:
@@ -164,5 +298,5 @@ def create_local_evaluator(imports, **kwargs):
     evaluator = _GuardedLocalPythonExecutor(list(imports), **kwargs)
     evaluator.authorized_imports = tuple(dict.fromkeys((*AGENT_BASE_IMPORTS, *imports)))
     if getattr(evaluator, "static_tools", None) is not None:
-        harden_static_tools(evaluator.static_tools)
+        split_shadowable_tools(evaluator.static_tools, evaluator.custom_tools)
     return evaluator

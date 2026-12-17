@@ -278,7 +278,7 @@ def test_policy_store_roundtrip_and_precedence(
 def test_fastapi_mcp_routes_and_mounted_streamable_http(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "app_mcp_test.db"))
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(tmp_path / "app_mcp_test.db"))
     monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
@@ -371,7 +371,7 @@ def test_fastapi_mcp_routes_and_mounted_streamable_http(
 def test_mounted_mcp_requires_auth_when_auth_mode_enabled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "app_mcp_auth.db"))
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(tmp_path / "app_mcp_auth.db"))
     monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "true")
     monkeypatch.setenv("OIDC_ISSUER", "https://issuer.example.test")
     monkeypatch.setenv("OIDC_AUDIENCE", "tc-studio")
@@ -472,7 +472,7 @@ def test_mcp_environments_metadata_switching_and_invoke_audit(
 ) -> None:
     from core.persistence import SqliteAuditStore
 
-    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "mcp_env_audit.db"))
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(tmp_path / "mcp_env_audit.db"))
     env_file = tmp_path / "envs.json"
     monkeypatch.setattr("core.config.CONFIG_PATH", str(env_file))
 
@@ -703,7 +703,7 @@ def test_mounted_mcp_multi_tenant_isolation_and_non_admin_hides_configs(
 
     db_file = tmp_path / "mcp_tenants.db"
     monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
     monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 

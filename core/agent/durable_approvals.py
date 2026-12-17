@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from core.cloud_policy import CloudAccessPolicy, evaluate_api_access, resolve_cloud_api
 from core.namespace import get_env
+from core.runtime_context import openapi_env_pins
 from core.persistence import (
     SqliteAppSettingsStore,
     SqliteAuditStore,
@@ -697,17 +698,36 @@ def execute_approved_cloud_action(
         raise ValueError(f"不支持自动续跑的非云调用审批类型: {record.get('kind')!r}")
 
     if bot_manager is not None:
-        if (
-            hasattr(bot_manager, "list_bots")
-            and hasattr(bot_manager, "get_bot")
-            and bot_manager.get_bot(str(record.get("bot_id") or "")) is None
-        ):
-            raise ValueError("对应的智能体已不存在，无法执行审批动作")
+        bot = None
+        if hasattr(bot_manager, "get_bot"):
+            bot = bot_manager.get_bot(str(record.get("bot_id") or ""))
+            if hasattr(bot_manager, "list_bots") and bot is None:
+                raise ValueError("对应的智能体已不存在，无法执行审批动作")
         if hasattr(bot_manager, "settings_store"):
-            from .capabilities import load_capability_snapshot
+            from .capabilities import (
+                _scope_capability_snapshot_for_bot,
+                bot_allowed_services,
+                load_capability_snapshot,
+            )
 
-            if not load_capability_snapshot(bot_manager).enabled("cloud", "agent"):
-                raise PermissionError("云 API 能力当前已停用，无法执行审批动作")
+            snapshot = load_capability_snapshot(bot_manager)
+            scoped_snapshot = (
+                _scope_capability_snapshot_for_bot(snapshot, bot)
+                if bot is not None
+                else snapshot
+            )
+            if not scoped_snapshot.enabled("cloud", "agent"):
+                raise PermissionError(
+                    "当前智能体处于轻量对话模式或云 API 能力已停用，请先切回业务模式后再批准执行"
+                )
+            if bot is not None:
+                allowed = bot_allowed_services(bot)
+                if allowed is not None:
+                    record_svc = str(record.get("service") or "").strip().lower()
+                    if record_svc and record_svc not in allowed:
+                        raise PermissionError(
+                            f"当前智能体能力范围限定为 {list(allowed)}，无法执行 '{record_svc}' 服务的挂起审批；请先切回对应模式或全量模式"
+                        )
 
     payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
     env_id = str(record.get("environment_id") or "")
@@ -747,18 +767,24 @@ def execute_approved_cloud_action(
         if not policy_decision.allowed:
             raise PermissionError(policy_decision.reason)
 
-    from core.config import load_config_for_env
+    from core.config import load_config, load_config_for_env
     from core.cloud_client import UniversalCloudClient
 
-    cfg = load_config_for_env(env_id or None)
+    is_openapi = getattr(api_meta, "protocol", "") == "openapi"
+    # OpenAPI 的环境归属独立存储在 openapi_services 中，由 openapi_env_pins +
+    # OpenApiServiceStore 做 fail-closed 校验，不查腾讯云全局环境配置。
+    cfg = load_config() if is_openapi else load_config_for_env(env_id or None)
     client = (
         cloud_client_factory(cfg)
         if cloud_client_factory is not None
         else UniversalCloudClient(config=cfg)
     )
     built_payload = api_meta.build_payload(payload)
+    oa_service_id = str(getattr(api_meta, "service_type", None) or record.get("service") or "").strip().lower()
+    pin_map = {oa_service_id: env_id} if is_openapi and env_id and oa_service_id else None
     try:
-        result = client.invoke_api(api_meta, built_payload)
+        with openapi_env_pins(pin_map):
+            result = client.invoke_api(api_meta, built_payload)
         with suppress(Exception):
             SqliteAuditStore(db_path).append(
                 action="agent.durable_approval.execute",

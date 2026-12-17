@@ -16,9 +16,9 @@ import pytest
 os.environ.setdefault("TC_STUDIO_APP_ENV", "development")
 os.environ.setdefault("TC_STUDIO_AUTH_ENABLED", "false")
 
-_XDIST_WORKER = os.environ.get("PYTEST_XDIST_WORKER")
-if _XDIST_WORKER:
-    _worker_root = tempfile.mkdtemp(prefix=f"tc_studio_{_XDIST_WORKER}_")
+_ISOLATED_WORKER = os.environ.get("PYTEST_XDIST_WORKER") or f"main_{os.getpid()}"
+if not os.environ.get("TC_STUDIO_SQLITE_PATH") and not os.environ.get("TC_STUDIO_DATABASE_URL"):
+    _worker_root = tempfile.mkdtemp(prefix=f"tc_studio_{_ISOLATED_WORKER}_")
     _worker_data = os.path.join(_worker_root, "data")
     _worker_storage = os.path.join(_worker_root, "storage")
     os.makedirs(_worker_data, exist_ok=True)

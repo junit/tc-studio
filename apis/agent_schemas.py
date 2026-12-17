@@ -1,6 +1,7 @@
 """Request models and input limits for agent HTTP routes."""
 
 import json
+import re
 from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -128,9 +129,24 @@ class FetchModelsPayload(BaseModel):
     api_key: Optional[str] = Field(default=None, max_length=MAX_MODEL_API_KEY_CHARS, description="API Key")
 
 
+_VALID_SERVICE_SCOPE_RE = re.compile(r"^(?:auto|none|all|[a-z][a-z0-9_-]{0,31})$")
+
+
+def _validate_service_scope(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    normalized = str(value).strip().lower()
+    if not normalized:
+        return None
+    if not _VALID_SERVICE_SCOPE_RE.fullmatch(normalized):
+        raise ValueError("service_scope 必须是 'auto'、'none'、'all' 或合法云服务标识")
+    return normalized
+
+
 class CreateBotPayload(BaseModel):
     name: str = Field(..., max_length=MAX_BOT_NAME_CHARS, description="智能体名称")
     goal: Optional[str] = Field(default="", max_length=MAX_BOT_GOAL_CHARS, description="职责与业务目标（希望智能体做什么）")
+    service_scope: Optional[str] = Field(default=None, max_length=32, description="能力范围：auto / none(轻量对话) / all(全量云接口) 或指定云服务")
     id: Optional[str] = Field(
         default=None,
         pattern=r"^[A-Za-z0-9_-]{1,64}$",
@@ -156,6 +172,11 @@ class CreateBotPayload(BaseModel):
             )
         return value
 
+    @field_validator("service_scope")
+    @classmethod
+    def check_service_scope(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_service_scope(value)
+
     @field_validator("model_override")
     @classmethod
     def bound_model_override(
@@ -180,6 +201,12 @@ class TransferBotOwnershipPayload(BaseModel):
 class GeneratePreviewPayload(BaseModel):
     name: str = Field(..., min_length=1, max_length=MAX_BOT_NAME_CHARS, description="智能体名称")
     goal: Optional[str] = Field(default="", max_length=MAX_BOT_GOAL_CHARS, description="职责与业务目标")
+    service_scope: Optional[str] = Field(default=None, max_length=32, description="能力范围：auto / none / all")
+
+    @field_validator("service_scope")
+    @classmethod
+    def check_service_scope(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_service_scope(value)
 
 
 class UpdateBotPayload(BaseModel):
@@ -187,7 +214,13 @@ class UpdateBotPayload(BaseModel):
     avatar: Optional[str] = Field(default=None, max_length=32)
     description: Optional[str] = Field(default=None, max_length=MAX_BOT_DESCRIPTION_CHARS)
     base_prompt: Optional[str] = Field(default=None, max_length=MAX_BOT_PROMPT_CHARS)
+    service_scope: Optional[str] = Field(default=None, max_length=32)
     model_override: Optional[Dict[str, Any]] = None
+
+    @field_validator("service_scope")
+    @classmethod
+    def check_service_scope(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_service_scope(value)
 
     @field_validator("model_override")
     @classmethod

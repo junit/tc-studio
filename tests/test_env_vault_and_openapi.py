@@ -43,7 +43,7 @@ def _setup_vault_env(monkeypatch, tmp_path: Path, master_key_bytes: bytes | None
     db_file = tmp_path / "vault.sqlite3"
     legacy_cfg = tmp_path / "legacy_config.json"
     monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
     monkeypatch.setenv("TC_STUDIO_ENV_STORE", "vault")
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(legacy_cfg))
     if master_key_bytes is not None:

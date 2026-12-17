@@ -239,9 +239,13 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     })
 
     const apiState = useApiStore.getState()
-    const matchedApi = apiState.apis.find((item) => item.api_id === taskToLoad.api_id)
-    if (matchedApi?.service_type && matchedApi.service_type !== apiState.activeServiceId) {
-      apiState.setActiveServiceId(matchedApi.service_type)
+    let matchedApi = apiState.apis.find((item) => item.api_id === taskToLoad.api_id)
+    if (!matchedApi && !apiState.allApisLoaded) {
+      const loadedAll = await apiState.ensureAllApisLoaded()
+      matchedApi = loadedAll.find((item) => item.api_id === taskToLoad.api_id)
+    }
+    if (matchedApi?.service_type && matchedApi.service_type !== useApiStore.getState().activeServiceId) {
+      useApiStore.getState().setActiveServiceId(matchedApi.service_type)
     }
 
     const batchStore = useBatchStore.getState()

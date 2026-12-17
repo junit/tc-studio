@@ -119,7 +119,7 @@ export const BatchCenter: React.FC = () => {
     stopBatch,
   } = useBatchStore()
 
-  const { apis, activeServiceId, showToast } = useApiStore()
+  const { apis, activeServiceId, showToast, loadingServiceApis } = useApiStore()
   const logContainerRef = useRef<HTMLDivElement>(null)
   const batchGroupRef = useGroupRef()
 
@@ -581,7 +581,11 @@ export const BatchCenter: React.FC = () => {
                         })()}
 
                         <span className="font-bold text-slate-800 dark:text-slate-200 truncate flex-1">
-                          {selectedApi ? getCleanApiName(selectedApi.name, selectedApi.command, selectedApi.action) : '请选择目标接口'}
+                          {selectedApi
+                            ? getCleanApiName(selectedApi.name, selectedApi.command, selectedApi.action)
+                            : loadingServiceApis[activeServiceId] && currentServiceApis.length === 0
+                            ? '正在按需加载接口...'
+                            : '请选择目标接口'}
                         </span>
 
                         <span className="font-mono text-[10px] text-slate-400 dark:text-slate-500 truncate hidden lg:inline max-w-[140px]">
@@ -651,7 +655,11 @@ export const BatchCenter: React.FC = () => {
 
                           {/* 接口搜索与过滤列表 */}
                           <div className="max-h-64 overflow-y-auto space-y-0.5 [scrollbar-width:thin]">
-                            {filteredApis.length === 0 ? (
+                            {loadingServiceApis[activeServiceId] && currentServiceApis.length === 0 ? (
+                              <div className="py-6 text-center text-xs text-blue-600 dark:text-blue-400 animate-pulse">
+                                正在按需加载该业务接口目录...
+                              </div>
+                            ) : filteredApis.length === 0 ? (
                               <div className="py-6 text-center text-xs text-slate-400 dark:text-slate-500">
                                 暂无匹配接口
                               </div>

@@ -44,7 +44,11 @@ def list_bots(user: CurrentUser = Depends(current_user)):
 @router.post("/bots/generate-preview")
 def generate_bot_preview(payload: GeneratePreviewPayload):
     """根据智能体名称与目标，智能预生成人设、图标与 ID"""
-    profile = agent_dependencies.bot_manager.generate_bot_profile(payload.name, payload.goal or "")
+    profile = agent_dependencies.bot_manager.generate_bot_profile(
+        payload.name,
+        payload.goal or "",
+        service_scope=payload.service_scope,
+    )
     return {"success": True, "profile": profile}
 
 
@@ -59,9 +63,15 @@ def create_bot(
     target_desc = payload.description
     target_prompt = payload.base_prompt
     target_suggested_prompts = payload.suggested_prompts
+    requested_scope = (payload.service_scope or "").strip().lower()
+    target_service_scope = requested_scope if requested_scope and requested_scope != "auto" else ""
 
-    if not target_id or not target_prompt or not target_avatar or not target_suggested_prompts:
-        profile = agent_dependencies.bot_manager.generate_bot_profile(payload.name, payload.goal or "")
+    if not target_id or not target_prompt or not target_avatar or not target_suggested_prompts or not target_service_scope:
+        profile = agent_dependencies.bot_manager.generate_bot_profile(
+            payload.name,
+            payload.goal or "",
+            service_scope=payload.service_scope,
+        )
         if not target_id:
             target_id = profile["id"]
         if not target_avatar:
@@ -72,6 +82,8 @@ def create_bot(
             target_prompt = profile["base_prompt"]
         if not target_suggested_prompts:
             target_suggested_prompts = profile.get("suggested_prompts", [])
+        if not target_service_scope:
+            target_service_scope = profile.get("service_scope") or "all"
 
     if not target_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(target_id)):
         raise HTTPException(
@@ -98,6 +110,7 @@ def create_bot(
                 description=target_desc or "",
                 base_prompt=target_prompt,
                 suggested_prompts=target_suggested_prompts,
+                service_scope=target_service_scope or "all",
                 model_override=payload.model_override,
                 owner_id=None if user.claims.get("mode") == "disabled" else user.subject,
                 issuer=user.issuer,
@@ -140,7 +153,48 @@ def _format_bot_response(bot):
             bot.name,
             bot.description,
             bot.base_prompt,
+            service_scope=bot.service_scope,
         )
+
+    from core.agent.capabilities import (
+        _scope_capability_snapshot_for_bot,
+        bot_allowed_services,
+        load_capability_snapshot,
+        normalize_bot_service_scope,
+    )
+    from core.registry import registry
+
+    scoped_snapshot = _scope_capability_snapshot_for_bot(
+        load_capability_snapshot(agent_dependencies.bot_manager),
+        bot,
+    )
+    norm_scope = normalize_bot_service_scope(bot)
+    allowed_svcs = bot_allowed_services(bot)
+    is_lite = norm_scope == "none"
+    visible_services = (
+        []
+        if is_lite
+        else (registry.get_services_summary(allowed_services=allowed_svcs).get("services") or [])
+    )
+    data["runtime_profile"] = {
+        "mode": "lightweight" if is_lite else ("scoped" if allowed_svcs is not None else "full"),
+        "service_scope": norm_scope,
+        "uses_sandbox": not is_lite,
+        "cloud_enabled": scoped_snapshot.enabled("cloud", "agent"),
+        "delegation_enabled": scoped_snapshot.enabled("delegation", "agent"),
+        "script_skills_enabled": scoped_snapshot.enabled("script_skills", "agent"),
+        "visible_services": [
+            {
+                "id": str(s.get("id") or ""),
+                "name": str(s.get("name") or s.get("id") or ""),
+                "short_name": str(s.get("short_name") or s.get("name") or ""),
+                "protocol": str(s.get("protocol") or ""),
+                "api_count": int(s.get("api_count", 0) or 0),
+            }
+            for s in visible_services
+        ],
+        "visible_apis_count": sum(int(s.get("api_count", 0) or 0) for s in visible_services),
+    }
 
     try:
         from core.agent.memory import memory_manager
@@ -156,8 +210,12 @@ def _format_bot_response(bot):
             or getattr(llm_config, "max_context_turns", None)
             or 25
         )
-        saved_state = agent_dependencies.agent_engine._get_sandbox(
-            agent_dependencies.agent_engine._sandbox_key(bot.id)
+        saved_state = (
+            {}
+            if is_lite
+            else agent_dependencies.agent_engine._get_sandbox(
+                agent_dependencies.agent_engine._sandbox_key(bot.id)
+            )
         )
         uploads_dir = agent_dependencies.bot_manager._uploads_dir(bot.id)
 
@@ -173,6 +231,7 @@ def _format_bot_response(bot):
             uploads_dir=uploads_dir,
             context_budget=effective_budget,
             max_context_turns=effective_turns,
+            capability_snapshot=scoped_snapshot,
             exclude_current_user=False,
             read_only=True,
         )
@@ -306,6 +365,10 @@ def update_bot(
         bot.description = payload.description
     if payload.base_prompt is not None:
         bot.base_prompt = payload.base_prompt
+    if payload.service_scope is not None and payload.service_scope != "auto":
+        if bot.readonly_definition and payload.service_scope != bot.service_scope:
+            raise HTTPException(status_code=400, detail="内置智能体能力域受系统保护，不可修改")
+        bot.service_scope = payload.service_scope
     if payload.model_override is not None:
         override_to_validate = dict(payload.model_override)
         raw_ov_key = str(override_to_validate.get("api_key") or "").strip()

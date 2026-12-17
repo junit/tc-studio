@@ -1249,3 +1249,155 @@ test('reloading with persisted suspended approvals renders interactive ConsentGa
   assert.ok(card, 'Durable approval loaded from /approvals must render in AgentPanel')
   assert.equal(card.props.approval.decision, 'suspended')
 })
+
+test('switching away from a streaming bot aborts its SSE/switch requests, flushes stale RAF safely, and loads the target running bot in parallel', async t => {
+  const panel = await mount(t, [original], {
+    defer: (url, list) =>
+      (url.endsWith('/history?limit=30') || url.endsWith('/active-run') || url.endsWith('/chat/stream'))
+      && list.some(c => c.url.includes('/bots/beta/')),
+  })
+
+  // 1. Start streaming on Bot A (default_assistant) with an un-flushed thought_chunk RAF.
+  const chatA = panel.send('Bot A slow thinking')
+  chatA.stream([
+    ['sync', { run: { run_id: 'run-alpha-1', status: 'running', stream_status: 'thinking', user_message: 'Bot A slow thinking' } }],
+    ['thought_chunk', { delta: 'ALPHA_STALE_THOUGHT' }],
+  ], true)
+  await nextTurn()
+
+  // 2. While Bot A is streaming, switch directly to Bot B (Synthetic Beta).
+  panel.switchBot('Synthetic Beta')
+  assert.equal(chatA.options.signal.aborted, true, 'Switching bot must abort the active SSE stream of Bot A')
+
+  // Both /history and /active-run for Bot B must be dispatched immediately in parallel (not sequentially).
+  const betaHistory = panel.calls.findLast(call => call.url === '/api/agent/bots/beta/history?limit=30')
+  const betaActiveRun = panel.calls.findLast(call => call.url === '/api/agent/bots/beta/active-run')
+  assert.ok(betaHistory, 'Bot B history fetch must start immediately')
+  assert.ok(betaActiveRun, 'Bot B active-run fetch must start in parallel with history')
+  assert.ok(betaHistory.options.signal, 'Bot B history fetch must carry switch AbortSignal')
+  assert.equal(betaHistory.options.signal, betaActiveRun.options.signal)
+
+  // Should display loading feedback instead of jumping straight into a dead blank welcome or Bot A messages.
+  assert.ok(!panel.content().some(text => String(text).includes('Original answer to preserve')))
+
+  // Tick once while Bot B initial load is still in flight; recovery must NOT cancel/restart Bot B loadBotHistory.
+  panel.tick()
+  assert.equal(panel.calls.filter(call => call.url === '/api/agent/bots/beta/history?limit=30').length, 1)
+
+  // Finish Bot B parallel history + active-run response (Bot B is also running in background).
+  betaHistory.respond({
+    history: [{ id: 'beta-u1', role: 'user', content: 'Bot B check', metadata: {} }],
+    total: 1,
+    has_more: false,
+  })
+  betaActiveRun.respond({
+    has_active_run: true,
+    run: {
+      run_id: 'run-beta-1',
+      bot_id: 'beta',
+      status: 'running',
+      stream_status: 'thinking',
+      user_message: 'Bot B check',
+      thought: 'BETA_OWN_THOUGHT',
+      content: '',
+      current_step: 1,
+    },
+  })
+  await panel.flush()
+
+  // Bot B attaches to its own SSE stream and displays its own run without any leaked Bot A state.
+  const streamB = panel.calls.findLast(call => call.url === '/api/agent/bots/beta/chat/stream')
+  assert.ok(streamB, 'Switching to a running target bot must attach to its /chat/stream')
+  streamB.stream([
+    ['chunk', { delta: 'BETA_FINAL_ANSWER' }],
+    ['done', { status: 'done', message_id: 'beta-a1' }],
+  ])
+  await panel.flush()
+
+  const betaTexts = panel.content().map(String)
+  assert.ok(betaTexts.some(text => text.includes('BETA_FINAL_ANSWER')))
+  assert.ok(!panel.elements().some(el => String(el.props?.thought || '').includes('ALPHA_STALE_THOUGHT')),
+    'Pending RAF thought_chunk from Bot A must never leak into Bot B')
+  assert.ok(panel.runs().some(run => String(run?.thought || '').includes('BETA_OWN_THOUGHT')),
+    'Bot B stream run must display its own thought')
+  assert.ok(panel.elements().some(el => el.type === 'h2' && JSON.stringify(el).includes('Synthetic Beta')),
+    'Header must reflect Bot B after switching')
+
+  // Switching away mid-flight cleanly aborts previous non-SSE switch fetches too.
+  panel.switchBot('Synthetic Alpha')
+  assert.equal(betaHistory.options.signal.aborted, true, 'Switching again must abort previous bot switch requests')
+})
+
+test('fetchActiveRuns polling does not stack concurrent in-flight /api/agent/active-runs requests', async t => {
+  const panel = await mount(t, [original], {
+    defer: (url, list) => url === '/api/agent/active-runs' && list.filter(c => c.url === '/api/agent/active-runs').length >= 3,
+  })
+  const baseline = panel.calls.filter(c => c.url === '/api/agent/active-runs').length
+  panel.tick()
+  assert.equal(panel.calls.filter(c => c.url === '/api/agent/active-runs').length, baseline + 1)
+  const pendingPoll = panel.calls.findLast(c => c.url === '/api/agent/active-runs')
+
+  // Additional interval ticks while pendingPoll is still in flight must NOT spawn stacked requests.
+  panel.tick()
+  panel.tick()
+  assert.equal(panel.calls.filter(c => c.url === '/api/agent/active-runs').length, baseline + 1)
+
+  pendingPoll.respond({ active_runs: {} })
+  await panel.flush()
+
+  // Once resolved, the next tick can poll normally again.
+  panel.tick()
+  assert.equal(panel.calls.filter(c => c.url === '/api/agent/active-runs').length, baseline + 2)
+})
+
+test('top bar quick mode switcher updates service_scope immediately without opening drawer', async t => {
+  const customBeta = { ...bots[1], readonly_definition: false, service_scope: 'all', permissions: { can_edit_definition: true } }
+  const panel = await mount(t, [original], {
+    response: (url, body) => (url === '/api/agent/bots/beta' ? { bot: customBeta } : body),
+  })
+
+  panel.switchBot('Synthetic Beta')
+  await panel.flush()
+
+  const switcher = panel.elements().find(el => el.type === 'select' && el.props['aria-label'] === '即时切换能力模式')
+  assert.ok(switcher, 'Header quick mode switcher must render for editable bots')
+  assert.equal(switcher.props.value, 'all')
+
+  let stopped = false
+  const switchPromise = switcher.props.onChange({
+    target: { value: 'none' },
+    stopPropagation: () => { stopped = true },
+  })
+  panel.render()
+
+  assert.equal(stopped, true, 'Switching mode must call stopPropagation so it does not toggle drawer')
+  const putCall = panel.calls.findLast(call => call.url === '/api/agent/bots/beta' && call.method === 'PUT')
+  assert.ok(putCall)
+  assert.equal(JSON.parse(putCall.options.body).service_scope, 'none')
+
+  putCall.respond({
+    success: true,
+    bot: {
+      ...customBeta,
+      service_scope: 'none',
+      runtime_profile: {
+        mode: 'lightweight',
+        service_scope: 'none',
+        uses_sandbox: false,
+        cloud_enabled: false,
+        delegation_enabled: false,
+        script_skills_enabled: false,
+        visible_services: [],
+        visible_apis_count: 0,
+      },
+    },
+  })
+  await switchPromise
+  await panel.flush()
+
+  const updatedSwitcher = panel.elements().find(el => el.type === 'select' && el.props['aria-label'] === '即时切换能力模式')
+  assert.equal(updatedSwitcher.props.value, 'none')
+  assert.ok(!panel.content().some(text => String(text).includes('支持自然语言协同')),
+    'Lightweight mode should hide the multi-agent delegation badge in header')
+  assert.ok(panel.toasts.some(item => String(item.message).includes('轻量对话模式')))
+})

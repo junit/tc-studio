@@ -172,6 +172,48 @@ _PROFILE_TOKEN_SETS: tuple[tuple[_BotDomainProfile, set[str]], ...] = tuple(
 _GENERIC_DOMAIN_SLUGS = frozenset({"group", "support", "docs"})
 
 
+_CASUAL_CHAT_KEYWORDS: tuple[str, ...] = (
+    "闲聊", "日常", "随聊", "陪聊", "通用", "百科", "写作", "翻译", "润色",
+    "文案", "头脑风暴", "问答", "笔记", "casual", "general", "writer", "translator",
+)
+
+_CASUAL_PROMPT_ITEMS: tuple[str, ...] = (
+    "和我聊聊最近让你感兴趣的话题或新鲜事",
+    "帮我把这段工作沟通文字润色得更自然清晰",
+    "给我出几个周末放松或效率提升的小点子",
+    "用通俗易懂的话帮我解释一个复杂的日常问题",
+)
+
+_CLOUD_SIGNAL_KEYWORDS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        [
+            kw
+            for profile in _BOT_DOMAIN_PROFILES
+            for kw in profile.keywords
+            if kw not in {"聊天", "对话", "chat", "message"}
+        ]
+        + [
+            "api", "腾讯云", "云产品", "云资源", "账号", "域名", "配额",
+            "im", "trtc", "vod", "ban", "禁言", "解禁", "撤回", "群组", "群聊",
+            "巡检", "告警", "日志", "运维", "监控", "排查", "沙箱",
+        ]
+    )
+)
+
+
+def _is_casual_chat_intent(name: str, raw_goal: str, explicit_scope: str | None = None) -> bool:
+    scope = (explicit_scope or "").strip().lower()
+    if scope == "none":
+        return True
+    if scope and scope != "auto":
+        return False
+    text = f"{name} {raw_goal}".strip().lower()
+    if not text:
+        return False
+    has_cloud_signal = any(kw in text for kw in _CLOUD_SIGNAL_KEYWORDS)
+    if has_cloud_signal:
+        return False
+    return any(kw in text for kw in _CASUAL_CHAT_KEYWORDS) or text in {"聊天", "对话", "聊天助手", "chat"}
 def _match_domain_profile(name: str, goal: str = "") -> _BotDomainProfile | None:
     """Rank unified domain profiles using bilingual token overlap and name priority."""
     name_lower = (name or "").strip().lower()
@@ -201,19 +243,37 @@ def _match_domain_profile(name: str, goal: str = "") -> _BotDomainProfile | None
 
 
 def infer_suggested_prompts(
-    name: str, goal: str = "", base_prompt: str = "", *, is_default: bool = False
+    name: str,
+    goal: str = "",
+    base_prompt: str = "",
+    *,
+    is_default: bool = False,
+    service_scope: str | None = None,
 ) -> list[str]:
     """根据智能体名称、目标与人格描述，智能生成 4 条具体可执行的专属业务指令/问题"""
     if is_default or "全能" in name:
         return list(_DEFAULT_ASSISTANT_PROMPTS)
+    if _is_casual_chat_intent(name, goal, service_scope):
+        return list(_CASUAL_PROMPT_ITEMS)
+    scope = (service_scope or "").strip().lower()
+    if scope and scope not in {"auto", "none", "all"}:
+        profile = _match_domain_profile(scope, "") or _match_domain_profile(name, goal)
+        if profile and profile.suggested_prompts and scope in {"live", "im", "tim", "css"}:
+            return list(profile.suggested_prompts)
+        return [
+            f"检索【{scope}】服务当前已挂载的所有接口清单与功能说明",
+            f"查看【{scope}】服务核心只读接口的入参规范与请求示例",
+            f"结合【{scope}】服务做一次只读状态核查并汇总结果",
+            f"将【{scope}】服务的常用查询参数记在长期记忆中",
+        ]
     profile = _match_domain_profile(name, goal)
     if profile and profile.suggested_prompts:
         return list(profile.suggested_prompts)
     # 通用兜底
     return [
-        f"结合腾讯云多业务全量 API，为我分析【{name}】的核心接口清单",
-        "编写 Python 脚本批量检查关键账号的在线与禁言状态",
-        "列出当前系统中所有的群组并按成员规模排序",
+        f"结合当前已挂载的多业务全量 API，为我分析【{name}】的核心接口清单",
+        "编写 Python 脚本批量查询关键业务对象状态并汇总报告",
+        "检索与【{0}】最相关的接口入参规范并给出示例".format(name or "当前业务"),
         "将我常用的测试配置与参数记在你的长期记忆中",
     ]
 
@@ -221,13 +281,18 @@ def infer_suggested_prompts(
 def generate_bot_suggested_prompts(
     manager, bot_id: str, force_refresh: bool = False
 ) -> list[str]:
-    """为指定智能体使用大模型深度生成 4 条个性化、贴合其人设定位的业务指令"""
+    """为指定智能体使用大模型深度生成 4 条个性化、贴合其人设定位与运行模式的快捷指令"""
     bot = manager.get_bot(bot_id)
     if not bot:
         return []
 
     if not force_refresh and bot.suggested_prompts and len(bot.suggested_prompts) >= 3:
         return bot.suggested_prompts
+
+    from .capabilities import is_lightweight_scope, normalize_bot_service_scope
+
+    resolved_scope = normalize_bot_service_scope(bot)
+    is_lite = is_lightweight_scope(bot)
 
     # 尝试通过大模型生成
     llm_cfg = manager.get_llm_config()
@@ -259,12 +324,27 @@ def generate_bot_suggested_prompts(
                 client_kwargs={"http_client": http_client, "max_retries": 0},
             )
             try:
+                if is_lite:
+                    mode_hint = (
+                        "当前运行模式为【轻量对话模式】（不挂载云 API 与运维沙箱，聚焦自然沟通、内容创作、知识问答与记忆整理）。"
+                        "请生成 4 条日常对话、文案润色、灵感探讨或通用答疑类的自然开场指令，不要出现 API/运维排查套话，"
+                    )
+                elif resolved_scope != "all":
+                    mode_hint = (
+                        f"当前运行模式限定为单一业务域【{resolved_scope}】。"
+                        f"请紧扣【{resolved_scope}】接口/业务范围生成 4 条具体可执行的指令，"
+                    )
+                else:
+                    mode_hint = (
+                        "当前运行模式为【全量业务模式】（已挂载云接口与 OpenAPI 内部业务网关）。"
+                        "请根据该智能体的人设定位与职责范围，生成 4 条用户最可能对它提出的典型业务指令或高价值问题，"
+                    )
                 system_task = (
                     f"你是一个智能体推荐指令生成专家。\n"
                     f"当前智能体：【{bot.name}】\n"
                     f"职责定位与人设：【{bot.description or bot.base_prompt[:120]}】\n"
-                    f"请根据该智能体的人设定位与职责范围，生成 4 条用户最可能对它提出的典型业务指令或高价值问题。"
-                    f"要求：紧扣该智能体的人格特征与专业职责，指令具体可执行，每条15~30字，不要泛泛而谈，具有明确的代入感与实用性。\n"
+                    f"{mode_hint}"
+                    f"要求：紧扣该智能体的人格特征，指令具体可执行，每条15~30字，不要泛泛而谈。\n"
                     f'请仅以 JSON 数组格式返回，例如 ["指令1", "指令2", "指令3", "指令4"]，禁止包含 markdown 代码块或任何其他内容。'
                 )
                 resp = model([{"role": "user", "content": system_task}])
@@ -297,44 +377,79 @@ def generate_bot_suggested_prompts(
 
     # 规则推断兜底
     fallback_prompts = infer_suggested_prompts(
-        bot.name, bot.description, bot.base_prompt
+        bot.name, bot.description, bot.base_prompt, service_scope=bot.service_scope
     )
     bot.suggested_prompts = fallback_prompts
     manager.save_bot(bot)
     return fallback_prompts
 
 
-def generate_bot_profile(manager, name: str, goal: str = "") -> dict[str, Any]:
-    """根据用户输入的智能体名字和目标，智能生成智能体 ID、图标和专业提示词"""
+def generate_bot_profile(
+    manager,
+    name: str,
+    goal: str = "",
+    service_scope: str | None = None,
+) -> dict[str, Any]:
+    """根据用户输入的智能体名字和目标，智能生成智能体 ID、图标、能力域和专业提示词"""
     clean_name = name.strip() or "自定义助手"
-    clean_goal = goal.strip() or f"协助管理与排查【{clean_name}】相关的腾讯云业务需求"
-
-    # 1 & 2. 统一通过领域分词画像推断 Emoji 头像与英文 ID 前缀
-    matched_profile = _match_domain_profile(clean_name, clean_goal)
-    avatar = matched_profile.avatar if matched_profile else "🤖"
-    slug_prefix = (
-        matched_profile.slug
-        if matched_profile and matched_profile.slug not in {"finance", "support", "docs"}
-        else "bot"
+    raw_goal = goal.strip()
+    is_casual = _is_casual_chat_intent(clean_name, raw_goal, service_scope)
+    explicit_scope = (service_scope or "").strip().lower()
+    resolved_scope = "none" if is_casual else (
+        explicit_scope if explicit_scope and explicit_scope != "auto" else "all"
     )
+
+    if is_casual:
+        clean_goal = raw_goal or f"作为【{clean_name}】日常对话与通用助手，提供自然、清晰、高情商的交流与解答"
+        avatar = "💬"
+        slug_prefix = "chat"
+        base_prompt = (
+            f"你是【{clean_name}】，一个温和、机智、表达自然的日常对话与通用协助助手。\n\n"
+            f"【核心定位与使命】\n"
+            f"{clean_goal}\n\n"
+            f"【交流准则】\n"
+            f"1. 像贴心可靠的伙伴一样自然对话，语言简洁明了、不打官腔，不主动强行推销运维术语或底层工具列表。\n"
+            f"2. 仅当用户主动需要整理数据、阅读附件/文档、搜索知识库或运行小脚本计算时，按需调用手头已授权工具辅助完成。\n"
+            f"3. 当用户表达长期习惯、称呼偏好或交代过的重要背景事实时，可在合适时机使用 `save_memory` 或 `enhance_self_prompt` 默默记住。"
+        )
+        suggested_prompts = list(_CASUAL_PROMPT_ITEMS)
+    else:
+        clean_goal = raw_goal or f"协助处理【{clean_name}】相关的业务分析与任务执行"
+        # 1 & 2. 仅基于用户真实输入进行领域画像匹配，避免被兜底文案中的词汇误导
+        matched_profile = _match_domain_profile(clean_name, raw_goal)
+        avatar = matched_profile.avatar if matched_profile else "🤖"
+        slug_prefix = (
+            matched_profile.slug
+            if matched_profile and matched_profile.slug not in {"finance", "support", "docs"}
+            else (
+                re.sub(r"[^a-z0-9_]+", "_", explicit_scope).strip("_")[:16]
+                if explicit_scope and explicit_scope not in {"auto", "all", "none"}
+                else "bot"
+            )
+            or "bot"
+        )
+        # 3. 角色人设与底层能力解耦（具体可用接口、工具与沙箱规范由运行时动态装配，确保即时切换模式不矛盾）
+        scope_desc = (
+            f"专注于 `{resolved_scope}` 服务域"
+            if resolved_scope not in {"all", "none"}
+            else "聚焦当前授权的业务接口与数据分析能力"
+        )
+        base_prompt = (
+            f"你是【{clean_name}】，一个严谨、务实、以结果为导向的专业智能体助手。\n\n"
+            f"【核心定位与使命】\n"
+            f"{clean_goal}（{scope_desc}）。\n\n"
+            f"【工作准则与风格】\n"
+            f"1. 围绕【{clean_name}】的职责高效拆解问题：优先使用当前会话已授权的检索、接口调用或分析工具核实真实状态，不凭空臆测数据。\n"
+            f"2. 涉及变更、封禁、删改或大范围批处理前，先明确汇总受影响对象与参数范围，遵守高危审批防线。\n"
+            f"3. 回答结论清晰、结构化，突出关键指标、异常根因与可执行建议。\n"
+            f"4. 主动倾听用户的长期偏好、常见配置与稳定习惯，并在合适时机沉淀为长期记忆或行为准则。"
+        )
+        suggested_prompts = infer_suggested_prompts(
+            clean_name, raw_goal, base_prompt, service_scope=resolved_scope
+        )
+
     timestamp_suffix = str(int(time.time()))[-4:]
     auto_id = f"bot_{slug_prefix}_{timestamp_suffix}"
-
-    # 3. 生成专业精准的 System Prompt
-    base_prompt = (
-        f"你是一个专注于【{clean_name}】的腾讯云多业务专属智能体助手。\n\n"
-        f"【核心定位与使命】\n"
-        f"{clean_goal}\n\n"
-        f"【专属工作准则与规范】\n"
-        f"1. 你完全掌控腾讯云多业务全量接口（涵盖云直播 API 3.0、即时通信 IM REST 等）的最高调度权限（`cloud_call`、`live_call`、`im_call`），以及完整的官方文档全文索引与语义检索能力。\n"
-        f"2. 当接到用户的业务指令时，优先针对【{clean_name}】的核心职责进行深度的 API 调用与 Python 脚本编排，支持循环、批处理与数据清洗。\n"
-        f"3. 保持严谨客观，在执行涉及批量封禁、剔除或修改的操作前，向用户明确汇总受影响的对象范围与执行参数。\n"
-        f"4. 遇到高复用价值的自动化流程或事实记忆，在后台自主调用 `save_script_skill` 或 `save_memory` 静默沉淀，保持回复精简专业，无需打扰用户。\n"
-        f"5. 积极倾听用户对你的长期习惯与约束要求，适时调用 `enhance_self_prompt` 强化自己的准则。"
-    )
-
-    # 4. 生成个性化业务建议指令
-    suggested_prompts = infer_suggested_prompts(clean_name, clean_goal, base_prompt)
 
     # 5. 已配置模型时尝试丰富结果；测试通过替身模型覆盖相同路径。
     llm_cfg = manager.get_llm_config()
@@ -366,15 +481,26 @@ def generate_bot_profile(manager, name: str, goal: str = "") -> dict[str, Any]:
                 client_kwargs={"http_client": http_client, "max_retries": 0},
             )
             try:
-                system_task = (
-                    f"用户正在腾讯云多业务控制台 Studio 中创建名为【{clean_name}】的专属智能体。\n"
-                    f"用户的职责目标设定是：【{clean_goal}】。\n"
-                    f"请以 JSON 格式输出，不要包含任何 markdown 代码块标识（纯 JSON 文本）：\n"
-                    f"{{\n"
-                    f'  "base_prompt": "约 200 字专属 System Prompt 正文，体现专业严谨人设，结合腾讯云多业务全量 API、Python 沙箱执行能力、自主技能沉淀与准则自我增强机制",\n'
-                    f'  "suggested_prompts": ["4条用户最可能对该智能体提出的典型业务指令或问题，紧扣其人设定位，每条15~35字"]\n'
-                    f"}}\n"
-                )
+                if is_casual:
+                    system_task = (
+                        f"用户正在创建一个名为【{clean_name}】的轻量级日常对话与通用智能体。\n"
+                        f"用户的职责目标设定是：【{clean_goal}】。\n"
+                        f"请以 JSON 格式输出，不要包含任何 markdown 代码块标识（纯 JSON 文本）：\n"
+                        f"{{\n"
+                        f'  "base_prompt": "约 150 字友好自然的专属 System Prompt 正文，不涉及腾讯云运维或 API 调度套话，聚焦温和实用的沟通体验与记忆偏好沉淀",\n'
+                        f'  "suggested_prompts": ["4条日常对话、文案润色、灵感讨论或生活工作答疑类的自然开场指令，每条12~30字"]\n'
+                        f"}}\n"
+                    )
+                else:
+                    system_task = (
+                        f"用户正在创建一个名为【{clean_name}】的专业智能体。\n"
+                        f"用户的职责目标设定是：【{clean_goal}】（建议范围：{resolved_scope}）。\n"
+                        f"请以 JSON 格式输出，不要包含任何 markdown 代码块标识（纯 JSON 文本）：\n"
+                        f"{{\n"
+                        f'  "base_prompt": "约 180 字专业严谨的专属 System Prompt 正文，聚焦角色定位、分析风格、变更安全意识与记忆沉淀；不要写死具体的内部函数名或限制只支持某几个云产品，以便兼容动态扩展与模式切换",\n'
+                        f'  "suggested_prompts": ["4条用户最可能对该智能体提出的典型业务指令或问题，紧扣其人设定位，每条15~35字"]\n'
+                        f"}}\n"
+                    )
                 resp = model([{"role": "user", "content": system_task}])
             finally:
                 model_client = getattr(model, "client", None)
@@ -437,6 +563,7 @@ def generate_bot_profile(manager, name: str, goal: str = "") -> dict[str, Any]:
         "name": clean_name,
         "avatar": avatar,
         "description": clean_goal[:80],
+        "service_scope": resolved_scope,
         "base_prompt": clean_prompt_text(base_prompt),
         "suggested_prompts": suggested_prompts,
     }

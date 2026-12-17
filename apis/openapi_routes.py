@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from core.auth import CurrentUser, require_admin, require_operator
@@ -14,6 +14,7 @@ from core.openapi_importer import (
     fetch_openapi_spec,
     parse_spec_text,
     slugify_service_id,
+    validate_base_url,
 )
 from core.openapi_store import OpenApiServiceStore
 from core.persistence import SqliteAuditStore
@@ -39,6 +40,10 @@ class OpenApiImportRequest(BaseModel):
     auth_type: Literal["none", "bearer", "api_key", "basic", "headers"] = "none"
     auth_config: dict[str, Any] = Field(default_factory=dict)
     auth_secrets: dict[str, Any] = Field(default_factory=dict)
+    business_group: str = Field(default="", max_length=32)
+    tags: list[str] = Field(default_factory=list)
+    env_name: str = Field(default="", max_length=32)
+    env_tag: str = Field(default="PROD", max_length=12)
 
 
 class OpenApiSyncRequest(BaseModel):
@@ -51,6 +56,28 @@ class OpenApiSyncRequest(BaseModel):
 class OpenApiRiskUpdateRequest(BaseModel):
     api_id: str = Field(..., min_length=1)
     access_level: Literal["read", "write", "high_risk"]
+
+
+class OpenApiMetadataPatchRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    business_group: str | None = Field(default=None, max_length=32)
+    tags: list[str] | None = None
+
+
+class OpenApiEnvironmentUpsertRequest(BaseModel):
+    env_id: str = Field(default="", max_length=32)
+    name: str = Field(..., min_length=1, max_length=32)
+    tag: str = Field(default="PROD", max_length=12)
+    base_url: str = Field(..., min_length=1)
+    auth_type: Literal["none", "bearer", "api_key", "basic", "headers"] = "none"
+    auth_config: dict[str, Any] = Field(default_factory=dict)
+    auth_secrets: dict[str, Any] | None = None
+    activate: bool = False
+
+
+class OpenApiTestRequest(BaseModel):
+    env_id: str | None = None
 
 
 def _resolve_doc_and_candidate_id(
@@ -207,6 +234,12 @@ def import_openapi_service(
             spec_hash=built["spec_hash"],
             catalog=built["endpoints"],
             risk_overrides=(existing or {}).get("risk_overrides"),
+            # 重新导入已有服务时，未显式填写的分组/标签/环境标识不得覆盖已有配置
+            # （清空分组/标签请使用 PATCH，环境改名/改标识请使用 environments 接口）
+            business_group=req.business_group or None,
+            tags=req.tags or None,
+            env_name=(req.env_name or None) if existing is None else None,
+            env_tag=(req.env_tag or None) if existing is None else None,
         )
     except HTTPException:
         raise
@@ -326,6 +359,143 @@ def update_openapi_endpoint_risk(
     return {"status": "success", "data": updated}
 
 
+@router.patch("/services/{service_id}")
+def update_openapi_service_metadata(
+    service_id: str,
+    req: OpenApiMetadataPatchRequest,
+    user: CurrentUser = Depends(require_admin),
+):
+    """Update business grouping, tags, name, or description of an OpenAPI service."""
+    store = OpenApiServiceStore()
+    try:
+        updated = store.update_service_metadata(
+            service_id,
+            name=req.name,
+            description=req.description,
+            business_group=req.business_group,
+            tags=req.tags,
+            scope=user.auth_scope,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    _audit_store.append(
+        action="openapi_service_metadata_updated",
+        resource_type="openapi_service",
+        resource_id=updated["service_id"],
+        actor_subject=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        metadata={
+            "business_group": updated.get("business_group", ""),
+            "tags": updated.get("tags", []),
+        },
+    )
+    return {"status": "success", "data": updated}
+
+
+@router.post("/services/{service_id}/environments")
+def upsert_openapi_service_environment(
+    service_id: str,
+    req: OpenApiEnvironmentUpsertRequest,
+    user: CurrentUser = Depends(require_admin),
+):
+    """Create or update one environment (base_url + encrypted credentials) on an OpenAPI service."""
+    store = OpenApiServiceStore()
+    try:
+        clean_base_url = validate_base_url(req.base_url)
+        updated = store.upsert_environment(
+            service_id,
+            env_id=req.env_id or None,
+            name=req.name,
+            tag=req.tag,
+            base_url=clean_base_url,
+            auth_type=req.auth_type,
+            auth_config=req.auth_config,
+            auth_secrets=req.auth_secrets,
+            activate=req.activate,
+            scope=user.auth_scope,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    _audit_store.append(
+        action="openapi_env_upserted",
+        resource_type="openapi_service",
+        resource_id=updated["service_id"],
+        actor_subject=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        metadata={
+            "env_id": req.env_id or req.tag.lower(),
+            "base_url": clean_base_url,
+            "activate": req.activate,
+        },
+    )
+    return {"status": "success", "data": updated}
+
+
+@router.post("/services/{service_id}/environments/{env_id}/activate")
+def activate_openapi_service_environment(
+    service_id: str,
+    env_id: str,
+    user: CurrentUser = Depends(require_admin),
+):
+    """Switch the active runtime environment for an OpenAPI service."""
+    store = OpenApiServiceStore()
+    try:
+        updated = store.switch_environment(service_id, env_id, scope=user.auth_scope)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    _audit_store.append(
+        action="openapi_env_activated",
+        resource_type="openapi_service",
+        resource_id=updated["service_id"],
+        actor_subject=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        metadata={
+            "active_env_id": updated.get("active_env_id", ""),
+            "base_url": updated.get("base_url", ""),
+        },
+    )
+    return {"status": "success", "data": updated}
+
+
+@router.delete("/services/{service_id}/environments/{env_id}")
+def delete_openapi_service_environment(
+    service_id: str,
+    env_id: str,
+    user: CurrentUser = Depends(require_admin),
+):
+    """Delete one non-last environment from an OpenAPI service."""
+    store = OpenApiServiceStore()
+    try:
+        updated = store.delete_environment(service_id, env_id, scope=user.auth_scope)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    _audit_store.append(
+        action="openapi_env_deleted",
+        resource_type="openapi_service",
+        resource_id=updated["service_id"],
+        actor_subject=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        metadata={"deleted_env_id": env_id, "active_env_id": updated.get("active_env_id", "")},
+    )
+    return {"status": "success", "data": updated}
+
+
 @router.delete("/services/{service_id}")
 def delete_openapi_service(
     service_id: str,
@@ -349,11 +519,13 @@ def delete_openapi_service(
 @router.post("/services/{service_id}/test")
 def test_openapi_service(
     service_id: str,
+    req: OpenApiTestRequest | None = Body(default=None),
     _user: CurrentUser = Depends(require_admin),
 ):
-    """Run an SSRF-guarded HTTP connectivity check against the imported OpenAPI service."""
+    """Run an SSRF-guarded HTTP connectivity check against the active or specified environment."""
+    target_env_id = req.env_id if req is not None else None
     try:
-        res = OpenApiClient().test_connection(service_id)
+        res = OpenApiClient().test_connection(service_id, env_id=target_env_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     is_ok = res.get("ActionStatus") == "OK"
@@ -362,6 +534,8 @@ def test_openapi_service(
         "is_ok": is_ok,
         "cost_ms": res.get("_cost_ms", 0),
         "http_status": res.get("HttpStatus"),
+        "env_id": res.get("env_id"),
+        "env_name": res.get("env_name"),
         "message": res.get("ErrorInfo", ""),
         "response": res,
     }

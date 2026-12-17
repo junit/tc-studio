@@ -37,6 +37,14 @@ interface ApiItemProps {
   onSetBatchTarget: (e: React.MouseEvent, api: ApiMeta) => void
 }
 
+const METHOD_BADGE_STYLES: Record<string, string> = {
+  GET: 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800',
+  POST: 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200/80 dark:border-slate-750 group-hover:text-blue-600 dark:group-hover:text-blue-400 group-hover:border-blue-300 dark:group-hover:border-blue-700/60',
+  PUT: 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800',
+  PATCH: 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800',
+  DELETE: 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800',
+}
+
 const ApiItem: React.FC<ApiItemProps> = ({
   api,
   isActive,
@@ -45,6 +53,10 @@ const ApiItem: React.FC<ApiItemProps> = ({
   onSetBatchTarget,
 }) => {
   const displayName = getCleanApiName(api.name, api.command, api.action)
+  const httpMethod = (api.http_method || 'POST').toUpperCase()
+  const methodBadgeClass = isActive
+    ? 'bg-blue-600 text-white shadow-2xs font-bold border-blue-600'
+    : METHOD_BADGE_STYLES[httpMethod] || METHOD_BADGE_STYLES.POST
 
   return (
     <div
@@ -58,13 +70,9 @@ const ApiItem: React.FC<ApiItemProps> = ({
       <div className="min-w-0 flex-1 pr-1.5">
         <div className="flex items-center gap-1.5 mb-0.5">
           <span
-            className={`font-mono text-[9px] font-semibold px-1.5 py-0.2 rounded shrink-0 transition-colors ${
-              isActive
-                ? 'bg-blue-600 text-white shadow-2xs font-bold'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200/80 dark:border-slate-750 group-hover:text-blue-600 dark:group-hover:text-blue-400 group-hover:border-blue-300 dark:group-hover:border-blue-700/60'
-            }`}
+            className={`font-mono text-[9px] font-semibold px-1.5 py-0.2 rounded shrink-0 border transition-colors ${methodBadgeClass}`}
           >
-            POST
+            {httpMethod}
           </span>
           <span className="text-xs truncate leading-snug">{displayName}</span>
         </div>
@@ -250,6 +258,7 @@ export const ApiTreePanel: React.FC<ApiTreePanelProps> = ({ onNavigateToBatch, o
     expandAll,
     collapseAll,
     cloudServices,
+    loadingServiceApis,
   } = useApiStore()
 
   const availableServices = (cloudServices && cloudServices.length > 0) ? cloudServices : CLOUD_SERVICES
@@ -475,7 +484,14 @@ export const ApiTreePanel: React.FC<ApiTreePanelProps> = ({ onNavigateToBatch, o
 
       {/* 多级树型结构主体 */}
       <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
-        {treeRoots.length === 0 ? (
+        {loadingServiceApis[activeServiceId] && currentServiceApis.length === 0 ? (
+          <div className="flex flex-col items-center justify-center p-8 text-center text-slate-400 dark:text-slate-500">
+            <Code2 className="h-7 w-7 mb-2 stroke-1 text-blue-400 animate-pulse" />
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+              正在按需加载 {currentService.name} 接口目录...
+            </p>
+          </div>
+        ) : treeRoots.length === 0 ? (
           <div className="flex flex-col items-center justify-center p-8 text-center text-slate-400 dark:text-slate-500">
             <Code2 className="h-8 w-8 mb-2 stroke-1 text-slate-300 dark:text-slate-700" />
             <p className="text-xs font-semibold text-slate-600 dark:text-slate-400">

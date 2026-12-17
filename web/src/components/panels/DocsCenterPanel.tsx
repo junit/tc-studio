@@ -23,6 +23,8 @@ import {
   ChevronDown,
   Folder,
   FolderOpen,
+  Globe,
+  Settings,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -57,16 +59,21 @@ interface DocSyncStatus {
 
 interface DocsCenterPanelProps {
   onNavigateToSandbox?: (api: ApiMeta) => void
+  onNavigateToSettings?: () => void
 }
 
-export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSandbox }) => {
-  const { apis, openTab, showToast, fetchApis, activeServiceId, cloudServices } = useApiStore()
+export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
+  onNavigateToSandbox,
+  onNavigateToSettings,
+}) => {
+  const { apis, openTab, showToast, fetchApis, fetchServices, activeServiceId, cloudServices } = useApiStore()
   const availableServices = (cloudServices && cloudServices.length > 0) ? cloudServices : CLOUD_SERVICES
 
   // 严格按当前选中的服务筛选 (由后端 SSoT 动态服务集自适应)
   const currentService = useMemo(() => {
     return availableServices.find((s) => s.id === activeServiceId) || availableServices[0]
   }, [availableServices, activeServiceId])
+  const isOpenApiService = currentService.protocol === 'openapi'
 
   const currentServiceApis = useMemo(() => {
     return apis.filter((a) => (a.service_type || 'im') === activeServiceId)
@@ -86,6 +93,7 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
   const [isDrawerMaximized, setIsDrawerMaximized] = useState(false)
   const [docViewMode, setDocViewMode] = useState<'apis' | 'common_specs'>('apis')
   const [isSyncMenuOpen, setIsSyncMenuOpen] = useState(false)
+  const [isSyncingOpenApi, setIsSyncingOpenApi] = useState(false)
   const syncMenuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -154,15 +162,79 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
 
   // 监听当前激活服务切换：重置分类与选中项，并重新获取该服务的文档统计
   useEffect(() => {
-    fetchSummary(activeServiceId)
     setSelectedLevel1('all')
     setSelectedLevel2('all')
     setSelectedLevel3('all')
     setSelectedApiIds(new Set())
+    if (isOpenApiService) {
+      setDocViewMode('apis')
+      summaryControllerRef.current?.abort()
+      setSummary(null)
+      return
+    }
+    fetchSummary(activeServiceId)
     if (currentService.protocol !== 'api3') {
       setDocViewMode('apis')
     }
-  }, [activeServiceId, currentService])
+  }, [activeServiceId, currentService, isOpenApiService])
+
+  const openApiStats = useMemo(() => {
+    let readCount = 0
+    let writeCount = 0
+    let highRiskCount = 0
+    currentServiceApis.forEach((api) => {
+      const level = (api.access_level || '').toLowerCase()
+      if (level === 'high_risk' || api.is_high_risk) {
+        highRiskCount += 1
+      } else if (level === 'read') {
+        readCount += 1
+      } else {
+        writeCount += 1
+      }
+    })
+    return {
+      total: currentServiceApis.length,
+      readCount,
+      writeCount,
+      highRiskCount,
+    }
+  }, [currentServiceApis])
+
+  const handleSyncOpenApiSpec = async () => {
+    if (isSyncingOpenApi) return
+    if (!currentService.docUrl) {
+      showToast({
+        type: 'info',
+        message: '该服务通过本地文件导入，请前往「环境配置」上传新文档更新。',
+        actionLabel: '前往配置',
+        onAction: onNavigateToSettings,
+      }, 5000)
+      return
+    }
+    setIsSyncingOpenApi(true)
+    try {
+      const res = await fetch(`/api/openapi/services/${encodeURIComponent(currentService.id)}/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        showToast({ type: 'error', message: data.detail || 'OpenAPI Spec 同步失败' }, 4000)
+        return
+      }
+      await Promise.all([fetchServices(), fetchApis()])
+      const diff = data.diff || {}
+      showToast({
+        type: 'success',
+        message: `${currentService.name} Spec 同步完成：新增 ${diff.added ?? 0} / 更新 ${diff.updated ?? 0}，保留高危标记 ${diff.preserved_high_risk ?? 0} 条`,
+      }, 4500)
+    } catch (e: any) {
+      showToast({ type: 'error', message: e?.message || 'OpenAPI Spec 同步失败' }, 4000)
+    } finally {
+      setIsSyncingOpenApi(false)
+    }
+  }
 
   useEffect(() => {
     mountedRef.current = true
@@ -570,9 +642,21 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
     <div className="flex h-full w-full flex-col bg-slate-50 dark:bg-slate-950 overflow-hidden relative">
       {/* 文档中心紧凑功能工具条 (Toolbar Strip: 标称 42px，无多余 Logo 与大横幅堆叠) */}
       <div className="shrink-0 px-4 sm:px-6 py-1.5 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 shadow-2xs flex flex-wrap items-center justify-between gap-3 select-none min-h-[42px]">
-        {/* 左侧：规范中心与接口文档库视图切换器 (API 3.0) 或 模块状态标识 */}
+        {/* 左侧：规范中心与接口文档库视图切换器 (API 3.0) 或 OpenAPI / REST 状态标识 */}
         <div className="flex items-center gap-2.5 min-w-0">
-          {currentService.protocol === 'api3' ? (
+          {isOpenApiService ? (
+            <div className="flex items-center gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 font-semibold border border-purple-200/80 dark:border-purple-800">
+                <Globe className="h-3.5 w-3.5" />
+                <span>OpenAPI 3.0 内部接口文档库 ({currentServiceApis.length})</span>
+              </span>
+              {currentService.baseUrl && (
+                <span className="hidden md:inline font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-xs" title={currentService.baseUrl}>
+                  {currentService.baseUrl}
+                </span>
+              )}
+            </div>
+          ) : currentService.protocol === 'api3' ? (
             <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200/90 dark:border-slate-700 text-xs font-semibold">
               <button
                 onClick={() => setDocViewMode('apis')}
@@ -612,7 +696,31 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
 
         {/* 右侧：针对当前激活视图的专属操作工具栏 (Contextual Actions) */}
         <div className="flex items-center gap-2 shrink-0">
-          {docViewMode === 'apis' ? (
+          {isOpenApiService ? (
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                onClick={() => void handleSyncOpenApiSpec()}
+                disabled={isSyncingOpenApi}
+                className="h-8 text-xs bg-purple-600 hover:bg-purple-500 text-white font-semibold gap-1.5 cursor-pointer"
+                title={currentService.docUrl ? `从 ${currentService.docUrl} 同步最新 OpenAPI 定义` : '前往配置页更新 Spec 文件'}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isSyncingOpenApi ? 'animate-spin' : ''}`} />
+                <span>{isSyncingOpenApi ? '同步中...' : '同步 OpenAPI Spec'}</span>
+              </Button>
+              {onNavigateToSettings && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={onNavigateToSettings}
+                  className="h-8 text-xs border-slate-200 dark:border-slate-750 text-slate-700 dark:text-slate-200 gap-1.5 cursor-pointer"
+                >
+                  <Settings className="h-3.5 w-3.5 text-purple-600 dark:text-purple-400" />
+                  <span>管理服务与风控</span>
+                </Button>
+              )}
+            </div>
+          ) : docViewMode === 'apis' ? (
             <div className="flex items-center gap-2">
               {/* 数据源模式选择器 */}
               <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-800 border border-slate-200/90 dark:border-slate-700 rounded-lg px-2.5 h-8 text-xs">
@@ -730,6 +838,42 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
         <>
           {/* 指标卡片与实时同步进度区域 */}
       <div className="shrink-0 px-3 sm:px-6 py-2 bg-slate-50/70 dark:bg-slate-950/70 border-b border-slate-200/60 dark:border-slate-800/60 space-y-2">
+        {isOpenApiService ? (
+        <div className="flex overflow-x-auto gap-2 pb-1 scrollbar-none sm:grid sm:grid-cols-2 lg:grid-cols-4">
+          <div className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-2xs flex items-center justify-between min-w-[190px] sm:min-w-0 flex-1 shrink-0">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+              {currentService.name} 接口总数
+            </span>
+            <div className="flex items-baseline gap-1 font-mono font-bold text-slate-900 dark:text-slate-100 text-sm">
+              <span>{openApiStats.total}</span>
+              <span className="text-[10px] text-slate-400 font-normal">个端点</span>
+            </div>
+          </div>
+
+          <div className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-2xs flex items-center justify-between min-w-[190px] sm:min-w-0 flex-1 shrink-0">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">只读 / 写操作</span>
+            <div className="flex items-baseline gap-1.5 font-mono text-xs font-bold">
+              <span className="text-emerald-600 dark:text-emerald-400">{openApiStats.readCount} 只读</span>
+              <span className="text-slate-300 dark:text-slate-700">/</span>
+              <span className="text-amber-600 dark:text-amber-400">{openApiStats.writeCount} 写</span>
+            </div>
+          </div>
+
+          <div className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-2xs flex items-center justify-between min-w-[190px] sm:min-w-0 flex-1 shrink-0">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">高危需审批</span>
+            <span className={`text-sm font-mono font-bold ${openApiStats.highRiskCount > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-600 dark:text-slate-300'}`}>
+              {openApiStats.highRiskCount} 个
+            </span>
+          </div>
+
+          <div className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-2xs flex items-center justify-between gap-2 min-w-[190px] sm:min-w-0 flex-1 shrink-0">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium shrink-0">服务地址</span>
+            <span className="text-xs font-mono font-semibold text-purple-700 dark:text-purple-300 truncate" title={currentService.baseUrl || ''}>
+              {currentService.baseUrl || 'OpenAPI 本地就绪'}
+            </span>
+          </div>
+        </div>
+        ) : (
         <div className="flex overflow-x-auto gap-2 pb-1 scrollbar-none sm:grid sm:grid-cols-2 lg:grid-cols-4">
           <div className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-2xs flex items-center justify-between min-w-[190px] sm:min-w-0 flex-1 shrink-0">
             <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
@@ -779,6 +923,7 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
             </div>
           </div>
         </div>
+        )}
 
         {/* 实时同步进度条 (仅在运行中展示) */}
         {syncStatus?.is_running && (
@@ -926,7 +1071,7 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
         </div>
 
         {/* 勾选批量操作按钮 */}
-        {selectedApiIds.size > 0 && (
+        {!isOpenApiService && selectedApiIds.size > 0 && (
           <div className="flex items-center gap-2 bg-blue-50/80 dark:bg-blue-950/40 px-3 py-1.5 rounded-xl border border-blue-200 dark:border-blue-800">
             <span className="text-xs font-semibold text-blue-900 dark:text-blue-200">
               已选 {selectedApiIds.size} 项
@@ -1016,6 +1161,7 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
           <table className="w-full text-left text-xs border-collapse">
             <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 font-semibold select-none">
               <tr>
+                {!isOpenApiService && (
                 <th className="py-2.5 px-3 w-10 text-center">
                   <input
                     type="checkbox"
@@ -1024,19 +1170,20 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
                     className="rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500 cursor-pointer"
                   />
                 </th>
-                <th className="py-2.5 px-3 min-w-[160px] sm:w-64">接口名称 / Doc ID</th>
+                )}
+                <th className="py-2.5 px-3 min-w-[160px] sm:w-64">{isOpenApiService ? '接口名称 / Operation' : '接口名称 / Doc ID'}</th>
                 <th className="py-2.5 px-3 w-48 hidden lg:table-cell">所属分类层级</th>
-                <th className="py-2.5 px-3 hidden sm:table-cell">请求 Command</th>
-                <th className="py-2.5 px-3 w-24 text-center hidden xl:table-cell">官方文档</th>
-                <th className="py-2.5 px-3 w-24 text-center hidden lg:table-cell">状态</th>
+                <th className="py-2.5 px-3 hidden sm:table-cell">{isOpenApiService ? 'HTTP 路径' : '请求 Command'}</th>
+                <th className="py-2.5 px-3 w-24 text-center hidden xl:table-cell">{isOpenApiService ? 'Spec 来源' : '官方文档'}</th>
+                <th className="py-2.5 px-3 w-24 text-center hidden lg:table-cell">{isOpenApiService ? '风险等级' : '状态'}</th>
                 <th className="py-2.5 px-3 w-28 sm:w-48 text-right">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[11px]">
               {filteredApis.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center text-slate-400 dark:text-slate-500">
-                    未找到匹配的 REST API
+                  <td colSpan={isOpenApiService ? 6 : 7} className="py-12 text-center text-slate-400 dark:text-slate-500">
+                    {isOpenApiService ? '未找到匹配的 OpenAPI 接口' : '未找到匹配的 REST API'}
                   </td>
                 </tr>
               ) : (
@@ -1053,6 +1200,7 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
                       }`}
                     >
                       {/* Checkbox */}
+                      {!isOpenApiService && (
                       <td
                         className="py-2.5 px-3 text-center"
                         onClick={(e) => handleToggleSelectOne(e, item.api_id)}
@@ -1064,12 +1212,13 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
                           className="rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500 cursor-pointer"
                         />
                       </td>
+                      )}
 
                       {/* 接口名称 */}
                       <td className="py-2.5 px-3">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-mono text-[9px] font-semibold px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200/80 dark:border-slate-750 group-hover:text-blue-600 dark:group-hover:text-blue-400 shrink-0">
-                            POST
+                            {(item.http_method || 'POST').toUpperCase()}
                           </span>
                           <span className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors truncate">
                             {getCleanApiName(item.name, item.command, item.action)}
@@ -1115,14 +1264,16 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
                         </div>
                       </td>
 
-                      {/* 请求 Command */}
+                      {/* 请求 Command / Path */}
                       <td className="hidden sm:table-cell py-2.5 px-3 font-mono text-slate-600 dark:text-slate-300 truncate max-w-[220px]">
-                        {item.command.startsWith('v4/')
+                        {isOpenApiService || item.protocol === 'openapi'
+                          ? (item.path_template || item.command)
+                          : item.command.startsWith('v4/')
                           ? item.command
                           : `v4/${item.service_name}/${item.command}`}
                       </td>
 
-                      {/* 腾讯云原生链接 */}
+                      {/* 文档链接 / Spec 来源 */}
                       <td className="hidden xl:table-cell py-2.5 px-3 text-center" onClick={(e) => e.stopPropagation()}>
                         {item.doc_url ? (
                           <a
@@ -1130,9 +1281,9 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
                             target="_blank"
                             rel="noopener noreferrer"
                             className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 text-xs font-medium"
-                            title="查阅腾讯云官网文档"
+                            title={isOpenApiService ? '查看 OpenAPI Spec 地址' : '查阅腾讯云官网文档'}
                           >
-                            <span>查阅</span>
+                            <span>{isOpenApiService ? 'Spec' : '查阅'}</span>
                             <ExternalLink className="h-3 w-3" />
                           </a>
                         ) : (
@@ -1140,9 +1291,30 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
                         )}
                       </td>
 
-                      {/* 状态徽标 */}
+                      {/* 状态 / 风险徽标 */}
                       <td className="hidden lg:table-cell py-2.5 px-3 text-center">
-                        {(() => {
+                        {isOpenApiService ? (() => {
+                          const lvl = (item.access_level || '').toLowerCase()
+                          if (lvl === 'high_risk' || item.is_high_risk) {
+                            return (
+                              <Badge variant="outline" className="bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800 text-[10px] px-1.5 py-0 whitespace-nowrap">
+                                高危审批
+                              </Badge>
+                            )
+                          }
+                          if (lvl === 'read') {
+                            return (
+                              <Badge variant="outline" className="bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 text-[10px] px-1.5 py-0 whitespace-nowrap">
+                                只读
+                              </Badge>
+                            )
+                          }
+                          return (
+                            <Badge variant="outline" className="bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800 text-[10px] px-1.5 py-0 whitespace-nowrap">
+                              写操作
+                            </Badge>
+                          )
+                        })() : (() => {
                           const hasIds = Array.isArray(summary?.synced_api_ids)
                           const isSynced = hasIds
                             ? summary!.synced_api_ids!.includes(item.api_id)
@@ -1190,7 +1362,8 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
                             查看文档
                           </Button>
 
-                          {/* 单接口重新同步 */}
+                          {/* 单接口重新同步（仅腾讯云原生文档） */}
+                          {!isOpenApiService && (
                           <Button
                             variant="ghost"
                             size="sm"
@@ -1203,6 +1376,7 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({ onNavigateToSa
                               className={`h-3 w-3 ${isSyncingThis ? 'animate-spin text-blue-600 dark:text-blue-400' : ''}`}
                             />
                           </Button>
+                          )}
 
                           {/* 前往调试 */}
                           <Button

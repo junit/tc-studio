@@ -354,7 +354,7 @@ def test_batch_pause_stop_partial_results_cache_eviction_and_deleted_env_hydrati
     results_dir = tmp_path / "batch_results"
     results_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", db_file)
-    monkeypatch.setenv("SQLITE_PATH", db_file)
+    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", db_file)
     monkeypatch.setattr(tr, "IDEMPOTENCY_DB_PATH", db_file)
     monkeypatch.setattr(tr, "RESULTS_DIR", str(results_dir))
     monkeypatch.setattr("core.config.CONFIG_PATH", env_file)

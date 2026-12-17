@@ -17,7 +17,7 @@ import httpx2
 from .extensions.network import GuardedTransport, NetworkPolicy, origin
 from .network_settings import deployment_network, network_store
 from .openapi_store import OpenApiServiceStore, validate_header_text
-from .runtime_context import AuthScope, runtime_auth_scope
+from .runtime_context import AuthScope, runtime_auth_scope, runtime_openapi_env_pins
 
 DEFAULT_MAX_OPENAPI_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_OPENAPI_SPEC_BYTES = 5 * 1024 * 1024
@@ -304,12 +304,27 @@ class OpenApiClient:
     ) -> dict[str, Any]:
         service_id = str(getattr(api_meta, "service_type", "") or "").strip().lower()
         store = self._get_store()
-        record = store.get_service(
-            service_id,
-            scope=runtime_auth_scope.get(),
-            include_secrets=include_secrets,
-            include_catalog=False,
-        )
+        pins = runtime_openapi_env_pins.get() or {}
+        pinned_env_id = pins.get(service_id)
+        if pinned_env_id:
+            try:
+                record = store.get_service_environment_runtime(
+                    service_id,
+                    env_id=pinned_env_id,
+                    scope=runtime_auth_scope.get(),
+                    include_secrets=include_secrets,
+                )
+            except KeyError as exc:
+                raise ValueError(
+                    f"任务锁定的 OpenAPI 环境 '{pinned_env_id}' 已不存在，已按 fail-closed 策略终止调用"
+                ) from exc
+        else:
+            record = store.get_service(
+                service_id,
+                scope=runtime_auth_scope.get(),
+                include_secrets=include_secrets,
+                include_catalog=False,
+            )
         if record is None:
             raise ValueError(f"当前租户下未找到 OpenAPI 服务 '{service_id}'")
         return record
@@ -347,6 +362,9 @@ class OpenApiClient:
             "_protocol": "openapi",
             "_method": req["method"],
             "_url": req["redacted_url"],
+            "_env_id": str(record.get("env_id") or record.get("active_env_id") or ""),
+            "_env_name": str(record.get("env_name") or record.get("active_env_name") or ""),
+            "_env_tag": str(record.get("env_tag") or record.get("active_env_tag") or ""),
         }
 
     def generate_preview(self, api_meta: Any, payload: dict[str, Any]) -> dict[str, Any]:
@@ -374,15 +392,23 @@ class OpenApiClient:
             "payload": payload,
         }
 
-    def test_connection(self, service_id: str, timeout: int = 10) -> dict[str, Any]:
+    def test_connection(
+        self,
+        service_id: str,
+        *,
+        env_id: str | None = None,
+        timeout: int = 10,
+    ) -> dict[str, Any]:
         t0 = time.time()
         store = self._get_store()
-        record = store.get_service(
-            service_id,
-            scope=runtime_auth_scope.get(),
-            include_secrets=True,
-            include_catalog=False,
-        )
+        try:
+            record = store.get_service_environment_runtime(
+                service_id,
+                env_id=env_id,
+                scope=runtime_auth_scope.get(),
+            )
+        except KeyError as exc:
+            raise ValueError(str(exc)) from exc
         if record is None:
             raise ValueError(f"当前租户下未找到 OpenAPI 服务 '{service_id}'")
 
@@ -392,6 +418,8 @@ class OpenApiClient:
             path_template = "/"
             param_locations: dict[str, str] = {}
 
+        resolved_env_id = str(record.get("env_id") or record.get("active_env_id") or "default")
+        resolved_env_name = str(record.get("env_name") or record.get("active_env_name") or "默认环境")
         req = self.build_request(record, _ProbeMeta(), {}, include_secrets=True)
         try:
             status_code, _, _ = _run_guarded_http_request(
@@ -420,6 +448,9 @@ class OpenApiClient:
                 "ActionStatus": "FAIL",
                 "ErrorCode": -1,
                 "ErrorInfo": str(exc),
+                "env_id": resolved_env_id,
+                "env_name": resolved_env_name,
+                "base_url": str(record.get("base_url") or ""),
                 "_cost_ms": int((time.time() - t0) * 1000),
             }
 
@@ -430,5 +461,8 @@ class OpenApiClient:
             "ErrorCode": 0 if is_ok else status_code,
             "ErrorInfo": "" if is_ok else f"HTTP {status_code}",
             "HttpStatus": status_code,
+            "env_id": resolved_env_id,
+            "env_name": resolved_env_name,
+            "base_url": str(record.get("base_url") or ""),
             "_cost_ms": cost_ms,
         }

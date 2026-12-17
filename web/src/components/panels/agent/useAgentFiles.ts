@@ -6,6 +6,7 @@ import type { BotFileItem } from './drawer/types'
 interface UseAgentFilesOptions {
   activeBotId: string
   requestEpochRef: { current: number }
+  botSwitchAbortRef?: { current: AbortController | null }
   isCurrentBotRequest: (botId: string, epoch: number) => boolean
   loadBotDetails: (botId: string, requestEpoch?: number) => Promise<void>
   showToast: (
@@ -17,6 +18,7 @@ interface UseAgentFilesOptions {
 export function useAgentFiles({
   activeBotId,
   requestEpochRef,
+  botSwitchAbortRef,
   isCurrentBotRequest,
   loadBotDetails,
   showToast,
@@ -29,24 +31,27 @@ export function useAgentFiles({
     async (botId?: string, requestEpoch = requestEpochRef.current) => {
       const targetId = botId || activeBotId
       if (!targetId) return
+      const signal = botSwitchAbortRef?.current?.signal
       setIsLoadingFiles(true)
       try {
-        const response = await fetch(`/api/agent/bots/${targetId}/files`)
+        const response = await fetch(`/api/agent/bots/${targetId}/files`, { signal })
         if (response.ok) {
           const data = await response.json()
           if (isCurrentBotRequest(targetId, requestEpoch)) {
             setBotFiles(data.files || [])
           }
         }
-      } catch (error) {
-        console.error('Failed to fetch bot files', error)
+      } catch (error: any) {
+        if (error?.name !== 'AbortError') {
+          console.error('Failed to fetch bot files', error)
+        }
       } finally {
         if (isCurrentBotRequest(targetId, requestEpoch)) {
           setIsLoadingFiles(false)
         }
       }
     },
-    [activeBotId, isCurrentBotRequest, requestEpochRef],
+    [activeBotId, botSwitchAbortRef, isCurrentBotRequest, requestEpochRef],
   )
 
   const handleDeleteBotFile = async (filename: string) => {

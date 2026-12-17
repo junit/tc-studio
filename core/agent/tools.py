@@ -950,35 +950,39 @@ class RunScriptSkillTool(ScriptSkillRunner, Tool):
 class CreateBotTool(Tool):
     name = "create_bot"
     description = (
-        "【仅内建全能助手独享特权】创建并孵化新的专属业务智能体。"
-        "当用户要求创建、新增或孵化新的智能体时（如'帮我建一个社群风控官'、'创建一个IM巡检机器人'）调用此工具。"
-        "可指定名称、业务目标/定位、头像Emoji、系统设定提示词及推荐指令。"
+        "【仅内建全能助手独享特权】创建并孵化新的专属智能体（支持轻量日常对话助手、单业务域助手或全量业务助手）。"
+        "当用户要求创建、新增或孵化新的智能体时（如'帮我建一个社群风控官'、'建一个日常闲聊助手'、'建一个 CRM 订单助手'）调用此工具。"
     )
     inputs = {
         "name": {
             "type": "string",
-            "description": "智能体名称，例如 '社群风控官', '消息管理员', 'IM运维巡检官'"
+            "description": "智能体名称，例如 '社群风控官', '日常闲聊助手', 'CRM 订单助手'",
         },
         "goal": {
             "type": "string",
-            "description": "智能体的主要业务职责定位与应用场景，例如 '负责监控大群敏感发言、违规撤回与批量禁言处理'",
-            "nullable": True
+            "description": "智能体的主要职责定位与应用场景",
+            "nullable": True,
+        },
+        "service_scope": {
+            "type": "string",
+            "description": "可选能力范围：'auto'(按名称与目标自动判断)、'none'(轻量对话，免挂业务API与沙箱)、'all'(全量云与OpenAPI业务) 或指定 service_id（如 'live'、'im' 或已导入的 OpenAPI 服务标识）",
+            "nullable": True,
         },
         "avatar": {
             "type": "string",
-            "description": "智能体头像 Emoji，如 '🛡️', '🔍', '📊', '⚡'。若不提供将自动推断",
-            "nullable": True
+            "description": "智能体头像 Emoji，如 '🛡️', '💬', '📊', '⚡'。若不提供将自动推断",
+            "nullable": True,
         },
         "base_prompt": {
             "type": "string",
-            "description": "智能体系统设定提示词（约200字，专业严谨人设，结合腾讯云多业务全量接口与沙箱能力）。若不提供将根据名称和目标自动生成",
-            "nullable": True
+            "description": "智能体角色设定提示词（聚焦身份定位、语气风格与核心目标，不要写死底层函数名）。若不提供将自动生成",
+            "nullable": True,
         },
         "suggested_prompts": {
             "type": "array",
-            "description": "可选：为新智能体预设的 3~4 条典型业务快捷指令",
-            "nullable": True
-        }
+            "description": "可选：为新智能体预设的 3~4 条典型快捷指令",
+            "nullable": True,
+        },
     }
     output_type = "object"
 
@@ -990,16 +994,21 @@ class CreateBotTool(Tool):
         self,
         name: str,
         goal: str | None = None,
+        service_scope: str | None = None,
         avatar: str | None = None,
         base_prompt: str | None = None,
-        suggested_prompts: list | None = None
+        suggested_prompts: list | None = None,
     ) -> dict:
         clean_name = name.strip()
         if not clean_name:
             return {"success": False, "error": "智能体名称不能为空"}
 
         bot_manager = _get_tool_dep(self, "bot_manager")
-        profile = bot_manager.generate_bot_profile(clean_name, goal or "")
+        profile = bot_manager.generate_bot_profile(
+            clean_name,
+            goal or "",
+            service_scope=service_scope,
+        )
         target_id = profile["id"]
         # 避免重名 ID 冲突
         if bot_manager.get_bot(target_id):
@@ -1009,6 +1018,7 @@ class CreateBotTool(Tool):
         target_desc = goal or profile.get("description", "")
         target_prompt = base_prompt or profile.get("base_prompt", "")
         target_suggested = suggested_prompts or profile.get("suggested_prompts", [])
+        target_scope = profile.get("service_scope") or "all"
 
         # 清洗可能存在的 ChatMessage repr
         target_prompt = BotManager.clean_prompt_text(target_prompt)
@@ -1021,6 +1031,7 @@ class CreateBotTool(Tool):
                 description=target_desc,
                 base_prompt=target_prompt,
                 suggested_prompts=target_suggested,
+                service_scope=target_scope,
                 owner_id=(None if runtime_user_id.get() == "local" and not runtime_auth_scope.get().issuer and not runtime_auth_scope.get().tenant_id else runtime_user_id.get()),
             )
         except BotIdConflict:
@@ -1038,8 +1049,9 @@ class CreateBotTool(Tool):
                 "name": new_bot.name,
                 "avatar": new_bot.avatar,
                 "description": new_bot.description,
-                "suggested_prompts": new_bot.suggested_prompts
-            }
+                "service_scope": new_bot.service_scope,
+                "suggested_prompts": new_bot.suggested_prompts,
+            },
         }
 
 

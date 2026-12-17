@@ -195,7 +195,6 @@ class TencentCloudApi3Client:
                     "ErrorInfo": err_info,
                     "Response": response_data,
                     "_cost_ms": elapsed_ms,
-                    "_raw": parsed
                 }
         except HTTPError as e:
             elapsed_ms = int((time.time() - t_start) * 1000)

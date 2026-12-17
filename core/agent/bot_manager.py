@@ -900,10 +900,11 @@ class BotManager:
         self,
         name: str,
         goal: str = "",
+        service_scope: str | None = None,
     ) -> dict[str, Any]:
         from .bot_profile import generate_bot_profile
 
-        return generate_bot_profile(self, name, goal)
+        return generate_bot_profile(self, name, goal, service_scope=service_scope)
 
     # -------------------------------------------------------------
     # 提示词自我增强 (Prompt Self-Enhancement)

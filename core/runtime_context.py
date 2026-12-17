@@ -31,6 +31,28 @@ runtime_agent_invocation: ContextVar[tuple[str, str] | None] = ContextVar(
 runtime_root_bot_id: ContextVar[str | None] = ContextVar(
     "runtime_root_bot_id", default=None,
 )
+runtime_openapi_env_pins: ContextVar[dict[str, str] | None] = ContextVar(
+    "runtime_openapi_env_pins", default=None,
+)
+
+
+@contextmanager
+def openapi_env_pins(pins: dict[str, str] | None):
+    """Pin specific OpenAPI service_id -> env_id mappings for the duration of a block."""
+    if not pins:
+        yield
+        return
+    current = dict(runtime_openapi_env_pins.get() or {})
+    for k, v in pins.items():
+        clean_k = str(k or "").strip().lower()
+        clean_v = str(v or "").strip()
+        if clean_k and clean_v:
+            current[clean_k] = clean_v
+    token = runtime_openapi_env_pins.set(current)
+    try:
+        yield
+    finally:
+        runtime_openapi_env_pins.reset(token)
 
 
 @contextmanager

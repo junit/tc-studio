@@ -8,7 +8,7 @@ import json
 import os
 import pkgutil
 import threading
-from typing import Dict, List, Optional, Type
+from typing import Dict, Iterable, List, Optional, Type
 
 from apis.base import BaseTimApi, Field
 from core.runtime_paths import runtime_catalog_dir
@@ -341,6 +341,12 @@ class ApiRegistry:
                     "badge_color": "purple",
                     "api_count": len(catalog),
                     "base_url": svc.get("base_url") or "",
+                    "business_group": svc.get("business_group") or "",
+                    "tags": svc.get("tags") or [],
+                    "active_env_id": svc.get("active_env_id") or "default",
+                    "active_env_name": svc.get("active_env_name") or "默认环境",
+                    "active_env_tag": svc.get("active_env_tag") or "PROD",
+                    "environments": svc.get("environments") or [],
                 }
             )
             for item in catalog:
@@ -443,27 +449,47 @@ class ApiRegistry:
 
         return service_defs
 
-    def get_services_summary(self) -> dict:
+    def get_services_summary(self, allowed_services: Optional[Iterable[str]] = None) -> dict:
         """获取当前注册表中所有业务与接口的动态统计摘要 (SSoT 单点真实源，防止提示词与UI硬编码)"""
         self.discover()
-        services = self.list_services()
-        _, oa_ordered, _ = self._openapi_overlay()
-        total_apis = len(self._ordered_apis) + len(oa_ordered)
+        all_services = self.list_services()
+        if allowed_services is not None:
+            allowed_set = {
+                str(svc).strip().lower()
+                for svc in allowed_services
+                if str(svc).strip()
+            }
+            services = [
+                s for s in all_services if str(s.get("id") or "").strip().lower() in allowed_set
+            ]
+            total_apis = sum(int(s.get("api_count", 0) or 0) for s in services)
+        else:
+            services = all_services
+            _, oa_ordered, _ = self._openapi_overlay()
+            total_apis = len(self._ordered_apis) + len(oa_ordered)
+
         parts = [f"{s.get('name', s.get('id'))} ({s.get('api_count', 0)} 项)" for s in services]
-        service_names = [s.get('name', s.get('id')) for s in services]
+        service_names = [s.get("name", s.get("id")) for s in services]
 
         breakdown_text = "、".join(parts) if parts else f"共 {total_apis} 项"
-        prompt_text = (
-            f"腾讯云与内部多业务全量接口（动态聚合 {len(services)} 大服务体系、共计 {total_apis} 项接口，"
-            f"当前已加载 {breakdown_text}，支持即插即用任意扩展更多业务）"
-        )
+        if allowed_services is not None and len(services) == 1:
+            svc = services[0]
+            svc_id = str(svc.get("id") or "")
+            svc_name = str(svc.get("name") or svc_id)
+            prompt_text = f"{svc_name}（service_id=`{svc_id}`，共 {total_apis} 项接口）"
+        else:
+            prompt_text = (
+                f"腾讯云与内部多业务全量接口（动态聚合 {len(services)} 大服务体系、共计 {total_apis} 项接口，"
+                f"当前已加载 {breakdown_text}，支持即插即用任意扩展更多业务）"
+            )
 
         return {
+            "services": services,
             "total_apis": total_apis,
             "services_count": len(services),
             "service_names": service_names,
             "breakdown_text": breakdown_text,
-            "prompt_text": prompt_text
+            "prompt_text": prompt_text,
         }
 
     def reload(self):

@@ -64,7 +64,34 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
   const [blueprintViewMode, setBlueprintViewMode] = useState<'cards' | 'raw'>('cards')
   const [rawSubMode, setRawSubMode] = useState<'task' | 'system'>('task')
   const apis = useApiStore((state) => state.apis)
-  const totalApisCount = apis.length || 427
+  const cloudServices = useApiStore((state) => state.cloudServices)
+  const totalApisCount =
+    cloudServices.reduce((sum, s) => sum + (s.api_count || 0), 0) || apis.length || 427
+  const serviceScope = (activeBot?.service_scope || 'all').toLowerCase()
+  const isLightweight = serviceScope === 'none'
+  const runtimeProfile = activeBot?.runtime_profile
+  const visibleServices = runtimeProfile?.visible_services?.length
+    ? runtimeProfile.visible_services
+    : isLightweight
+    ? []
+    : serviceScope === 'all'
+    ? cloudServices.map((s) => ({
+        id: s.id,
+        name: s.name,
+        short_name: s.shortName,
+        protocol: s.protocol || '',
+        api_count: s.api_count || 0,
+      }))
+    : cloudServices
+        .filter((s) => s.id.toLowerCase() === serviceScope)
+        .map((s) => ({
+          id: s.id,
+          name: s.name,
+          short_name: s.shortName,
+          protocol: s.protocol || '',
+          api_count: s.api_count || 0,
+        }))
+  const visibleApisCount = runtimeProfile?.visible_apis_count ?? (isLightweight ? 0 : totalApisCount)
   const [expandedBlueprintCards, setExpandedBlueprintCards] = useState<Record<string, boolean>>({
     mod1: true,
     mod2: false,
@@ -225,9 +252,13 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
             </span>
           </div>
           <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-100 dark:border-slate-800/60">
-            <span className="text-slate-400">沙箱执行</span>
-            <span className="font-semibold text-emerald-600 dark:text-emerald-400 font-mono">
-              {activeBot?.stats?.total_code_executions || 0} 次
+            <span className="text-slate-400">运行模式</span>
+            <span className={`font-semibold font-mono ${isLightweight ? 'text-emerald-600 dark:text-emerald-400' : 'text-blue-600 dark:text-blue-400'}`}>
+              {isLightweight
+                ? '轻量对话 (无沙箱)'
+                : serviceScope === 'all'
+                ? `全量业务 · ${activeBot?.stats?.total_code_executions || 0} 次沙箱`
+                : `单域 (${serviceScope}) · ${activeBot?.stats?.total_code_executions || 0} 次沙箱`}
             </span>
           </div>
           <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-100 dark:border-slate-800/60">
@@ -237,9 +268,11 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
             </span>
           </div>
           <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-100 dark:border-slate-800/60">
-            <span className="text-slate-400">自进化沉淀</span>
+            <span className="text-slate-400">记忆沉淀</span>
             <span className="font-semibold text-amber-600 dark:text-amber-400 font-mono">
-              {activeBot?.learned_guidelines?.length || 0} 准则 / {activeBot?.script_skills?.length || 0} 技能
+              {isLightweight
+                ? `${activeBot?.learned_guidelines?.length || 0} 准则 / ${activeBot?.memories?.length || 0} 记忆`
+                : `${activeBot?.learned_guidelines?.length || 0} 准则 / ${activeBot?.script_skills?.length || 0} 技能`}
             </span>
           </div>
         </div>
@@ -477,7 +510,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                   )}
                 </div>
 
-                {/* 模块 2: 平台底座契约与全量云 API 调度规范 */}
+                {/* 模块 2: 按模式动态呈现平台能力契约 */}
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 shadow-2xs overflow-hidden transition-all">
                   <div
                     onClick={() => toggleBlueprintCard('mod2')}
@@ -485,16 +518,20 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <div className="w-7 h-7 rounded-lg bg-emerald-50 dark:bg-emerald-950/80 border border-emerald-200 dark:border-emerald-800 flex items-center justify-center text-sm shrink-0">
-                        📋
+                        {isLightweight ? '💬' : '📋'}
                       </div>
                       <div className="font-bold text-slate-800 dark:text-slate-100 text-xs flex items-center gap-2">
-                        <span>模块 2：腾讯云多业务云架构与 API 调度原则</span>
-                        <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-emerald-300 dark:border-emerald-700 text-emerald-600 font-normal">底座契约</Badge>
+                        <span>{isLightweight ? '模块 2：轻量对话运行模式' : '模块 2：统一业务接口网关与沙箱调度原则'}</span>
+                        <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-emerald-300 dark:border-emerald-700 text-emerald-600 font-normal">
+                          {isLightweight ? '低开销模式' : serviceScope === 'all' ? '全量网关' : `单域 · ${serviceScope}`}
+                        </Badge>
                       </div>
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
-                      <span className="text-xs text-slate-400">{totalApisCount}+ Cloud APIs</span>
+                      <span className="text-xs text-slate-400">
+                        {isLightweight ? '免挂业务 API · 无沙箱' : `${visibleApisCount} 项 API`}
+                      </span>
                       {expandedBlueprintCards.mod2 ? (
                         <ChevronDown className="h-4 w-4 text-slate-400" />
                       ) : (
@@ -505,26 +542,59 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
 
                   {expandedBlueprintCards.mod2 && (
                     <div className="p-3.5 pt-0 space-y-2.5 border-t border-slate-100 dark:border-slate-800/60 mt-1">
-                      <div className="p-3 rounded-xl bg-slate-50/70 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 leading-relaxed space-y-2 mt-2">
-                        <div className="flex items-start gap-2">
-                          <span className="text-emerald-500 font-bold shrink-0">1.</span>
-                          <div>
-                            <strong>全量接口调度与检索权限</strong>：拥有直接调用腾讯云多业务全量接口（涵盖云直播 API 3.0、即时通信 IM REST 及任意已注册云服务）的最高权限（<code>cloud_call</code>、<code>live_call</code>、<code>im_call</code>），以及接口语义检索（<code>cloud_search_apis</code>）和官方文档查阅（<code>cloud_get_doc</code>）能力。
+                      {isLightweight ? (
+                        <div className="p-3 rounded-xl bg-emerald-50/40 dark:bg-emerald-950/20 border border-emerald-200/70 dark:border-emerald-900/50 text-xs text-slate-700 dark:text-slate-300 leading-relaxed space-y-2 mt-2">
+                          <div className="flex items-start gap-2">
+                            <span className="text-emerald-500 font-bold shrink-0">1.</span>
+                            <div>
+                              <strong>聚焦对话与个人记忆</strong>：已精简系统提示词，仅挂载自然对话、长期记忆、行为准则、附件读取、知识库检索及已显式绑定的扩展（MCP / 技能包）。
+                            </div>
+                          </div>
+                          <div className="flex items-start gap-2">
+                            <span className="text-emerald-500 font-bold shrink-0">2.</span>
+                            <div>
+                              <strong>业务 API 与 Python 沙箱休眠</strong>：不会注入云/OpenAPI 说明书与运维脚本规则，节省 Token 且避免输出风格受干扰；原有沙箱变量和业务记忆仍完整保留，随时可切回业务模式恢复使用。
+                            </div>
                           </div>
                         </div>
-                        <div className="flex items-start gap-2">
-                          <span className="text-emerald-500 font-bold shrink-0">2.</span>
-                          <div>
-                            <strong>Python 沙箱批量自动化</strong>：当需要执行批量操作（如批量禁言、循环撤回、拉取多页群成员并清洗过滤）时，直接编写并执行 Python 脚本，以 for 循环和条件判断高效闭环完成。
+                      ) : (
+                        <div className="p-3 rounded-xl bg-slate-50/70 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 leading-relaxed space-y-2 mt-2">
+                          <div className="flex items-start gap-2">
+                            <span className="text-emerald-500 font-bold shrink-0">1.</span>
+                            <div>
+                              <strong>统一业务接口网关</strong>：通过 <code>cloud_call</code>、<code>cloud_search_apis</code>、<code>cloud_get_doc</code> 与 <code>cloud_preview</code> 动态适配腾讯云及已导入 OpenAPI 内部业务服务。
+                              {visibleServices.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5 mt-1.5">
+                                  {visibleServices.map((svc) => (
+                                    <span
+                                      key={svc.id}
+                                      className={`px-2 py-0.5 rounded-md text-[10px] font-mono border ${
+                                        svc.protocol === 'openapi'
+                                          ? 'bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-800'
+                                          : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
+                                      }`}
+                                    >
+                                      {svc.id} · {svc.short_name || svc.name} ({svc.api_count})
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex items-start gap-2">
+                            <span className="text-emerald-500 font-bold shrink-0">2.</span>
+                            <div>
+                              <strong>Python 沙箱批量自动化</strong>：需要批量处理、统计聚合、导出文件或生成图表时，调用 <code>run_python</code> 编写循环脚本，并自动预置对应服务的快捷函数。
+                            </div>
+                          </div>
+                          <div className="flex items-start gap-2">
+                            <span className="text-emerald-500 font-bold shrink-0">3.</span>
+                            <div>
+                              <strong>严谨客观与高危审批防线</strong>：涉及批量变更、删改或高危破坏性接口时遵守审批门禁并汇总受影响对象。
+                            </div>
                           </div>
                         </div>
-                        <div className="flex items-start gap-2">
-                          <span className="text-emerald-500 font-bold shrink-0">3.</span>
-                          <div>
-                            <strong>严谨客观与安全审计</strong>：保持回答专业、精炼、客观，并在调用关键接口或修改系统配置后，明确汇总操作结果和受影响的账号或群组列表。
-                          </div>
-                        </div>
-                      </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -661,7 +731,9 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                         </div>
                       ) : (
                         <div className="p-3 rounded-xl bg-slate-50/60 dark:bg-slate-950/60 border border-dashed border-slate-200 dark:border-slate-800 text-xs text-slate-400 text-center italic mt-2">
-                          尚无记忆事实。对话中提及的关键群 ID、管理员账号等信息将自动沉淀在长期记忆中。
+                          {isLightweight
+                            ? '尚无记忆事实。对话中提及的个人偏好、背景设定与重要事实将自动沉淀在此。'
+                            : '尚无记忆事实。对话中提及的关键实体、常用参数与偏好信息将自动沉淀在长期记忆中。'}
                         </div>
                       )}
                     </div>
@@ -669,6 +741,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                 </div>
 
                 {/* 模块 5: 专属挂载技能库 */}
+                {(!isLightweight || (activeBot?.script_skills?.length || 0) > 0) && (
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 shadow-2xs overflow-hidden transition-all">
                   <div
                     onClick={() => toggleBlueprintCard('mod5')}
@@ -680,7 +753,9 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                       </div>
                       <div className="font-bold text-slate-800 dark:text-slate-100 text-xs flex items-center gap-2">
                   <span>模块 5：脚本技能库</span>
-                        <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-amber-300 dark:border-amber-700 text-amber-600 font-normal">技能固化</Badge>
+                        <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-amber-300 dark:border-amber-700 text-amber-600 font-normal">
+                          {isLightweight ? '已休眠' : '技能固化'}
+                        </Badge>
                       </div>
                     </div>
 
@@ -736,8 +811,12 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                     </div>
                   )}
                 </div>
+                )}
 
                 {/* 模块 6: 会话演化全局业务实体字典 (Layer 3: Entity Catalog) */}
+                {(!isLightweight ||
+                  (activeBot?.hierarchical_memory?.entities_catalog?.groups?.length || 0) > 0 ||
+                  (activeBot?.hierarchical_memory?.entities_catalog?.apis?.length || 0) > 0) && (
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 shadow-2xs overflow-hidden transition-all">
                   <div
                     onClick={() => toggleBlueprintCard('mem_l3')}
@@ -749,7 +828,9 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                       </div>
                       <div className="font-bold text-slate-800 dark:text-slate-100 text-xs flex items-center gap-2">
                         <span>模块 6：会话演化全局业务实体字典</span>
-                        <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-blue-300 dark:border-blue-700 text-blue-600 font-normal">Layer 3 实体知识</Badge>
+                        <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-blue-300 dark:border-blue-700 text-blue-600 font-normal">
+                          {isLightweight ? '已休眠' : 'Layer 3 实体知识'}
+                        </Badge>
                       </div>
                     </div>
 
@@ -803,6 +884,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                     </div>
                   )}
                 </div>
+                )}
 
                 {/* 模块 7: 会话演化滚动摘要 (Layer 2: Running Session Summary) */}
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 shadow-2xs overflow-hidden transition-all">
@@ -852,6 +934,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                 </div>
 
                 {/* 模块 8: Python 沙箱常驻运行时变量 (Layer 4: Execution Runtime Memory) */}
+                {(!isLightweight || Object.keys(activeBot?.hierarchical_memory?.runtime_variables || {}).length > 0) && (
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 shadow-2xs overflow-hidden transition-all">
                   <div
                     onClick={() => toggleBlueprintCard('mem_l4')}
@@ -863,7 +946,9 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                       </div>
                       <div className="font-bold text-slate-800 dark:text-slate-100 text-xs flex items-center gap-2">
                         <span>模块 8：Python 沙箱常驻运行时变量</span>
-                        <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-amber-300 dark:border-amber-700 text-amber-600 font-normal">Layer 4 沙箱内存</Badge>
+                        <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-amber-300 dark:border-amber-700 text-amber-600 font-normal">
+                          {isLightweight ? '已休眠' : 'Layer 4 沙箱内存'}
+                        </Badge>
                       </div>
                     </div>
 
@@ -903,6 +988,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                     </div>
                   )}
                 </div>
+                )}
 
                 {/* 模块 9: 即时高保真工作区与观测蒸馏 (Layer 1: Working Memory) */}
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 shadow-2xs overflow-hidden transition-all">

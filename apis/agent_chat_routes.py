@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -33,7 +34,7 @@ from .agent_schemas import (
 router = APIRouter()
 
 
-def _stream_run_sse(run: AgentRun):
+def _stream_run_sse(run: AgentRun, request: Request | None = None):
     """为指定 AgentRun 构造线程安全的 SSE 流式响应。"""
 
     async def sse_event_generator():
@@ -42,6 +43,7 @@ def _stream_run_sse(run: AgentRun):
             maxsize=MAX_EVENTS_PER_RUN
         )
         subscriber, snapshot = run.register_subscriber(queue, loop)
+        idle_ticks = 0
         try:
             sync_payload = json.dumps({"run": snapshot}, ensure_ascii=False)
             yield f"event: sync\ndata: {sync_payload}\n\n"
@@ -61,10 +63,16 @@ def _stream_run_sse(run: AgentRun):
 
             while True:
                 try:
-                    event_obj = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    event_obj = await asyncio.wait_for(queue.get(), timeout=0.5)
+                    idle_ticks = 0
                 except TimeoutError:
+                    if request is not None and await request.is_disconnected():
+                        return
                     if run.status not in terminal_status:
-                        yield ": ping\n\n"
+                        idle_ticks += 1
+                        if idle_ticks >= 2:
+                            idle_ticks = 0
+                            yield ": ping\n\n"
                         continue
                     snapshot = run.resync_subscriber(subscriber)
                     sync_payload = json.dumps({"run": snapshot}, ensure_ascii=False)
@@ -161,6 +169,24 @@ def available_chat_commands(bot_id: str, response: Response):
     return {"commands": command_catalog(agent_dependencies.bot_manager, bot_id)}
 
 
+def _optional_request(request: Request) -> Request:
+    return request
+
+
+def _invoke_stream_run_sse(run: AgentRun, request: Request | Any):
+    req = request if isinstance(request, Request) else None
+    try:
+        sig = inspect.signature(_stream_run_sse)
+        if "request" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        ):
+            return _stream_run_sse(run, request=req)
+    except (TypeError, ValueError):
+        pass
+    return _stream_run_sse(run)
+
+
 @router.post(
     "/bots/{bot_id}/chat",
     dependencies=[Depends(require_bot_access)],
@@ -169,6 +195,7 @@ async def chat_with_bot_stream(
     bot_id: str,
     payload: ChatPayload,
     user: CurrentUser = Depends(current_user),
+    request: Request = Depends(_optional_request),
 ):
     """与指定智能体进行流式对话。"""
     bot = agent_dependencies.bot_manager.get_bot(bot_id)
@@ -245,7 +272,7 @@ async def chat_with_bot_stream(
             )
 
     run = await run_in_threadpool(_prepare_and_start_run)
-    return _stream_run_sse(run)
+    return _invoke_stream_run_sse(run, request)
 
 
 @router.post(
@@ -255,6 +282,7 @@ async def chat_with_bot_stream(
 async def regenerate_bot_stream(
     bot_id: str,
     user: CurrentUser = Depends(current_user),
+    request: Request = Depends(_optional_request),
 ):
     """重新生成最后一条助手回复。"""
     bot = agent_dependencies.bot_manager.get_bot(bot_id)
@@ -314,7 +342,7 @@ async def regenerate_bot_stream(
             )
 
     run = await run_in_threadpool(_prepare_and_regenerate_run)
-    return _stream_run_sse(run)
+    return _invoke_stream_run_sse(run, request)
 
 
 @router.post(
@@ -380,6 +408,7 @@ def start_new_bot_topic(
 async def resume_chat_stream(
     bot_id: str,
     user: CurrentUser = Depends(current_user),
+    request: Request = Depends(_optional_request),
 ):
     """断线恢复当前正在进行中的会话流。"""
     run = agent_dependencies.agent_run_manager.get_active_run(
@@ -390,7 +419,7 @@ async def resume_chat_stream(
     )
     if not run:
         raise HTTPException(status_code=404, detail="当前无进行中的会话任务")
-    return _stream_run_sse(run)
+    return _invoke_stream_run_sse(run, request)
 
 
 @router.post(

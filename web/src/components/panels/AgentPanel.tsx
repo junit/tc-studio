@@ -170,7 +170,8 @@ export const AgentPanel: React.FC = () => {
   const cloudServices = useApiStore((state) => state.cloudServices)
   const availableServices = cloudServices.length > 0 ? cloudServices : CLOUD_SERVICES
   const activeServiceMeta = getServiceMeta(availableServices, activeServiceId)
-  const totalApisCount = apis.length
+  const totalApisCount =
+    availableServices.reduce((sum, s) => sum + (s.api_count || 0), 0) || apis.length
 
   // 智能体列表与当前选中
   const [bots, setBots] = useState<BotSummary[]>([])
@@ -180,13 +181,17 @@ export const AgentPanel: React.FC = () => {
   // 智能体业务域筛选（全部 / 当前业务专属 / 通用）
   const [botDomainFilter, setBotDomainFilter] = useState<'all' | 'current' | 'general'>('all')
 
-  const getBotDomain = (bot: BotSummary): 'live' | 'im' | 'general' => {
+  const getBotDomain = (bot: BotSummary): string => {
     const scope = (bot.service_scope || (bot as any).service_type || '').toLowerCase()
-    if (bot.is_default || scope === 'all' || scope === 'general') {
+    if (bot.is_default || scope === 'none' || scope === 'all' || scope === 'general') {
       return 'general'
     }
     if (scope === 'live' || scope === 'css') return 'live'
     if (scope === 'im' || scope === 'tim') return 'im'
+    if (scope && availableServices.some((s) => s.id.toLowerCase() === scope)) {
+      return scope
+    }
+    if (scope) return scope
 
     const target = (bot.id + ' ' + bot.name + ' ' + (bot.description || '')).toLowerCase()
     const hasLive = target.includes('live') || target.includes('css') || target.includes('直播')
@@ -221,6 +226,8 @@ export const AgentPanel: React.FC = () => {
   const approvalHistoryAbortRef = useRef<AbortController | null>(null)
   const [hasMoreHistory, setHasMoreHistory] = useState<boolean>(false)
   const [totalHistoryCount, setTotalHistoryCount] = useState<number>(0)
+  const [isLoadingHistory, setIsLoadingHistory] = useState<boolean>(false)
+  const [historyLoadError, setHistoryLoadError] = useState<string | null>(null)
   const [inputMessage, setInputMessage] = useState<string>('')
   const [isGenerating, setIsGenerating] = useState<boolean>(false)
   const [isStopping, setIsStopping] = useState(false)
@@ -239,6 +246,9 @@ export const AgentPanel: React.FC = () => {
     [messages],
   )
   const abortControllerRef = useRef<AbortController | null>(null)
+  const botSwitchAbortRef = useRef<AbortController | null>(null)
+  const activeRunsInFlightRef = useRef<AbortController | null>(null)
+  const isHistoryLoadingRef = useRef<boolean>(false)
   const activeBotIdRef = useRef(activeBotId)
   const botRequestEpochRef = useRef(0)
   const panelLifetimeRef = useRef({ mounted: true, token: getAccessToken() })
@@ -262,14 +272,15 @@ export const AgentPanel: React.FC = () => {
     cancelEarlierHistory()
   }
   const scheduleStreamRecovery = (botId: string, epoch: number) => {
-    if (!isCurrentBotRequest(botId, epoch) || historyDeleteControllerRef.current) return
+    if (!isCurrentBotRequest(botId, epoch) || historyDeleteControllerRef.current || isHistoryLoadingRef.current) return
     const recovery = streamRecoveryRef.current
     if (recovery.inFlight) { recovery.retryRequested = true; return }
     if (recovery.timer !== null) return
     const delay = Math.min(15000, 1000 * 2 ** Math.min(recovery.attempts++, 4))
     recovery.timer = setTimeout(async () => {
       recovery.timer = null
-      if (!isCurrentBotRequest(botId, epoch) || abortControllerRef.current || historyDeleteControllerRef.current) return
+      if (!isCurrentBotRequest(botId, epoch) || abortControllerRef.current
+        || historyDeleteControllerRef.current || isHistoryLoadingRef.current) return
       recovery.inFlight = true
       recovery.retryRequested = false
       try {
@@ -325,19 +336,26 @@ export const AgentPanel: React.FC = () => {
       invalidateInteractionRequests()
       abortControllerRef.current?.abort()
       abortControllerRef.current = null
+      botSwitchAbortRef.current?.abort()
+      botSwitchAbortRef.current = null
+      activeRunsInFlightRef.current?.abort()
+      activeRunsInFlightRef.current = null
+      isHistoryLoadingRef.current = false
       historyDeleteControllerRef.current?.abort()
       historyDeleteControllerRef.current = null
     }
   }, [])
 
-  // 查询全局正在运行的智能体任务列表
+  // 查询全局正在运行的智能体任务列表（同时防止慢网下并发轮询打满连接池）
   const fetchActiveRuns = useCallback(async () => {
-    if (!isCurrentPanel()) return
+    if (!isCurrentPanel() || activeRunsInFlightRef.current) return
     const sequence = ++activeRunPollSequenceRef.current
     const revisions = { ...activeRunRevisionsRef.current }
     const token = getAccessToken()
+    const pollController = new AbortController()
+    activeRunsInFlightRef.current = pollController
     try {
-      const res = await fetch('/api/agent/active-runs')
+      const res = await fetch('/api/agent/active-runs', { signal: pollController.signal })
       if (res.ok) {
         const data = await res.json()
         if (isCurrentPanel() && data.active_runs && sequence === activeRunPollSequenceRef.current && token === getAccessToken()) {
@@ -357,8 +375,14 @@ export const AgentPanel: React.FC = () => {
           })
         }
       }
-    } catch {
-      // 忽略短暂网络闪断
+    } catch (error: any) {
+      if (error?.name !== 'AbortError') {
+        // 忽略短暂网络闪断
+      }
+    } finally {
+      if (activeRunsInFlightRef.current === pollController) {
+        activeRunsInFlightRef.current = null
+      }
     }
   }, [])
 
@@ -376,10 +400,17 @@ export const AgentPanel: React.FC = () => {
   // Re-read the authoritative turn before attaching; the summary alone cannot
   // restore answers, attachments or question outcomes.
   useEffect(() => {
-    if (activeRunsMap[activeBotId]?.status === 'running' && !isGenerating && !isStopping && !abortControllerRef.current) {
+    if (
+      activeRunsMap[activeBotId]?.status === 'running'
+      && !isGenerating
+      && !isStopping
+      && !abortControllerRef.current
+      && !isHistoryLoadingRef.current
+      && !isLoadingHistory
+    ) {
       scheduleStreamRecovery(activeBotId, botRequestEpochRef.current)
     }
-  }, [activeBotId, activeRunsMap, isGenerating, isStopping])
+  }, [activeBotId, activeRunsMap, isGenerating, isStopping, isLoadingHistory])
 
   const {
     messagesContainerRef,
@@ -515,10 +546,11 @@ export const AgentPanel: React.FC = () => {
     )
   }
 
-  // 编辑智能体资料弹窗 (名称、头像、描述)
+  // 编辑智能体资料弹窗 (名称、头像、描述、能力模式)
   const [isEditProfileModalOpen, setIsEditProfileModalOpen] = useState<boolean>(false)
-  const [editProfileData, setEditProfileData] = useState({ name: '', avatar: '🤖', description: '' })
+  const [editProfileData, setEditProfileData] = useState({ name: '', avatar: '🤖', description: '', service_scope: 'all' })
   const [isSavingProfile, setIsSavingProfile] = useState<boolean>(false)
+  const [isSwitchingScope, setIsSwitchingScope] = useState<boolean>(false)
 
   // 复制反馈
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null)
@@ -532,7 +564,7 @@ export const AgentPanel: React.FC = () => {
 
   // 弹窗状态
   const [isCreateBotModalOpen, setIsCreateBotModalOpen] = useState<boolean>(false)
-  const [newBotData, setNewBotData] = useState({ name: '', goal: '', avatar: '🤖' })
+  const [newBotData, setNewBotData] = useState<{ name: string; goal: string; avatar: string; service_scope: string }>({ name: '', goal: '', avatar: '🤖', service_scope: 'auto' })
   const [userSelectedAvatar, setUserSelectedAvatar] = useState<boolean>(false)
   const [botTemplates, setBotTemplates] = useState<any[]>([])
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null)
@@ -659,12 +691,18 @@ export const AgentPanel: React.FC = () => {
         abortControllerRef.current.abort()
         abortControllerRef.current = null
       }
+      botSwitchAbortRef.current?.abort()
+      botSwitchAbortRef.current = new AbortController()
+      isHistoryLoadingRef.current = true
+      setIsLoadingHistory(true)
+      setHistoryLoadError(null)
       setIsGenerating(false)
       setIsStopping(false)
       historyDeleteControllerRef.current?.abort()
       historyDeleteControllerRef.current = null
       setIsClearingHistory(false)
-      setActiveBot(null)
+      const summaryBot = bots.find((item) => item.id === activeBotId)
+      setActiveBot(summaryBot ? { ...summaryBot } : null)
       setIsRefreshingPrompts(false)
       setIsSavingBasePrompt(false)
       setIsSavingProfile(false)
@@ -789,8 +827,9 @@ export const AgentPanel: React.FC = () => {
 
   const fetchDurableApprovals = async (botId: string, requestEpoch = botRequestEpochRef.current) => {
     if (!isCurrentBotRequest(botId, requestEpoch)) return
+    const signal = botSwitchAbortRef.current?.signal
     try {
-      const res = await fetch(`/api/agent/bots/${botId}/approvals`)
+      const res = await fetch(`/api/agent/bots/${botId}/approvals`, { signal })
       if (!res.ok) return
       const data = await res.json().catch(() => ({}))
       if (!isCurrentBotRequest(botId, requestEpoch)) return
@@ -802,8 +841,9 @@ export const AgentPanel: React.FC = () => {
 
   const loadBotDetails = async (botId: string, requestEpoch = botRequestEpochRef.current) => {
     if (!isCurrentBotRequest(botId, requestEpoch)) return
+    const signal = botSwitchAbortRef.current?.signal
     try {
-      const res = await fetch(`/api/agent/bots/${botId}`)
+      const res = await fetch(`/api/agent/bots/${botId}`, { signal })
       if (!res.ok) return
       const data = await res.json()
       if (data.bot && isCurrentBotRequest(botId, requestEpoch)) {
@@ -814,8 +854,10 @@ export const AgentPanel: React.FC = () => {
         fetchKnowledgeDocs(botId, requestEpoch)
         void fetchDurableApprovals(botId, requestEpoch)
       }
-    } catch (e) {
-      console.error('Failed to load bot details:', e)
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') {
+        console.error('Failed to load bot details:', e)
+      }
     } finally {
       console.debug('Bot details loaded:', botId)
     }
@@ -835,6 +877,7 @@ export const AgentPanel: React.FC = () => {
   } = useAgentFiles({
     activeBotId,
     requestEpochRef: botRequestEpochRef,
+    botSwitchAbortRef,
     isCurrentBotRequest,
     loadBotDetails,
     showToast,
@@ -866,6 +909,7 @@ export const AgentPanel: React.FC = () => {
   } = useAgentKnowledge({
     activeBotId,
     requestEpochRef: botRequestEpochRef,
+    botSwitchAbortRef,
     isCurrentBotRequest,
     showToast,
   })
@@ -876,9 +920,13 @@ export const AgentPanel: React.FC = () => {
     loadBotHistory,
   } = useAgentRun({
     abortControllerRef,
+    botSwitchAbortRef,
+    isHistoryLoadingRef,
     requestEpochRef: botRequestEpochRef,
     isCurrentBotRequest,
     setIsGenerating,
+    setIsLoadingHistory,
+    setHistoryLoadError,
     setMessages,
     setActiveRunsMap,
     markActiveRunChange,
@@ -1075,6 +1123,7 @@ export const AgentPanel: React.FC = () => {
         name: newBotData.name.trim(),
         goal: newBotData.goal.trim(),
         avatar: newBotData.avatar || '🤖',
+        service_scope: newBotData.service_scope || 'auto',
       }
       if (selectedTemplateId) {
         const tmpl = botTemplates.find((t) => t.id === selectedTemplateId)
@@ -1098,7 +1147,7 @@ export const AgentPanel: React.FC = () => {
         await new Promise((r) => setTimeout(r, 600))
         showToast({ type: 'success', message: `🎉 专属智能体「${data.bot.name}」已创建就绪！` }, 3500)
         setIsCreateBotModalOpen(false)
-        setNewBotData({ name: '', goal: '', avatar: '🤖' })
+        setNewBotData({ name: '', goal: '', avatar: '🤖', service_scope: 'auto' })
         setUserSelectedAvatar(false)
         setSelectedTemplateId(null)
         setIsCreatingBot(false)
@@ -1316,6 +1365,7 @@ export const AgentPanel: React.FC = () => {
       name: activeBot.name || '',
       avatar: activeBot.avatar || '🤖',
       description: activeBot.description || '',
+      service_scope: (activeBot.service_scope || 'all').toLowerCase(),
     })
     setIsEditProfileModalOpen(true)
   }
@@ -1337,6 +1387,7 @@ export const AgentPanel: React.FC = () => {
           name: editProfileData.name.trim(),
           avatar: editProfileData.avatar.trim() || '🤖',
           description: editProfileData.description.trim(),
+          service_scope: editProfileData.service_scope || 'all',
         }),
       })
       const data = await res.json()
@@ -1346,6 +1397,19 @@ export const AgentPanel: React.FC = () => {
         setIsEditProfileModalOpen(false)
         if (data.bot) {
           setActiveBot(data.bot)
+          setBots((prev) =>
+            prev.map((item) =>
+              item.id === botId
+                ? {
+                    ...item,
+                    name: data.bot.name ?? item.name,
+                    avatar: data.bot.avatar ?? item.avatar,
+                    description: data.bot.description ?? item.description,
+                    service_scope: data.bot.service_scope ?? item.service_scope,
+                  }
+                : item,
+            ),
+          )
         } else {
           loadBotDetails(activeBotId)
         }
@@ -1357,6 +1421,51 @@ export const AgentPanel: React.FC = () => {
       showToast({ type: 'warning', message: e.message || '网络异常' })
     } finally {
       if (isCurrentBotRequest(botId, requestEpoch)) setIsSavingProfile(false)
+    }
+  }
+
+  const handleQuickSwitchServiceScope = async (nextScope: string) => {
+    if (!activeBotId || isSwitchingScope) return
+    if (activeBot?.readonly_definition || activeBot?.permissions?.can_edit_definition === false) return
+    const normalized = (nextScope || 'all').trim().toLowerCase()
+    const current = (activeBot?.service_scope || 'all').trim().toLowerCase()
+    if (normalized === current) return
+    const botId = activeBotId
+    const requestEpoch = botRequestEpochRef.current
+    setIsSwitchingScope(true)
+    try {
+      const res = await fetch(`/api/agent/bots/${botId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service_scope: normalized }),
+      })
+      const data = await res.json()
+      if (!isCurrentBotRequest(botId, requestEpoch)) return
+      if (res.ok && data.bot) {
+        setActiveBot(data.bot)
+        setBots((prev) =>
+          prev.map((item) =>
+            item.id === botId
+              ? { ...item, service_scope: data.bot.service_scope || normalized }
+              : item,
+          ),
+        )
+        const modeLabel =
+          normalized === 'none'
+            ? '轻量对话模式'
+            : normalized === 'all'
+            ? '全量业务模式'
+            : `指定业务域 (${normalized})`
+        showToast({ type: 'success', message: `已切换为${modeLabel}，下一轮即刻生效` })
+      } else {
+        showToast({ type: 'warning', message: data.detail || '模式切换失败' })
+      }
+    } catch (e: any) {
+      if (isCurrentBotRequest(botId, requestEpoch)) {
+        showToast({ type: 'warning', message: e.message || '模式切换失败' })
+      }
+    } finally {
+      if (isCurrentBotRequest(botId, requestEpoch)) setIsSwitchingScope(false)
     }
   }
   const handleDeleteSkill = async (skillName: string) => {
@@ -1568,7 +1677,11 @@ export const AgentPanel: React.FC = () => {
                         >
                           {bot.name}
                         </span>
-                        {domain !== 'general' ? (() => {
+                        {(bot.service_scope || '').toLowerCase() === 'none' ? (
+                          <span className="px-1 py-0.2 rounded text-[8px] font-mono font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 shrink-0">
+                            轻量
+                          </span>
+                        ) : domain !== 'general' ? (() => {
                           const botSvcMeta = getServiceMeta(availableServices, domain)
                           return (
                             <span className={`px-1 py-0.2 rounded text-[8px] font-mono font-bold border shrink-0 ${getServiceBadgeClasses(botSvcMeta.badgeColor)}`}>
@@ -1681,21 +1794,63 @@ export const AgentPanel: React.FC = () => {
                   <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors truncate">
                     <span>{activeBot?.name || '加载中...'}</span>
                   </h2>
-                  {activeBot?.can_create_bots || activeBot?.is_default ? (
-                    <Badge variant="secondary" className="font-mono text-[9px] px-1.5 py-0 bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold shrink-0">
-                      孵化核心
-                    </Badge>
-                  ) : (
-                    <Badge variant="secondary" className="font-mono text-[9px] px-1.5 py-0 bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800 shrink-0">
-                      CodeAgent
-                    </Badge>
-                  )}
-                  <Badge variant="outline" className="text-[9px] px-1.5 py-0 text-slate-500 border-slate-200 dark:border-slate-800 hidden xl:inline-flex items-center gap-1 font-normal" title="无需输入 @ 符号，直接在对话中使用自然语言（如'让风控官查违规'）即可自动调度协同">
-                    <AtSign className="h-2.5 w-2.5 text-blue-500" />
-                    <span>支持自然语言协同</span>
-                  </Badge>
+                  {activeBot?.readonly_definition ? (
+                    activeBot?.can_create_bots || activeBot?.is_default ? (
+                      <Badge variant="secondary" className="font-mono text-[9px] px-1.5 py-0 bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold shrink-0">
+                        孵化核心 · 全量业务
+                      </Badge>
+                    ) : (
+                      <Badge variant="secondary" className="font-mono text-[9px] px-1.5 py-0 bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800 shrink-0">
+                        专属域 · {getServiceMeta(availableServices, (activeBot?.service_scope || 'all').toLowerCase()).shortName}
+                      </Badge>
+                    )
+                  ) : activeBot ? (
+                    <select
+                      aria-label="即时切换能力模式"
+                      value={(activeBot.service_scope || 'all').toLowerCase()}
+                      disabled={isSwitchingScope || activeBot?.permissions?.can_edit_definition === false}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => {
+                        e.stopPropagation()
+                        void handleQuickSwitchServiceScope(e.target.value)
+                      }}
+                      title="实时切换当前智能体运行模式（下一轮对话即刻生效，保留人设与历史）"
+                      className={`h-5 text-[10px] font-medium rounded-md px-1.5 border cursor-pointer shrink-0 transition-colors focus:outline-hidden ${
+                        (activeBot.service_scope || 'all').toLowerCase() === 'none'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                          : 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
+                      } disabled:opacity-50`}
+                    >
+                      <option value="none">💬 轻量对话</option>
+                      <option value="all">☁️ 全量业务</option>
+                      {availableServices.map((svc) => (
+                        <option key={svc.id} value={svc.id.toLowerCase()}>
+                          {svc.protocol === 'openapi' ? '🔌' : '☁️'} 仅 {svc.shortName || svc.name} ({svc.id})
+                        </option>
+                      ))}
+                      {activeBot.service_scope &&
+                        !['none', 'all'].includes(activeBot.service_scope.toLowerCase()) &&
+                        !availableServices.some((s) => s.id.toLowerCase() === activeBot.service_scope.toLowerCase()) && (
+                          <option value={activeBot.service_scope.toLowerCase()}>
+                            🔌 仅 {activeBot.service_scope}
+                          </option>
+                        )}
+                    </select>
+                  ) : null}
+                  {(activeBot?.service_scope || 'all').toLowerCase() !== 'none' &&
+                    activeBot?.runtime_profile?.delegation_enabled !== false && (
+                      <Badge variant="outline" className="text-[9px] px-1.5 py-0 text-slate-500 border-slate-200 dark:border-slate-800 hidden xl:inline-flex items-center gap-1 font-normal" title="无需输入 @ 符号，直接在对话中使用自然语言（如'让风控官查违规'）即可自动调度协同">
+                        <AtSign className="h-2.5 w-2.5 text-blue-500" />
+                        <span>支持自然语言协同</span>
+                      </Badge>
+                    )}
                 </div>
-                <p className="text-[10px] text-slate-400 truncate max-w-xs sm:max-w-md">{activeBot?.description || '腾讯云多业务云架构与自动化运维代码编排'}</p>
+                <p className="text-[10px] text-slate-400 truncate max-w-xs sm:max-w-md">
+                  {activeBot?.description ||
+                    ((activeBot?.service_scope || 'all').toLowerCase() === 'none'
+                      ? '轻量对话模式 · 聚焦自然沟通、长期记忆与文档知识库'
+                      : '统一业务接口网关与自动化运维代码编排')}
+                </p>
               </div>
             </div>
           </div>
@@ -1851,6 +2006,25 @@ export const AgentPanel: React.FC = () => {
           style={{ overflowAnchor: 'auto' }}
         >
           {messages.length === 0 ? (
+            isLoadingHistory ? (
+              <div className="h-full flex flex-col items-center justify-center text-center p-6 max-w-md mx-auto">
+                <Loader2 className="h-7 w-7 text-blue-500 animate-spin mb-3" />
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">正在加载当前智能体会话...</p>
+              </div>
+            ) : historyLoadError ? (
+              <div className="h-full flex flex-col items-center justify-center text-center p-6 max-w-md mx-auto space-y-3">
+                <p className="text-xs text-rose-500 font-medium">{historyLoadError}</p>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => activeBotId && void loadBotHistory(activeBotId, botRequestEpochRef.current)}
+                  className="text-xs cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+                  <span>重试加载</span>
+                </Button>
+              </div>
+            ) : (
             <div className="h-full flex flex-col items-center justify-center text-center p-6 max-w-xl mx-auto">
               <div className="h-16 w-16 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-lg shadow-blue-500/20 mb-4">
                 <Bot className="h-8 w-8" />
@@ -1901,6 +2075,7 @@ export const AgentPanel: React.FC = () => {
                 </div>
               </div>
             </div>
+            )
           ) : (
             <>
               {/* 顶部会话历史起点与向上翻页加载状态 */}
@@ -1930,6 +2105,7 @@ export const AgentPanel: React.FC = () => {
               )}
 
               <AgentChatMessages
+                key={activeBotId}
                 messages={messages}
                 bots={bots}
                 activeBotId={activeBotId}
@@ -2430,7 +2606,7 @@ export const AgentPanel: React.FC = () => {
           onClick={() => {
             if (!isCreatingBot) {
               setIsCreateBotModalOpen(false)
-              setNewBotData({ name: '', goal: '', avatar: '🤖' })
+              setNewBotData({ name: '', goal: '', avatar: '🤖', service_scope: 'auto' })
               setUserSelectedAvatar(false)
               setSelectedTemplateId(null)
             }
@@ -2449,7 +2625,7 @@ export const AgentPanel: React.FC = () => {
                 <button
                   onClick={() => {
                     setIsCreateBotModalOpen(false)
-                    setNewBotData({ name: '', goal: '', avatar: '🤖' })
+                    setNewBotData({ name: '', goal: '', avatar: '🤖', service_scope: 'auto' })
                     setUserSelectedAvatar(false)
                     setSelectedTemplateId(null)
                   }}
@@ -2516,10 +2692,16 @@ export const AgentPanel: React.FC = () => {
                     </div>
                     <div className="flex-1 min-w-0">
                       <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                        腾讯云多业务全量接口权限绑定 ({totalApisCount} APIs)
+                        {newBotData.service_scope === 'none'
+                          ? '通用对话与知识/记忆能力装配'
+                          : `腾讯云多业务全量接口权限绑定 (${totalApisCount} APIs)`}
                       </p>
                       <p className="text-[11px] text-slate-400">
-                        {createProgressStage > 2 ? '接口调用链与沙箱权限映射完成' : '正在装配多云 API 工具链与调用准则...'}
+                        {createProgressStage > 2
+                          ? '能力边界与上下文装配完成'
+                          : newBotData.service_scope === 'none'
+                          ? '正在装配轻量对话、记忆与文档工具链...'
+                          : '正在装配多云 API 工具链与调用准则...'}
                       </p>
                     </div>
                   </div>
@@ -2619,7 +2801,7 @@ export const AgentPanel: React.FC = () => {
                           type="button"
                           onClick={() => {
                             setSelectedTemplateId(null)
-                            setNewBotData({ name: '', goal: '', avatar: '🤖' })
+                            setNewBotData({ name: '', goal: '', avatar: '🤖', service_scope: 'auto' })
                             setUserSelectedAvatar(false)
                           }}
                           className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
@@ -2641,6 +2823,7 @@ export const AgentPanel: React.FC = () => {
                                 name: tmpl.name,
                                 goal: tmpl.goal,
                                 avatar: tmpl.avatar,
+                                service_scope: (tmpl.service_scope as 'auto' | 'none' | 'all') || 'all',
                               })
                               setUserSelectedAvatar(true)
                             }}
@@ -2702,12 +2885,68 @@ export const AgentPanel: React.FC = () => {
                       }
                       setNewBotData({ ...newBotData, goal: val, avatar })
                     }}
-                    placeholder="简要描述您希望它解决的场景，例如：'负责群聊发言巡检，发现涉赌、违规刷屏时自动禁言并汇总告警'..."
+                    placeholder="简要描述您希望它解决的场景，例如：'日常闲聊问答、文案润色' 或 '负责群聊发言巡检与告警'..."
                     rows={3}
                     className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs leading-relaxed focus:border-blue-500 focus:outline-hidden resize-none"
                   />
+                </div>
+
+                {/* 3.5 能力模式（轻量对话 / 云业务全量） */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    能力装配模式
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { id: 'auto', label: '自动判断', desc: '按名称与目标匹配' },
+                      { id: 'none', label: '轻量对话', desc: '免挂业务API·省 Token' },
+                      { id: 'all', label: '全量业务', desc: `挂载 ${totalApisCount} 项云与OpenAPI` },
+                    ].map((opt) => {
+                      const active = newBotData.service_scope === opt.id
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setNewBotData({ ...newBotData, service_scope: opt.id })}
+                          className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
+                            active
+                              ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-500 ring-1 ring-blue-500/30'
+                              : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 hover:border-blue-300'
+                          }`}
+                        >
+                          <div className="text-[11px] font-bold text-slate-800 dark:text-slate-100">{opt.label}</div>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">{opt.desc}</div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <div className="flex items-center gap-2 pt-1">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0">或限定单一业务域:</span>
+                    <select
+                      value={['auto', 'none', 'all'].includes(newBotData.service_scope) ? '' : newBotData.service_scope}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setNewBotData({ ...newBotData, service_scope: val || 'auto' })
+                      }}
+                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-700 dark:text-slate-300"
+                    >
+                      <option value="">不限定单一域（按上方卡片选择）</option>
+                      {availableServices.map((svc) => (
+                        <option key={svc.id} value={svc.id.toLowerCase()}>
+                          {svc.protocol === 'openapi' ? '[OpenAPI] ' : '[腾讯云] '}
+                          {svc.name} ({svc.id} · {svc.api_count ?? 0} 项)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                   <p className="text-[11px] text-slate-400 dark:text-slate-500 pt-0.5">
-                    💡 系统将基于业务目标自动生成专业人设、分配英文唯一标识并打通腾讯云多业务接口权限。
+                    {newBotData.service_scope === 'none'
+                      ? '💬 轻量对话模式：聚焦自然对话、记忆与文档知识库，跳过业务 API 说明与沙箱开销。'
+                      : newBotData.service_scope === 'all'
+                      ? '☁️ 全量业务模式：自动挂载全部腾讯云与已导入 OpenAPI 业务接口及 Python 沙箱。'
+                      : newBotData.service_scope === 'auto'
+                      ? '💡 自动判断：闲聊/通用写作类自动启用轻量模式；业务与运维类自动挂载接口与沙箱。'
+                      : `🔌 指定业务域 (${newBotData.service_scope})：仅向该智能体开放所属服务接口，安全隔离更精准。`}
                   </p>
                 </div>
 
@@ -2718,7 +2957,7 @@ export const AgentPanel: React.FC = () => {
                     size="sm"
                     onClick={() => {
                       setIsCreateBotModalOpen(false)
-                      setNewBotData({ name: '', goal: '', avatar: '🤖' })
+                      setNewBotData({ name: '', goal: '', avatar: '🤖', service_scope: 'auto' })
                       setUserSelectedAvatar(false)
                       setSelectedTemplateId(null)
                     }}
@@ -2884,6 +3123,34 @@ export const AgentPanel: React.FC = () => {
                   rows={3}
                   className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs resize-none"
                 />
+              </div>
+
+              <div>
+                <label className="block text-slate-600 dark:text-slate-400 mb-1 font-medium">能力装配模式</label>
+                <select
+                  value={editProfileData.service_scope}
+                  onChange={(e) => setEditProfileData({ ...editProfileData, service_scope: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-medium"
+                >
+                  <option value="none">轻量对话模式 (none · 免挂载业务接口，无沙箱)</option>
+                  <option value="all">全量业务模式 (all · 腾讯云 + 全部 OpenAPI + 沙箱)</option>
+                  {availableServices.map((svc) => (
+                    <option key={svc.id} value={svc.id.toLowerCase()}>
+                      指定业务域 ({svc.id} · {svc.name}{svc.protocol === 'openapi' ? ' [OpenAPI]' : ''})
+                    </option>
+                  ))}
+                  {editProfileData.service_scope &&
+                    editProfileData.service_scope !== 'none' &&
+                    editProfileData.service_scope !== 'all' &&
+                    !availableServices.some((s) => s.id.toLowerCase() === editProfileData.service_scope.toLowerCase()) && (
+                      <option value={editProfileData.service_scope}>
+                        指定域 ({editProfileData.service_scope})
+                      </option>
+                    )}
+                </select>
+                <p className="text-[10px] text-slate-400 mt-1">
+                  切换模式后下一轮对话即刻生效；历史与人设保持兼容，也可随时在顶部快捷切换。
+                </p>
               </div>
             </div>
 

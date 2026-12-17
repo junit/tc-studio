@@ -32,6 +32,7 @@ from ..runtime_context import (
     AuthScope,
     runtime_auth_scope,
     runtime_agent_invocation,
+    runtime_openapi_env_pins,
     runtime_root_bot_id,
     runtime_is_admin,
     runtime_is_operator,
@@ -1082,6 +1083,16 @@ class AgentRunManager:
         operator_token = runtime_is_operator.set(run.is_operator)
         invocation_token = runtime_agent_invocation.set((run.run_id, run.bot_id))
         root_bot_token = runtime_root_bot_id.set(run.bot_id)
+        pins_snapshot: dict[str, str] = {}
+        with suppress(Exception):
+            from ..openapi_store import OpenApiServiceStore
+
+            pins_snapshot = OpenApiServiceStore().snapshot_active_env_pins(runtime_auth_scope.get())
+        rec_svc = str(record.get("service") or "").strip().lower()
+        rec_env = str(record.get("environment_id") or "").strip()
+        if rec_svc and rec_env:
+            pins_snapshot[rec_svc] = rec_env
+        openapi_pins_token = runtime_openapi_env_pins.set(pins_snapshot or None)
         stream_gen = None
         store = SqliteDurableApprovalStore(run.db_path)
         try:
@@ -1164,6 +1175,7 @@ class AgentRunManager:
                     logging.getLogger(__name__).exception(
                         "Resumed approval cleanup failed for %s", run.run_id
                     )
+            runtime_openapi_env_pins.reset(openapi_pins_token)
             runtime_root_bot_id.reset(root_bot_token)
             runtime_agent_invocation.reset(invocation_token)
             runtime_is_admin.reset(admin_token)
@@ -1194,6 +1206,12 @@ class AgentRunManager:
         operator_token = runtime_is_operator.set(run.is_operator)
         invocation_token = runtime_agent_invocation.set((run.run_id, run.bot_id))
         root_bot_token = runtime_root_bot_id.set(run.bot_id)
+        pins_snapshot: dict[str, str] = {}
+        with suppress(Exception):
+            from ..openapi_store import OpenApiServiceStore
+
+            pins_snapshot = OpenApiServiceStore().snapshot_active_env_pins(runtime_auth_scope.get())
+        openapi_pins_token = runtime_openapi_env_pins.set(pins_snapshot or None)
         stream_gen = None
         try:
             stream_gen = engine.run_agent_stream(
@@ -1225,6 +1243,7 @@ class AgentRunManager:
                     close_stream()
                 except Exception:
                     logging.getLogger(__name__).exception("Agent stream cleanup failed for %s", run.run_id)
+            runtime_openapi_env_pins.reset(openapi_pins_token)
             runtime_root_bot_id.reset(root_bot_token)
             runtime_agent_invocation.reset(invocation_token)
             runtime_is_admin.reset(admin_token)
